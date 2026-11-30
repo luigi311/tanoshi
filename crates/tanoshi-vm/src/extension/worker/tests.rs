@@ -1472,7 +1472,7 @@ impl Extension for NativeExtension {
         bail!("unused")
     }
     fn get_image_bytes(&self, _: String) -> Result<Bytes> {
-        bail!("unused")
+        Err(anyhow!("HTTP 500 Internal Server Error").context("image server request failed"))
     }
     fn get_pages(&self, path: String) -> Result<Vec<String>> {
         let active = self.state.active.fetch_add(1, Ordering::SeqCst) + 1;
@@ -1492,6 +1492,40 @@ impl Extension for NativeExtension {
         std::thread::sleep(Duration::from_millis(5));
         Ok(vec![path, self.preference.clone()])
     }
+}
+
+#[test]
+fn worker_operation_errors_preserve_the_full_cause_chain() {
+    let entry = Arc::new(
+        Source::from(Box::new(NativeExtension {
+            state: Arc::new(NativeState::default()),
+            preference: String::new(),
+        }))
+        .into_entry(1)
+        .unwrap(),
+    );
+    let response = execute_envelope(
+        &entry,
+        WorkerRequestEnvelope {
+            id: 1,
+            request: WorkerRequest::GetImageBytes {
+                url: "https://image.example/page.jpg".into(),
+            },
+        },
+    );
+    let WorkerResponse::Error {
+        kind: WorkerErrorKind::Operation,
+        message,
+        ..
+    } = response
+    else {
+        panic!("expected an operation error");
+    };
+    assert!(message.contains("image server request failed"), "{message}");
+    assert!(
+        message.contains("HTTP 500 Internal Server Error"),
+        "{message}"
+    );
 }
 
 #[derive(Clone, Default)]

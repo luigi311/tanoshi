@@ -1355,7 +1355,7 @@ fn execute_envelope(entry: &Arc<SourceEntry>, request: WorkerRequestEnvelope) ->
         Ok(Err(error)) => WorkerResponse::Error {
             id: request.id,
             kind: WorkerErrorKind::Operation,
-            message: error.to_string(),
+            message: format!("{error:#}"),
         },
         Err(payload) => WorkerResponse::Error {
             id: request.id,

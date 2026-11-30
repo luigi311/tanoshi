@@ -41,10 +41,18 @@ impl ImageRepository for ImageRepositoryImpl {
             .extension
             .get_image_bytes(source_id, url.to_string())
             .await
-            .map_err(|e| ImageRepositoryError::Other(format!("{e}")))?;
+            .map_err(|e| {
+                ImageRepositoryError::Other(format!(
+                    "source_id={source_id} image_url={url:?}: {e:#}"
+                ))
+            })?;
 
         // url.get avoids panicking when byte 80 is not a char boundary
-        debug!("fetched image from extension source_id={source_id}, url='{}...', content_type={content_type}, size={} bytes", url.get(..80).unwrap_or(url), bytes.len());
+        debug!(
+            "fetched image from extension source_id={source_id}, url='{}...', content_type={content_type}, size={} bytes",
+            url.get(..80).unwrap_or(url),
+            bytes.len()
+        );
         Ok(Image {
             content_type,
             data: bytes,
@@ -98,7 +106,6 @@ impl ImageRepository for ImageRepositoryImpl {
             data: data.into(),
         })
     }
-
 }
 
 fn extract_image_type_from_url(url: &str) -> String {
