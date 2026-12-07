@@ -218,7 +218,11 @@ jobs:
         uses: cargo-bins/cargo-binstall@3be4ad2b146f3302f92e5956c54fedbb6ae8cccc # v1.25.3
 
       - name: Install tauri-cli
-        run: cargo binstall tauri-cli@2 --no-confirm --locked
+        # --force: rust-cache restores cargo's install manifest
+        # (~/.cargo/.crates2.json) but not always the cargo-tauri binary, so
+        # without it binstall can skip the install as "already installed" and
+        # `cargo tauri` then fails with "no such command".
+        run: cargo binstall tauri-cli@2 --no-confirm --locked --force
 
       - name: Build tauri
         shell: bash
