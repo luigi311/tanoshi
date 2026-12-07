@@ -224,6 +224,11 @@ jobs:
         shell: bash
         env:
           RUSTFLAGS: "-Clink-arg=-Wl,--allow-multiple-definition"
+          # Skip linuxdeploy's strip pass when bundling the AppImage. The system
+          # libraries it copies are already stripped and so is our binary
+          # (profile.release.strip), so it only costs time (~15s); the
+          # resulting AppImage is byte-for-byte the same size.
+          NO_STRIP: "1"
         run: |
           cd crates/tanoshi-tauri
           cargo tauri build
