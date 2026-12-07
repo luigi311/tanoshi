@@ -51,7 +51,17 @@ pub struct App {
     pub telegram_bot: Option<BoxFuture<'static, ()>>,
 }
 
-pub async fn bootstrap(config: Config) -> Result<App> {
+/// Wire up the application from `config`.
+///
+/// The returned future is boxed inside this crate, and this function is kept
+/// out-of-line, so the large bootstrap state machine is compiled once here
+/// instead of being monomorphized again in every binary that awaits it.
+#[inline(never)]
+pub fn bootstrap(config: Config) -> BoxFuture<'static, Result<App>> {
+    bootstrap_inner(config).boxed()
+}
+
+async fn bootstrap_inner(config: Config) -> Result<App> {
     info!("connecting to database at {}", config.database_path);
     let pool =
         database::establish_connection(&config.database_path, config.create_database).await?;

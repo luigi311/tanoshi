@@ -11,6 +11,7 @@ use axum::{
     Router,
 };
 use axum_server;
+use futures::{future::BoxFuture, FutureExt};
 use std::net::SocketAddr;
 use tower_http::{
     compression::CompressionLayer,
@@ -199,7 +200,27 @@ impl ServerBuilder {
         }
     }
 
-    pub async fn serve<A: Into<SocketAddr>>(self, addr: A) -> Result<(), anyhow::Error> {
+    /// Serve on `addr`.
+    ///
+    /// The returned future is boxed inside this crate (see `serve_boxed`) so
+    /// the server's state machine, and the whole GraphQL schema reachable from
+    /// it, is compiled once in this crate instead of being monomorphized again
+    /// in every binary that awaits it.
+    pub fn serve<A: Into<SocketAddr>>(
+        self,
+        addr: A,
+    ) -> BoxFuture<'static, Result<(), anyhow::Error>> {
+        self.serve_boxed(addr.into())
+    }
+
+    // Must stay non-generic and out-of-line: if it were inlined into the
+    // caller's crate, the boxed async body would be codegenned there too.
+    #[inline(never)]
+    fn serve_boxed(self, addr: SocketAddr) -> BoxFuture<'static, Result<(), anyhow::Error>> {
+        self.serve_inner(addr).boxed()
+    }
+
+    async fn serve_inner(self, addr: SocketAddr) -> Result<(), anyhow::Error> {
         let config = self.config.ok_or_else(|| anyhow!("no config"))?;
         let user_svc = self.user_svc.ok_or_else(|| anyhow!("no user service"))?;
         let tracker_svc = self
@@ -290,7 +311,7 @@ impl ServerBuilder {
             router = router.fallback(get(assets::static_handler).layer(CompressionLayer::new()));
         }
 
-        let _ = axum_server::bind(addr.into())
+        let _ = axum_server::bind(addr)
             .serve(router.into_make_service())
             .await
             .map_err(|e| anyhow!("{e}"));
