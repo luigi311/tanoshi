@@ -1,3 +1,4 @@
+use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::anyhow;
@@ -70,6 +71,12 @@ impl AsyncLoader {
     where
         F: Future<Output = ()> + 'static,
     {
+        // Box before handing off so the abort/bookkeeping below is compiled
+        // once rather than once per call site (there are dozens).
+        self.load_boxed(Box::pin(fut))
+    }
+
+    fn load_boxed(&self, fut: Pin<Box<dyn Future<Output = ()>>>) {
         let (fut, handle) = abortable(fut);
 
         let state = AsyncState::new(handle);
