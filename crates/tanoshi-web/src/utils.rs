@@ -1,7 +1,6 @@
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use anyhow::anyhow;
 use futures::{
     future::{abortable, AbortHandle},
     Future,
@@ -241,19 +240,16 @@ pub fn apply_theme(theme: Option<String>) {
     apply_theme_color(status_bar_color).unwrap_throw();
 }
 
-pub fn apply_theme_color(status_bar_color: &str) -> Result<(), anyhow::Error> {
+pub fn apply_theme_color(status_bar_color: &str) -> Result<(), JsValue> {
     if window()
-        .match_media("(display-mode: standalone)")
-        .map_err(|e| anyhow!("error mactch media: {:?}", e))?
-        .ok_or_else(|| anyhow!("no display-mode query"))?
+        .match_media("(display-mode: standalone)")?
+        .ok_or("no display-mode query")?
         .matches()
     {
         document()
-            .query_selector("meta[name=\"theme-color\"]")
-            .map_err(|e| anyhow!("error query meta: {:?}", e))?
-            .ok_or_else(|| anyhow!("no theme-color meta"))?
-            .set_attribute("content", status_bar_color)
-            .map_err(|e| anyhow!("error set content: {:?}", e))?;
+            .query_selector("meta[name=\"theme-color\"]")?
+            .ok_or("no theme-color meta")?
+            .set_attribute("content", status_bar_color)?;
     }
 
     Ok(())

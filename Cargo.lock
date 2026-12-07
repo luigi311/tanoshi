@@ -6286,7 +6286,6 @@ dependencies = [
 name = "tanoshi-web"
 version = "0.0.0"
 dependencies = [
- "anyhow",
  "base64 0.23.1",
  "chrono",
  "console_error_panic_hook",
