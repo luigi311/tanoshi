@@ -59,7 +59,7 @@ pub async fn establish_connection(
         .connect_with(opts)
         .await?;
 
-    match sqlx::migrate!("./migrations").run(&write).await {
+    match sqlx_macros::migrate!("./migrations").run(&write).await {
         Err(MigrateError::VersionMismatch(version)) => {
             warn!("migration {version} was previously applied but has been modified");
         }

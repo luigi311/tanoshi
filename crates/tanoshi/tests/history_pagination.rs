@@ -632,7 +632,7 @@ async fn existing_database_backfills_latest_reads_without_changing_precision() {
         )
         .await
         .unwrap();
-    let mut migrator = sqlx::migrate!("./migrations");
+    let mut migrator = sqlx_macros::migrate!("./migrations");
     migrator.migrations = Cow::Owned(
         migrator
             .iter()

@@ -6126,7 +6126,6 @@ dependencies = [
  "sqlx-postgres",
  "sqlx-sqlite",
  "syn 2.0.119",
- "thiserror 2.0.21",
  "tokio",
  "url",
 ]
@@ -6462,6 +6461,7 @@ dependencies = [
  "serde_yaml2",
  "sevenz-rust2",
  "sqlx",
+ "sqlx-macros",
  "tanoshi-lib",
  "tanoshi-notifier",
  "tanoshi-tracker",
