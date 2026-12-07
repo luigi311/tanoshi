@@ -82,9 +82,13 @@ sqlx = { version = "0.9", features = [
     "sqlite",
     "chrono",
     "json",
-    "macros",
     "migrate",
 ], default-features = false }
+# Only `migrate!` is used from sqlx's proc-macros. Depending on sqlx-macros
+# directly instead of enabling sqlx's `macros` feature keeps the proc-macro
+# from pulling in the sqlite driver, which would compile a second bundled
+# SQLite for the host on every clean build.
+sqlx-macros = { version = "0.9", default-features = false, features = ["migrate"] }
 reqwest = { version = "0.13", default-features = false, features = [
     "json",
     "rustls",

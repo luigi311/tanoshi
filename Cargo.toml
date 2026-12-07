@@ -17,6 +17,22 @@ lto = "thin"
 opt-level = 3
 strip = true
 
+[profile.release.package.libsqlite3-sys]
+# The bundled SQLite amalgamation is a single ~9 MB C file and sits on the
+# critical path of a clean build. -O2 is what upstream SQLite builds with by
+# default and compiles it ~7.5s faster than the -O3 cargo would otherwise pass
+# to cc (clean release build ~65s -> ~58s on 16 threads).
+#
+# Performance impact: measured with the same flags libsqlite3-sys uses, on a
+# synthetic 20k manga / 1M chapter database (median of 5 runs):
+#   - in-memory, CPU-bound workload: no measurable difference
+#   - file-backed (WAL) indexed lookups: -O3 ~1.4% faster
+#   - joins/aggregate scans and bulk inserts: within noise
+# Real libraries are far smaller and request time is dominated by extension
+# fetches, image I/O and the network, so the difference is negligible in
+# practice. Remove this override to go back to -O3.
+opt-level = 2
+
 [profile.release.package.tanoshi-web]
 # Optimize wasm build for size
 # Strip symbols breaks wasm opt https://github.com/rust-lang/rust/issues/93294
