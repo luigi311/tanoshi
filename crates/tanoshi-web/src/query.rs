@@ -2,7 +2,8 @@ use futures::future::{select, Either};
 use gloo_timers::future::TimeoutFuture;
 use graphql_client::GraphQLQuery;
 use std::{collections::HashMap, error::Error};
-use wasm_bindgen::prelude::*;
+use wasm_bindgen::{prelude::*, JsCast};
+use wasm_bindgen_futures::JsFuture;
 
 type NaiveDateTime = String;
 
@@ -13,39 +14,114 @@ use crate::{
 
 use tanoshi_schema::*;
 
+/// Generic over every GraphQL operation, so keep it to (de)serialization only:
+/// the HTTP round trip and error handling live in non-generic helpers and are
+/// compiled once instead of once per query, which keeps the wasm binary small.
 async fn post_graphql<Q>(var: Q::Variables) -> Result<Q::ResponseData, Box<dyn std::error::Error>>
 where
     Q: GraphQLQuery,
 {
-    let url = graphql_host();
+    let request_body = serde_json::to_string(&Q::build_query(var))?;
+    let (status, response_body) = post_json(request_body).await?;
+    // Non-2xx responses can still carry GraphQL errors, so always try to
+    // parse the body and only fall back to the HTTP status if that fails.
+    let response: graphql_client::Response<Q::ResponseData> =
+        serde_json::from_str(&response_body).map_err(|e| parse_error(status, e))?;
 
+    match response.data {
+        Some(data) => Ok(data),
+        None => Err(graphql_errors(status, response.errors)),
+    }
+}
+
+fn graphql_errors(status: u16, errors: Option<Vec<graphql_client::Error>>) -> Box<dyn Error> {
+    match errors {
+        Some(errors) if !errors.is_empty() => errors
+            .iter()
+            .map(|e| e.to_string())
+            .collect::<Vec<String>>()
+            .join(", ")
+            .into(),
+        // JSON that isn't a GraphQL response (e.g. a proxy's 429 body) still
+        // parses, since both fields are optional; report the status instead.
+        _ if !(200..300).contains(&status) => {
+            format!("GraphQL request failed with HTTP status {status}").into()
+        }
+        _ => "no data".into(),
+    }
+}
+
+fn parse_error(status: u16, error: serde_json::Error) -> Box<dyn Error> {
+    if (200..300).contains(&status) {
+        error.into()
+    } else {
+        format!("GraphQL request failed with HTTP status {status}").into()
+    }
+}
+
+fn js_error(value: JsValue) -> Box<dyn Error> {
+    value
+        .dyn_ref::<js_sys::Error>()
+        .map(|e| String::from(e.message()))
+        .or_else(|| value.as_string())
+        .unwrap_or_else(|| "request failed".to_string())
+        .into()
+}
+
+/// Aborts the in-flight fetch when dropped, so cancelling a query future (e.g.
+/// AsyncLoader replacing a load on navigation) also cancels the HTTP request.
+/// Aborting after the body has been read is a no-op.
+struct AbortOnDrop(web_sys::AbortController);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// POST a JSON body to the GraphQL endpoint with the browser's fetch and
+/// return the HTTP status and raw response text.
+async fn post_json(body: String) -> Result<(u16, String), Box<dyn Error>> {
     let token = local_storage()
         .get("token")
         .unwrap_throw()
-        .unwrap_or_else(|| "".to_string());
-    let request_body = Q::build_query(var);
+        .unwrap_or_default();
 
-    let client = reqwest::Client::new();
-
-    let mut req = client.post(url);
+    let headers = web_sys::Headers::new().map_err(js_error)?;
+    headers
+        .set("Content-Type", "application/json")
+        .map_err(js_error)?;
     if !token.is_empty() {
-        req = req.header("Authorization", format!("Bearer {token}"));
-    }
-    let res = req.json(&request_body).send().await?;
-    let response_body: graphql_client::Response<Q::ResponseData> = res.json().await?;
-    let result = (response_body.data, response_body.errors);
-
-    match result {
-        (Some(data), _) => Ok(data),
-        (_, Some(errors)) => Err(errors
-            .into_iter()
-            .map(|e| format!("{e}"))
-            .collect::<Vec<String>>()
-            .join(", ")
-            .into()),
-        _ => Err("no data".into()),
+        headers
+            .set("Authorization", &format!("Bearer {token}"))
+            .map_err(js_error)?;
     }
 
+    // Held until the body is read so dropping the future at either await
+    // aborts the request.
+    let abort = AbortOnDrop(web_sys::AbortController::new().map_err(js_error)?);
+
+    let init = web_sys::RequestInit::new();
+    init.set_method("POST");
+    init.set_headers(&headers);
+    init.set_body(&JsValue::from_str(&body));
+    init.set_signal(Some(&abort.0.signal()));
+
+    let response: web_sys::Response = JsFuture::from(
+        crate::utils::window().fetch_with_str_and_init(&graphql_host(), &init),
+    )
+    .await
+    .map_err(js_error)?
+    .unchecked_into();
+    let status = response.status();
+
+    let text = JsFuture::from(response.text().map_err(js_error)?)
+        .await
+        .map_err(js_error)?
+        .as_string()
+        .ok_or("response body is not text")?;
+    drop(abort);
+    Ok((status, text))
 }
 
 pub type InputList = Vec<Input>;

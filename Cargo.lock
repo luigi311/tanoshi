@@ -6299,7 +6299,6 @@ dependencies = [
  "graphql_client",
  "js-sys",
  "log",
- "reqwest 0.13.5",
  "serde",
  "serde_json",
  "tanoshi-schema",
