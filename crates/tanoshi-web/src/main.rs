@@ -66,6 +66,16 @@ fn main() {
     dioxus::launch(App);
 }
 
+// Bundled as /assets/styles.css and linked from index.html so styles apply
+// before the wasm loads. Ideally this would be
+// `AssetOptions::css().with_static_head(true)`, but dx 0.8.0-alpha.4 skips
+// the scss compiler when css options are given, and the default options need
+// a stable (unhashed) name for index.html to link it.
+const _: Asset = asset!(
+    "/assets/styles.scss",
+    AssetOptions::builder().with_hash_suffix(false)
+);
+
 #[component]
 fn App() -> Element {
     rsx! { Router::<Route> {} }

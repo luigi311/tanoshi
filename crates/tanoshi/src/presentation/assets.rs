@@ -66,7 +66,7 @@ pub async fn static_handler(req: Request<Body>) -> Response {
 }
 
 #[derive(RustEmbed)]
-#[cfg_attr(not(test), folder = "$CARGO_MANIFEST_DIR/../tanoshi-web/dist")]
+#[cfg_attr(not(test), folder = "$CARGO_MANIFEST_DIR/../tanoshi-web/dist/public")]
 #[cfg_attr(
     test,
     folder = "$CARGO_MANIFEST_DIR/src/presentation/assets_test_files"
@@ -75,25 +75,15 @@ struct Asset;
 
 fn cache_control(path: &str) -> &'static str {
     let filename = path.rsplit('/').next().unwrap_or(path);
-    if let Some((stem, extension)) = filename.rsplit_once('.') {
-        let stem = if extension == "wasm" {
-            stem.strip_suffix("_bg").unwrap_or(stem)
-        } else {
-            stem
-        };
-        if matches!(extension, "js" | "wasm" | "css")
-            // Trunk names bundles `<name>-<hash>` where the hash is a u64
-            // printed as hex without leading zeros: usually 16 digits, but
-            // about 1 build in 16 gets 15. Fewer than 12 happens about once in
-            // a million builds, and a lower bound keeps word-like suffixes
-            // such as `app-face.js` from being cached for a year.
-            && stem.rsplit_once('-').is_some_and(|(_, hash)| {
-                (12..=16).contains(&hash.len())
-                    && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
-            })
-        {
-            return "public, max-age=31536000, immutable";
-        }
+    let stem = filename
+        .rsplit_once('.')
+        .map_or(filename, |(stem, _extension)| stem);
+    // dx names bundled assets `<name>-dxh<hash>.<ext>`, where the hash is 8
+    // bytes each printed as hex without padding, so 8 to 16 digits.
+    if stem.rsplit_once("-dxh").is_some_and(|(_, hash)| {
+        (8..=16).contains(&hash.len()) && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+    }) {
+        return "public, max-age=31536000, immutable";
     }
     "no-cache"
 }

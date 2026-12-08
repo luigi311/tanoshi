@@ -12,13 +12,17 @@ tanoshi-schema = { path = "../tanoshi-schema" }
 console_error_panic_hook = "0.1"
 # 0.8 alpha so the port needs little rework when 0.8 is stable. "minimal" is
 # rsx, html, signals and hooks; "document" provides history(); "mounted" lets
-# components reach their DOM elements.
+# components reach their DOM elements; "asset" is the asset!() macro;
+# "devtools" is `dx serve` hot reload (compiled out of release builds).
+# Keep the version in sync with dioxus-cli (`dx`) in the tanoshi-builder image.
 dioxus = { version = "=0.8.0-alpha.4", default-features = false, features = [
     "web",
     "router",
     "minimal",
     "mounted",
     "document",
+    "asset",
+    "devtools",
 ] }
 log = { version = "0.4" }
 wasm-logger = "0.2"

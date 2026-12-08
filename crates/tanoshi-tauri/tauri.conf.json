@@ -29,8 +29,12 @@
   },
   "build": {
     "beforeBuildCommand": "",
-    "frontendDist": "../tanoshi-web/dist",
-    "beforeDevCommand": "",
+    "frontendDist": "../tanoshi-web/dist/public",
+    "beforeDevCommand": {
+      "script": "dx serve -p tanoshi-web --port 8080 --hot-patch false --interactive false",
+      "cwd": "../tanoshi-web",
+      "wait": false
+    },
     "devUrl": "http://localhost:8080"
   },
   "productName": "Tanoshi",

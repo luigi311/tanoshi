@@ -10,3 +10,4 @@ config.yml
 *.db-wal
 tanoshi-web/node_modules/
 .github/
+crates/tanoshi-web/dist/

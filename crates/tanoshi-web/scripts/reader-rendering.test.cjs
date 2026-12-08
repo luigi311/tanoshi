@@ -1,6 +1,6 @@
-// Build first: cd crates/tanoshi-web && trunk build --release
+// Build first: cd crates/tanoshi-web && dx bundle --web --release -p tanoshi-web --profile wasm-release --debug-symbols false
 // Run: node --test crates/tanoshi-web/scripts/reader-rendering.test.cjs
-// Optional: TANOSHI_WEB_DIST=/path/to/dist CHROMIUM=/path/to/chromium
+// Optional: TANOSHI_WEB_DIST=/path/to/dist/public CHROMIUM=/path/to/chromium
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
 const fs = require("node:fs");
@@ -9,7 +9,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
 
-const dist = path.resolve(process.env.TANOSHI_WEB_DIST || path.join(__dirname, "../dist"));
+const dist = path.resolve(process.env.TANOSHI_WEB_DIST || path.join(__dirname, "../dist/public"));
 const pageCount = 400;
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const image = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN1sAAAAASUVORK5CYII=", "base64");
