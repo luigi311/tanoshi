@@ -212,7 +212,8 @@ test("image updates preserve unrelated reader pages", { timeout: 60000 }, async 
           await until('location.hash === "#2"');
           await evaluate('document.getElementById("prev").click()');
           await until('location.hash === "#1"');
-          assert.deepEqual(await evaluate("changes"), { added: 2, removed: 3 });
+          // Only the error placeholders swap nodes; loads update images in place.
+          assert.deepEqual(await evaluate("changes"), { added: 1, removed: 2 });
           assert.equal(await evaluate("originalPages.slice(2).every(node => node.isConnected)"), true);
           return;
         }
@@ -246,7 +247,7 @@ test("image updates preserve unrelated reader pages", { timeout: 60000 }, async 
           assert.deepEqual(await evaluate('[...document.querySelectorAll("#page-list img")].filter(img => getComputedStyle(img).display !== "none").map(img => img.id)'), ["1"]);
           await evaluate('document.getElementById("next").click()');
           await until('location.hash === "#3"');
-          assert.deepEqual(await evaluate("changes"), { added: order.length, removed: order.length });
+          assert.deepEqual(await evaluate("changes"), { added: 0, removed: 0 });
           return;
         }
         const spread = await evaluate(`({
@@ -259,12 +260,12 @@ test("image updates preserve unrelated reader pages", { timeout: 60000 }, async 
         assert.equal(spread.width, paired ? "50%" : "initial");
         assert.equal(spread.preservedSecond, true, "loading the first page must retain its neighbour");
         assert.equal(spread.preservedOther, true, "unrelated reader pages must retain their DOM");
-        assert.deepEqual(await evaluate("changes"), { added: 2, removed: 2 });
+        assert.deepEqual(await evaluate("changes"), { added: 0, removed: 0 }, "loading pages must update images in place");
         await evaluate('document.getElementById("next").click()');
         await until(`location.hash === "#${paired ? 3 : 2}"`);
         await evaluate('document.getElementById("prev").click()');
         await until('location.hash === "#1"');
-        assert.deepEqual(await evaluate("changes"), { added: 2, removed: 2 }, "navigation must not replace images");
+        assert.deepEqual(await evaluate("changes"), { added: 0, removed: 0 }, "navigation must not replace images");
         return;
       }
 
@@ -307,30 +308,35 @@ test("image updates preserve unrelated reader pages", { timeout: 60000 }, async 
       assert.ok(first, "the first page was requested");
       first.writeHead(200, { "Content-Type": "image/png", "Cache-Control": "max-age=3600" });
       first.end(image);
-      await until("changes.added > 0");
-      await delay(100);
-      assert.deepEqual(await evaluate("changes"), { added: 1, removed: 1 });
-      assert.equal(await evaluate("originalPages.filter(node => node.isConnected).length"), pageCount - 1);
+      // Loading updates the image in place: no page's DOM is replaced.
+      await until("originalPages[0].complete && originalPages[0].naturalWidth > 0");
       if (mode === "continuous") {
-        assert.equal(await evaluate('document.getElementById("0").classList.contains("continuous-image-loading")'), false);
+        await until('!document.getElementById("0").classList.contains("continuous-image-loading")');
       }
+      await delay(100);
+      assert.deepEqual(await evaluate("changes"), { added: 0, removed: 0 });
+      assert.equal(await evaluate("originalPages.filter(node => node.isConnected).length"), pageCount);
 
-      // Separate updates must stay linear in the number of completed pages.
+      // Separate updates stay in place too.
       for (let index = 1; index < 10; index++) {
         await evaluate(`originalPages[${index}].dispatchEvent(new Event("load"))`);
-        await until(`changes.added >= ${index + 1}`);
+        if (mode === "continuous") {
+          await until(`!originalPages[${index}].classList.contains("continuous-image-loading")`);
+        }
       }
-      assert.deepEqual(await evaluate("changes"), { added: 10, removed: 10 });
-      assert.equal(await evaluate("originalPages.filter(node => node.isConnected).length"), pageCount - 10);
+      await delay(100);
+      assert.deepEqual(await evaluate("changes"), { added: 0, removed: 0 });
+      assert.equal(await evaluate("originalPages.filter(node => node.isConnected).length"), pageCount);
 
       // Error and retry replace just that page, keeping its slot and neighbours.
       await evaluate('originalPages[10].dispatchEvent(new Event("error"))');
       await until('document.getElementById("10")?.querySelector("button")');
-      assert.equal(await evaluate("changes.removed"), 11);
+      assert.equal(await evaluate("changes.removed"), 1);
       assert.equal(await evaluate("originalPages.slice(11).every(node => node.isConnected)"), true);
+      assert.equal(await evaluate("originalPages.slice(0, 10).every(node => node.isConnected)"), true);
       await evaluate('document.getElementById("10").querySelector("button").click()');
       await until(`document.querySelectorAll("#page-list img").length === ${pageCount}`);
-      assert.deepEqual(await evaluate("changes"), { added: 11, removed: 11 });
+      assert.deepEqual(await evaluate("changes"), { added: 1, removed: 1 });
       assert.equal(await evaluate('document.querySelectorAll("#page-list img")[10].getAttribute("src")'), null);
     });
   }

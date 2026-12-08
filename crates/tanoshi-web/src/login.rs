@@ -1,181 +1,98 @@
-use std::rc::Rc;
-
-use dominator::{clone, html, Dom, EventOptions};
-use dominator::{routing, with_node};
-use futures_signals::signal::Mutable;
-use futures_signals::signal::SignalExt;
+use dioxus::prelude::*;
 use wasm_bindgen::UnwrapThrowExt;
-use web_sys::HtmlInputElement;
 
-use crate::app::App;
-use crate::common::{events, snackbar, Route};
+use crate::app::AppState;
+use crate::common::snackbar;
 use crate::query;
-use crate::utils::local_storage;
-use crate::utils::AsyncLoader;
+use crate::route::Route;
+use crate::utils::{local_storage, use_loader};
 
-pub struct Login {
-    username: Mutable<String>,
-    password: Mutable<String>,
-    loader: AsyncLoader,
+pub const CONTENT_STYLE: &str =
+    "display: flex; flex-direction: column; max-width: 1024px; margin: auto; padding: 0.5rem;";
+
+/// The app logo shown on the sign-in and tracker pages.
+#[component]
+pub fn Logo() -> Element {
+    rsx! {
+        img {
+            style: "width: 8rem; height: 8rem; border-radius: 0.5rem; margin: auto;",
+            src: "/icons/512.png",
+        }
+    }
 }
 
-impl Login {
-    pub fn new() -> Rc<Self> {
-        Rc::new(Self {
-            username: Mutable::new("".to_string()),
-            password: Mutable::new("".to_string()),
-            loader: AsyncLoader::new(),
-        })
-    }
+#[component]
+pub fn Login() -> Element {
+    let app = use_context::<AppState>();
+    let loader = use_loader();
+    let mut username = use_signal(String::new);
+    let mut password = use_signal(String::new);
+    let activated = app.server_status.read().as_ref().map(|s| s.activated);
 
-    pub fn login(login: Rc<Self>, app: Rc<App>) {
-        let username = login.username.get_cloned();
-        let password = login.password.get_cloned();
-        login.loader.load(async move {
+    let login = move |e: MouseEvent| {
+        e.prevent_default();
+        let (username, password) = (username(), password());
+        loader.load(async move {
             match query::user_login(username, password).await {
                 Ok(token) => {
                     local_storage().set("token", &token).unwrap_throw();
-                    routing::go_to_url(&Route::Root.url());
-                    App::fetch_server_status(app);
+                    navigator().push(Route::Root {});
+                    app.refresh_server_status();
                 }
-                Err(e) => {
-                    snackbar::show(format!("Login failed: {e}"));
-                }
+                Err(e) => snackbar::show(format!("Login failed: {e}")),
             }
         });
-    }
-
-    pub fn register(login: Rc<Self>, app: Rc<App>) {
-        let username = login.username.get_cloned();
-        let password = login.password.get_cloned();
-        login.loader.load(clone!(login => async move {
-            match query::user_register(username, password, true).await {
+    };
+    let register = move |e: MouseEvent| {
+        e.prevent_default();
+        let (name, pass) = (username(), password());
+        loader.load(async move {
+            match query::user_register(name, pass, true).await {
                 Ok(_) => {
-                    login.username.set("".to_string());
-                    login.password.set("".to_string());
-                    App::fetch_server_status(app);
+                    username.set(String::new());
+                    password.set(String::new());
+                    app.refresh_server_status();
                 }
-                Err(e) => {
-                    snackbar::show(format!("Register failed: {:?}", e));
+                Err(e) => snackbar::show(format!("Register failed: {e:?}")),
+            }
+        });
+    };
+
+    rsx! {
+        div { class: "main",
+            div { class: "topbar" }
+            div { class: "topbar-spacing" }
+            div { class: "content", style: CONTENT_STYLE,
+                Logo {}
+                if activated == Some(false) {
+                    div { style: "color: white; background-color: var(--primary-color); border-radius: 0.5rem; padding: 0.5rem; margin: 0.5rem;",
+                        "Server is not activated, activate by create an account"
+                    }
+                }
+                form {
+                    style: "display: flex; flex-direction: column;",
+                    onsubmit: move |e| e.prevent_default(),
+                    input {
+                        r#type: "username",
+                        placeholder: "Username",
+                        value: "{username}",
+                        oninput: move |e| username.set(e.value()),
+                    }
+                    input {
+                        r#type: "password",
+                        placeholder: "Password",
+                        value: "{password}",
+                        oninput: move |e| password.set(e.value()),
+                    }
+                    div { style: "display: flex; justify-content: flex-end;",
+                        match activated {
+                            Some(true) => rsx! { button { onclick: login, "Login" } },
+                            Some(false) => rsx! { button { onclick: register, "Create Account" } },
+                            None => rsx! {},
+                        }
+                    }
                 }
             }
-        }));
-    }
-
-    pub fn render_topbar(_login: Rc<Self>) -> Dom {
-        html!("div", {
-            .class("topbar")
-        })
-    }
-
-    pub fn render_main(login: Rc<Self>, app: Rc<App>) -> Dom {
-        html!("div", {
-            .class("content")
-            .style("display", "flex")
-            .style("flex-direction", "column")
-            .style("max-width", "1024px")
-            .style("margin", "auto")
-            .style("padding", "0.5rem")
-            .children(&mut [
-                html!("img", {
-                    .style("width", "8rem")
-                    .style("height", "8rem")
-                    .style("border-radius", "0.5rem")
-                    .style("margin", "auto")
-                    .attr("src", "/icons/512.png")
-                }),
-            ])
-            .child_signal(app.server_status.signal_cloned().map(|status| {
-                if let Some(status) = status {
-                    if !status.activated {
-                        Some(html!("div", {
-                            .style("color", "white")
-                            .style("background-color", "var(--primary-color)")
-                            .style("border-radius", "0.5rem")
-                            .style("padding", "0.5rem")
-                            .style("margin", "0.5rem")
-                            .text("Server is not activated, activate by create an account")
-                        }))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }))
-            .children(&mut [
-                html!("form", {
-                    .style("display", "flex")
-                    .style("flex-direction", "column")
-                    .event_with_options(&EventOptions::preventable(), |e: events::KeyDown| {
-                        if e.key() == "enter" {
-                            e.prevent_default();
-                        }
-                    })
-                    .children(&mut [
-                        html!("input" => HtmlInputElement, {
-                            .attr("type", "username")
-                            .attr("placeholder", "Username")
-                            .prop_signal("value", login.username.signal_cloned())
-                            .with_node!(input => {
-                                .event(clone!(login => move |_: events::Input| {
-                                    login.username.set(input.value());
-                                }))
-                            })
-                        }),
-                        html!("input" => HtmlInputElement, {
-                            .attr("type", "password")
-                            .attr("placeholder", "Password")
-                            .prop_signal("value", login.password.signal_cloned())
-                            .with_node!(input => {
-                                .event(clone!(login => move |_: events::Input| {
-                                    login.password.set(input.value());
-                                }))
-                            })
-                        }),
-                        html!("div", {
-                            .style("display", "flex")
-                            .style("justify-content", "flex-end")
-                            .child_signal(app.server_status.signal_cloned().map(clone!(login, app => move |x| {
-                                if let Some(x) = x {
-                                    if x.activated {
-                                        Some(html!("button", {
-                                            .text("Login")
-                                            .event_with_options(&EventOptions::preventable(), clone!(login, app => move |e: events::Click| {
-                                                e.prevent_default();
-                                                Self::login(login.clone(), app.clone());
-                                            }))
-                                        }))
-                                    } else {
-                                        Some(html!("button", {
-                                            .text("Create Account")
-                                            .event_with_options(&EventOptions::preventable(), clone!(login, app => move |e: events::Click| {
-                                                e.prevent_default();
-                                                Self::register(login.clone(), app.clone());
-                                            }))
-                                        }))
-                                    }
-                                } else {
-                                    None
-                                }
-                            })))
-                        })
-                    ])
-                })
-            ])
-        })
-    }
-
-    pub fn render(login: Rc<Self>, app: Rc<App>) -> Dom {
-        html!("div", {
-            .class("main")
-            .children(&mut [
-                Self::render_topbar(login.clone()),
-                html!("div", {
-                    .class("topbar-spacing")
-                }),
-                Self::render_main(login, app),
-            ])
-        })
+        }
     }
 }

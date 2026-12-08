@@ -14,10 +14,10 @@ mod migration;
 #[allow(dead_code)]
 mod query;
 mod reader;
+mod route;
 mod settings;
 mod settings_categories;
 mod settings_download_queue;
-mod settings_manage_downloads;
 mod settings_migrate;
 mod settings_source;
 mod tracker_login;
@@ -25,14 +25,14 @@ mod tracker_redirect;
 mod updates;
 mod utils;
 
+use dioxus::prelude::*;
 use utils::{apply_theme_color, initialize_urls, local_storage, window};
-use wasm_bindgen::{prelude::*, JsCast};
-
-use app::App;
+use wasm_bindgen::{JsCast, prelude::*};
 use web_sys::MediaQueryListEvent;
 
-#[wasm_bindgen(start)]
-pub async fn main_js() -> Result<(), JsValue> {
+use route::Route;
+
+fn main() {
     #[cfg(debug_assertions)]
     console_error_panic_hook::set_once();
     wasm_logger::init(wasm_logger::Config::default());
@@ -63,7 +63,10 @@ pub async fn main_js() -> Result<(), JsValue> {
 
     closure.forget();
 
-    dominator::append_dom(&dominator::body(), App::render(App::new()));
+    dioxus::launch(App);
+}
 
-    Ok(())
+#[component]
+fn App() -> Element {
+    rsx! { Router::<Route> {} }
 }

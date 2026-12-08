@@ -12,7 +12,7 @@ backend = "http://localhost:3030/image"
 # match tanoshi-builder DART_SASS_VERSION
 sass = "1.106.1"
 # must match the wasm-bindgen crate version in Cargo.lock
-wasm_bindgen = "0.2.129"
+wasm_bindgen = "0.2.130"
 wasm_opt = "version_133"
 
 [serve]

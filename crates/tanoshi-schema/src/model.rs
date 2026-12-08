@@ -1,10 +1,7 @@
-use std::sync::Arc;
-
-use futures_signals::{signal::Mutable, signal_vec::MutableVec};
 use serde::{Deserialize, Serialize};
 
 mod download_queue;
-pub use download_queue::{DownloadQueueRow, DownloadQueueState, DownloadQueueUpdate};
+pub use download_queue::{DownloadQueueState, DownloadQueueUpdate};
 
 #[derive(Debug, Clone)]
 pub struct Source {
@@ -60,7 +57,7 @@ pub struct Category {
     pub count: i64,
 }
 
-#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 pub enum TriState {
     #[default]
     Ignored = 0,
@@ -68,7 +65,7 @@ pub enum TriState {
     Excluded = 2,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub enum InputType {
     String(String),
     Number(f64),
@@ -109,32 +106,34 @@ impl std::fmt::Display for InputType {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+/// A source filter or preference. The wire format is the same as the
+/// GraphQL `InputList` scalar: each state field is the plain value.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub enum Input {
     Text {
         name: String,
-        state: Mutable<Option<String>>,
+        state: Option<String>,
     },
     Checkbox {
         name: String,
-        state: Mutable<Option<bool>>,
+        state: Option<bool>,
     },
     Select {
         name: String,
         values: Vec<InputType>,
-        state: Mutable<Option<i64>>,
+        state: Option<i64>,
     },
     Group {
         name: String,
-        state: Arc<MutableVec<Input>>,
+        state: Vec<Input>,
     },
     Sort {
         name: String,
         values: Vec<InputType>,
-        selection: Mutable<Option<(i64, bool)>>,
+        selection: Option<(i64, bool)>,
     },
     State {
         name: String,
-        selected: Mutable<Option<TriState>>,
+        selected: Option<TriState>,
     },
 }

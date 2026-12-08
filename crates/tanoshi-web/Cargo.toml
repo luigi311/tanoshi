@@ -7,21 +7,26 @@ description = "Tanoshi Web"
 repository = "https://github.com/luigi311/tanoshi"
 license = "MIT"
 
-[lib]
-crate-type = ["cdylib"]
-
 [dependencies]
 tanoshi-schema = { path = "../tanoshi-schema" }
 console_error_panic_hook = "0.1"
-dominator = "0.5"
+# 0.8 alpha so the port needs little rework when 0.8 is stable. "minimal" is
+# rsx, html, signals and hooks; "document" provides history(); "mounted" lets
+# components reach their DOM elements.
+dioxus = { version = "=0.8.0-alpha.4", default-features = false, features = [
+    "web",
+    "router",
+    "minimal",
+    "mounted",
+    "document",
+] }
 log = { version = "0.4" }
 wasm-logger = "0.2"
 chrono = { version = "0.4", features = ["serde"] }
-wasm-bindgen = "0.2.129"
+wasm-bindgen = "0.2.130"
 wasm-bindgen-futures = "0.4"
 serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
-futures-signals = "0.3"
 futures = "0.3"
 # Enable browser timers for the WebSocket client's keepalive dependency.
 futures-timer = { version = "3", features = ["wasm-bindgen"] }
@@ -40,11 +45,19 @@ urlencoding = "2"
 version = "0.3"
 features = [
     "AbortController",
+    "AddEventListenerOptions",
+    "Event",
+    "EventTarget",
+    "HtmlElement",
+    "HtmlInputElement",
+    "History",
+    "KeyboardEvent",
     "AbortSignal",
     "Cache",
     "CacheStorage",
     "CssStyleDeclaration",
     "Document",
+    "DomTokenList",
     "DomRect",
     "Element",
     "ErrorEvent",

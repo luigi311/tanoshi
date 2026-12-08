@@ -1,14 +1,12 @@
+use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
-use futures::{
-    future::{abortable, AbortHandle},
-    Future,
-};
-use futures_signals::signal::{self, Mutable, Signal};
+use dioxus::core::{Runtime, RuntimeGuard, ScopeId, Task, current_scope_id};
+use dioxus::prelude::*;
 use wasm_bindgen::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 use web_sys::{Document, History, HtmlElement, Storage, Window};
+
+use crate::route::Route;
 
 thread_local! {
     static WINDOW: Window = web_sys::window().unwrap_throw();
@@ -23,87 +21,181 @@ thread_local! {
     static IS_TAURI: std::cell::RefCell<bool> = const { std::cell::RefCell::new(false) };
 }
 
-pub struct AsyncState {
-    id: usize,
-    handle: AbortHandle,
+/// Runs one async job at a time for the component that created it, like a
+/// request slot: starting a new job cancels the previous one (which also aborts
+/// its HTTP request, see `query::post_json`), and the job is cancelled when
+/// that component unmounts, even if the job was started from a child.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Loader {
+    scope: ScopeId,
+    loading: Signal<bool>,
+    task: CopyValue<Option<Task>>,
+    generation: CopyValue<u64>,
 }
 
-impl AsyncState {
-    fn new(handle: AbortHandle) -> Self {
-        static ID: AtomicUsize = AtomicUsize::new(0);
-        let id = ID.fetch_add(1, Ordering::SeqCst);
-
-        Self { id, handle }
-    }
+pub fn use_loader() -> Loader {
+    use_hook(|| Loader {
+        scope: current_scope_id(),
+        loading: Signal::new(false),
+        task: CopyValue::new(None),
+        generation: CopyValue::new(0),
+    })
 }
 
-pub struct AsyncLoader {
-    loading: Mutable<Option<AsyncState>>,
-}
-
-impl Default for AsyncLoader {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl AsyncLoader {
-    pub fn new() -> Self {
-        Self {
-            loading: Mutable::new(None),
-        }
-    }
-
-    pub fn cancel(&self) {
-        self.replace(None)
-    }
-
-    pub fn replace(&self, value: Option<AsyncState>) {
-        let mut loading = self.loading.lock_mut();
-        if let Some(state) = loading.as_mut() {
-            state.handle.abort();
-        }
-        *loading = value;
-    }
-
-    pub fn load<F>(&self, fut: F)
-    where
-        F: Future<Output = ()> + 'static,
-    {
-        // Box before handing off so the abort/bookkeeping below is compiled
-        // once rather than once per call site (there are dozens).
+impl Loader {
+    pub fn load(self, fut: impl Future<Output = ()> + 'static) {
+        // Box before spawning so the bookkeeping below is compiled once rather
+        // than once per call site.
         self.load_boxed(Box::pin(fut))
     }
 
-    fn load_boxed(&self, fut: Pin<Box<dyn Future<Output = ()>>>) {
-        let (fut, handle) = abortable(fut);
-
-        let state = AsyncState::new(handle);
-        let id = state.id;
-
-        self.replace(Some(state));
-
-        let loading = self.loading.clone();
-
-        spawn_local(async move {
-            match fut.await {
-                Ok(()) => {
-                    let mut loading = loading.lock_mut();
-
-                    if let Some(current_id) = loading.as_ref().map(|x| x.id)
-                        && current_id == id {
-                            *loading = None;
-                        }
-                }
-                Err(e) => {
-                    error!("failed to spawn task: {e}");
-                }
+    fn load_boxed(mut self, fut: Pin<Box<dyn Future<Output = ()>>>) {
+        if let Some(task) = self.task.take() {
+            task.cancel();
+        }
+        let generation = *self.generation.peek() + 1;
+        self.generation.set(generation);
+        if !*self.loading.peek() {
+            self.loading.set(true);
+        }
+        let task = Runtime::current().spawn(self.scope, async move {
+            fut.await;
+            if *self.generation.peek() == generation {
+                self.task.set(None);
+                self.loading.set(false);
             }
         });
+        self.task.set(Some(task));
     }
 
-    pub fn is_loading(&self) -> impl Signal<Item = bool> + use<> {
-        self.loading.signal_ref(|x| x.is_some())
+    pub fn cancel(mut self) {
+        if let Some(task) = self.task.take() {
+            task.cancel();
+        }
+        if *self.loading.peek() {
+            self.loading.set(false);
+        }
+    }
+
+    pub fn is_loading(&self) -> bool {
+        (self.loading)()
+    }
+}
+
+/// Sets a signal only when the value changed, so readers are not rerun.
+pub trait SetNeq<T> {
+    fn set_neq(&mut self, value: T);
+}
+
+impl<T: PartialEq + 'static> SetNeq<T> for Signal<T> {
+    fn set_neq(&mut self, value: T) {
+        if *self.peek() != value {
+            self.set(value);
+        }
+    }
+}
+
+/// Adds a listener on `window` for as long as the calling component is
+/// mounted. The handler runs inside the Dioxus runtime, so it can use signals.
+pub fn use_window_listener(event: &'static str, handler: impl FnMut(web_sys::Event) + 'static) {
+    use_window_listener_with(event, false, handler)
+}
+
+pub fn use_window_listener_with(
+    event: &'static str,
+    passive: bool,
+    handler: impl FnMut(web_sys::Event) + 'static,
+) {
+    struct Listener {
+        event: &'static str,
+        closure: Closure<dyn FnMut(web_sys::Event)>,
+    }
+
+    impl Drop for Listener {
+        fn drop(&mut self) {
+            let _ = window().remove_event_listener_with_callback(
+                self.event,
+                self.closure.as_ref().unchecked_ref(),
+            );
+        }
+    }
+
+    let listener = use_hook(move || {
+        let handler = std::cell::RefCell::new(handler);
+        let closure: Closure<dyn FnMut(web_sys::Event)> =
+            Closure::new(Runtime::wrap_closure(move |event| {
+                (handler.borrow_mut())(event)
+            }));
+        let options = web_sys::AddEventListenerOptions::new();
+        options.set_passive(passive);
+        let _ = window().add_event_listener_with_callback_and_add_event_listener_options(
+            event,
+            closure.as_ref().unchecked_ref(),
+            &options,
+        );
+        CopyValue::new(Some(Listener { event, closure }))
+    });
+    use_drop(move || {
+        let mut listener = listener;
+        listener.set(None);
+    });
+}
+
+/// Runs `f` before the next repaint, inside the Dioxus runtime.
+pub fn request_animation_frame(f: impl FnOnce() + 'static) {
+    let runtime = Runtime::current();
+    let cb = Closure::once_into_js(move || {
+        let _guard = RuntimeGuard::new(runtime);
+        f();
+    });
+    let _ = window().request_animation_frame(cb.unchecked_ref());
+}
+
+/// Back to the previous page, or to the library when the app was opened here.
+pub fn go_back() {
+    if history().length().unwrap_or(0) > 1 {
+        let _ = history().back();
+    } else {
+        navigator().push(Route::Root {});
+    }
+}
+
+/// Replaces the URL without rerendering the router, for state that is mirrored
+/// into the URL (the reader's page, the catalogue's query). This bypasses the
+/// router's history on purpose: `WebHistory::replace` scrolls to the top, which
+/// would throw the continuous reader back to the first page on every update.
+/// The existing state is kept, since the router stores scroll positions there.
+pub fn replace_url(url: &str) {
+    let history = history();
+    let state = history.state().unwrap_or(JsValue::NULL);
+    if let Err(e) = history.replace_state_with_url(&state, "", Some(url)) {
+        error!("error replace_state_with_url: {e:?}");
+    }
+}
+
+pub fn parse_date(value: &str) -> Option<chrono::NaiveDateTime> {
+    chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f").ok()
+}
+
+pub fn days_ago(at: chrono::NaiveDateTime) -> String {
+    let timestamp = js_sys::Date::now();
+    let secs: i64 = (timestamp / 1000.0).floor() as i64;
+    let nanos: u32 = (timestamp as u32 % 1000) * 1_000_000;
+    let today = chrono::DateTime::from_timestamp(secs, nanos)
+        .map(|dt| dt.naive_utc())
+        .unwrap_or_default();
+    let days = today.date().signed_duration_since(at.date()).num_days();
+
+    if days == 0 {
+        "Today".to_string()
+    } else if days == 1 {
+        "Yesterday".to_string()
+    } else if days > 1 && days <= 7 {
+        format!("{days} Days Ago")
+    } else if days > 7 && days < 31 {
+        format!("{} Weeks Ago", days / 7)
+    } else {
+        format!("{} Months Ago", days / 30)
     }
 }
 
@@ -194,10 +286,6 @@ pub fn format_number_title(number: f64, title: &str) -> String {
 
 pub fn is_tauri() -> bool {
     IS_TAURI.with(|v| *v.borrow())
-}
-
-pub fn is_tauri_signal() -> impl Signal<Item = bool> {
-    signal::always(is_tauri())
 }
 
 pub fn image_proxy_host() -> String {

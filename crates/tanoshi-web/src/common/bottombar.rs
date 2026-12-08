@@ -1,155 +1,57 @@
-use std::rc::Rc;
+use dioxus::prelude::*;
+use wasm_bindgen::UnwrapThrowExt;
 
 use crate::{
     catalogue_list,
-    common::events,
-    utils::{is_tauri_signal, local_storage},
+    common::icons,
+    route::Route,
+    utils::{is_tauri, local_storage},
 };
 
-use super::{Route, SettingCategory};
-use dominator::{html, link, svg, Dom};
-use futures_signals::signal::SignalExt;
-use wasm_bindgen::UnwrapThrowExt;
-
-pub struct Bottombar {}
-
-impl Bottombar {
-    #[allow(dead_code)]
-    pub fn new() -> Rc<Self> {
-        Rc::new(Bottombar {})
+#[component]
+pub fn Bottombar() -> Element {
+    let route = use_route::<Route>();
+    let active = |is_active: bool| if is_active { "active" } else { "" };
+    rsx! {
+        div { class: "bottombar", class: if is_tauri() { "tauri" },
+            Link {
+                to: Route::Root {},
+                class: active(matches!(route, Route::LibraryList {} | Route::DefaultLibrary {} | Route::Library { .. })),
+                BarIcon { d: icons::LIBRARY }
+                span { "Library" }
+            }
+            Link {
+                to: Route::CatalogueList {},
+                class: active(matches!(route, Route::CatalogueList {})),
+                onclick: |_| local_storage().delete(catalogue_list::STORAGE_KEY).unwrap_throw(),
+                BarIcon { d: icons::COLLECTION }
+                span { "Catalogue" }
+            }
+            Link {
+                to: Route::Updates {},
+                class: active(matches!(route, Route::Updates {})),
+                BarIcon { d: icons::BELL }
+                span { "Updates" }
+            }
+            Link {
+                to: Route::Histories {},
+                class: active(matches!(route, Route::Histories {})),
+                BarIcon { d: icons::CLOCK }
+                span { "History" }
+            }
+            Link {
+                to: Route::Settings {},
+                class: active(route.is_settings()),
+                BarIcon { d: icons::COG, d2: icons::COG_CENTER }
+                span { "Settings" }
+            }
+        }
     }
+}
 
-    pub fn render() -> Dom {
-        html!("div", {
-            .class("bottombar")
-            .class_signal("tauri", is_tauri_signal())
-            .children(&mut [
-                link!(Route::Root.url(), {
-                    .class_signal("active", Route::signal().map(|x| matches!(x, Route::LibraryList | Route::Library(_))))
-                    .children(&mut [
-                        svg!("svg", {
-                            .attr("xmlns", "http://www.w3.org/2000/svg")
-                            .attr("viewBox", "0 0 24 24")
-                            .attr("stroke", "currentColor")
-                            .attr("fill", "none")
-                            .children(&mut [
-                                svg!("path", {
-                                    .attr("stroke-linecap", "round")
-                                    .attr("stroke-linejoin", "round")
-                                    .attr("stroke-width", "1")
-                                    .class("heroicon-ui")
-                                    .attr("d", "M8 14v3m4-3v3m4-3v3M3 21h18M3 10h18M3 7l9-4 9 4M4 10h16v11H4V10z")
-                                })
-                            ])
-                        }),
-                        html!("span", {
-                            .text("Library")
-                        })
-                    ])
-                }),
-                link!(Route::CatalogueList.url(), {
-                    .class_signal("active", Route::signal().map(|x| matches!(x, Route::CatalogueList)))
-                    .event(|_:events::Click| {
-                        local_storage().delete(catalogue_list::STORAGE_KEY).unwrap_throw();
-                    })
-                    .children(&mut [
-                        svg!("svg", {
-                            .attr("xmlns", "http://www.w3.org/2000/svg")
-                            .attr("viewBox", "0 0 24 24")
-                            .attr("stroke", "currentColor")
-                            .attr("fill", "none")
-                            .children(&mut [
-                                svg!("path", {
-                                    .attr("stroke-linecap", "round")
-                                    .attr("stroke-linejoin", "round")
-                                    .attr("stroke-width", "1")
-                                    .class("heroicon-ui")
-                                    .attr("d", "M19 11H5m14 0a2 2 0 012 2v6a2 2 0 01-2 2H5a2 2 0 01-2-2v-6a2 2 0 012-2m14 0V9a2 2 0 00-2-2M5 11V9a2 2 0 012-2m0 0V5a2 2 0 012-2h6a2 2 0 012 2v2M7 7h10")
-                                })
-                            ])
-                        }),
-                        html!("span", {
-                            .text("Catalogue")
-                        })
-                    ])
-                }),
-                link!(Route::Updates.url(), {
-                    .class_signal("active", Route::signal().map(|x| matches!(x, Route::Updates)))
-                    .children(&mut [
-                        svg!("svg", {
-                            .attr("xmlns", "http://www.w3.org/2000/svg")
-                            .attr("viewBox", "0 0 24 24")
-                            .attr("stroke", "currentColor")
-                            .attr("fill", "none")
-                            .children(&mut [
-                                svg!("path", {
-                                    .attr("stroke-linecap", "round")
-                                    .attr("stroke-linejoin", "round")
-                                    .attr("stroke-width", "1")
-                                    .class("heroicon-ui")
-                                    .attr("d", "M15 17h5l-1.405-1.405A2.032 2.032 0 0118 14.158V11a6.002 6.002 0 00-4-5.659V5a2 2 0 10-4 0v.341C7.67 6.165 6 8.388 6 11v3.159c0 .538-.214 1.055-.595 1.436L4 17h5m6 0v1a3 3 0 11-6 0v-1m6 0H9")
-                                })
-                            ])
-                        }),
-                        html!("span", {
-                            .text("Updates")
-                        })
-                    ])
-                }),
-                link!(Route::Histories.url(), {
-                    .class_signal("active", Route::signal().map(|x| matches!(x, Route::Histories)))
-                    .children(&mut [
-                        svg!("svg", {
-                            .attr("xmlns", "http://www.w3.org/2000/svg")
-                            .attr("viewBox", "0 0 24 24")
-                            .attr("stroke", "currentColor")
-                            .attr("fill", "none")
-                            .children(&mut [
-                                svg!("path", {
-                                    .attr("stroke-linecap", "round")
-                                    .attr("stroke-linejoin", "round")
-                                    .attr("stroke-width", "1")
-                                    .class("heroicon-ui")
-                                    .attr("d", "M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z")
-                                })
-                            ])
-                        }),
-                        html!("span", {
-                            .text("History")
-                        })
-                    ])
-                }),
-                link!(Route::Settings(SettingCategory::None).url(), {
-                    .class_signal("active", Route::signal().map(|x| matches!(x, Route::Settings(_))))
-                    .children(&mut [
-                        svg!("svg", {
-                            .attr("xmlns", "http://www.w3.org/2000/svg")
-                            .attr("viewBox", "0 0 24 24")
-                            .attr("stroke", "currentColor")
-                            .attr("fill", "none")
-                            .children(&mut [
-                                svg!("path", {
-                                    .attr("stroke-linecap", "round")
-                                    .attr("stroke-linejoin", "round")
-                                    .attr("stroke-width", "1")
-                                    .class("heroicon-ui")
-                                    .attr("d", "M10.325 4.317c.426-1.756 2.924-1.756 3.35 0a1.724 1.724 0 002.573 1.066c1.543-.94 3.31.826 2.37 2.37a1.724 1.724 0 001.065 2.572c1.756.426 1.756 2.924 0 3.35a1.724 1.724 0 00-1.066 2.573c.94 1.543-.826 3.31-2.37 2.37a1.724 1.724 0 00-2.572 1.065c-.426 1.756-2.924 1.756-3.35 0a1.724 1.724 0 00-2.573-1.066c-1.543.94-3.31-.826-2.37-2.37a1.724 1.724 0 00-1.065-2.572c-1.756-.426-1.756-2.924 0-3.35a1.724 1.724 0 001.066-2.573c-.94-1.543.826-3.31 2.37-2.37.996.608 2.296.07 2.572-1.065z")
-                                }),
-                                svg!("path", {
-                                    .attr("stroke-linecap", "round")
-                                    .attr("stroke-linejoin", "round")
-                                    .attr("stroke-width", "1")
-                                    .class("heroicon-ui")
-                                    .attr("d", "M15 12a3 3 0 11-6 0 3 3 0 016 0z")
-                                }),
-                            ])
-                        }),
-                        html!("span", {
-                            .text("Settings")
-                        })
-                    ])
-                }),
-            ])
-        })
+#[component]
+fn BarIcon(d: &'static str, #[props(default)] d2: Option<&'static str>) -> Element {
+    rsx! {
+        icons::Outline { d, d2, class: "", width: "1", path_class: "heroicon-ui" }
     }
 }

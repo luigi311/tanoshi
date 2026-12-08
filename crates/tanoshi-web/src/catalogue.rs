@@ -1,658 +1,436 @@
-use std::rc::Rc;
-
-use crate::{
-    common::{snackbar, Cover, InputList, Spinner},
-    migration,
-    query,
-    utils::{history, local_storage, window, AsyncLoader},
-};
-use dominator::{clone, events, html, routing, svg, with_node, Dom, EventOptions};
-use futures_signals::signal::{Mutable, Signal, SignalExt};
-use futures_signals::signal_vec::{MutableVec, SignalVecExt};
+use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
-use wasm_bindgen::{JsValue, UnwrapThrowExt};
-use web_sys::HtmlInputElement;
+use wasm_bindgen::UnwrapThrowExt;
+
+use crate::common::{Cover, CoverCard, Input, InputListSheet, Spinner, icons, snackbar};
+use crate::migration;
+use crate::query;
+use crate::route::Route;
+use crate::utils::{go_back, local_storage, replace_url, use_loader};
 
 pub const STORAGE_KEY: &str = "catalogue";
 
-macro_rules! map_data_to_cover {
-    ($data:ident, $catalogue:ident, $field:tt) => {
-        let covers = $data
-            .$field
-            .iter()
-            .map(|item| {
-                Cover::new(
-                    item.id,
-                    $catalogue.source_id,
-                    item.path.clone(),
-                    item.title.clone(),
-                    item.cover_url.clone(),
-                    item.is_favorite,
-                    None,
-                    0,
-                )
-            })
-            .collect();
-        let mut cover_list = $catalogue.cover_list.lock_mut();
-        if $catalogue.page.get() == 1 {
-            cover_list.replace_cloned(covers);
-        } else if $catalogue.page.get() > 0 {
-            cover_list.extend(covers);
-        }
-    };
-}
-
-#[derive(Deserialize, Serialize)]
+/// A source's manga, kept in local storage so going back from a manga shows
+/// the same page of results.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
-pub struct Catalogue {
+struct CatalogueState {
     source_id: i64,
-    source_name: Mutable<String>,
-    keyword: Mutable<Option<String>>,
-    latest: Mutable<bool>,
-    page: Mutable<i64>,
-    is_search: Mutable<bool>,
-    is_filter: Mutable<bool>,
-    cover_list: MutableVec<Cover>,
-    input_list_modal: Rc<InputList>,
-    #[serde(skip)]
-    loader: AsyncLoader,
-    #[serde(skip)]
-    spinner: Rc<Spinner>,
-    #[serde(skip)]
-    migration_state: Mutable<Option<migration::MigrationState>>,
-    #[serde(skip)]
-    pending_migration: Mutable<Option<Cover>>,
+    source_name: String,
+    keyword: Option<String>,
+    latest: bool,
+    page: i64,
+    is_search: bool,
+    is_filter: bool,
+    cover_list: Vec<Cover>,
+    filters: Vec<Input>,
 }
 
-impl Default for Catalogue {
+impl Default for CatalogueState {
     fn default() -> Self {
         Self {
             source_id: 0,
-            source_name: Mutable::new("Catalogue".to_string()),
-            keyword: Mutable::new(None),
-            latest: Mutable::new(false),
-            page: Mutable::new(1),
-            is_search: Mutable::new(false),
-            is_filter: Mutable::new(false),
-            cover_list: MutableVec::new(),
-            input_list_modal: Rc::new(InputList::new(true)),
-            spinner: Spinner::new(),
-            loader: AsyncLoader::new(),
-            migration_state: Mutable::new(None),
-            pending_migration: Mutable::new(None),
+            source_name: "Catalogue".to_string(),
+            keyword: None,
+            latest: false,
+            page: 1,
+            is_search: false,
+            is_filter: false,
+            cover_list: Vec::new(),
+            filters: Vec::new(),
         }
     }
 }
 
-impl Catalogue {
-    pub fn new(source_id: i64) -> Rc<Self> {
-        let mut catalogue = local_storage()
+impl CatalogueState {
+    fn load() -> Option<Self> {
+        local_storage()
             .get(STORAGE_KEY)
             .unwrap_throw()
-            .and_then(|object_str| serde_json::from_str(&object_str).ok())
-            .unwrap_or_else(|| Self {
-                source_id,
-                ..Default::default()
-            });
+            .and_then(|state| serde_json::from_str(&state).ok())
+    }
 
-        // Consume the migration state on first entry so it isn't restored on
-        // a later revisit. The Cancel button and successful migrate_to both
-        // also call migration::clear().
-        let ms = migration::get();
-        let entering_migrate_mode = ms.as_ref().is_some_and(|s| s.to_source_id == source_id);
-        if entering_migrate_mode {
+    fn save(&self) {
+        let state = serde_json::to_string(self).unwrap_throw();
+        local_storage().set(STORAGE_KEY, &state).unwrap_throw();
+    }
+
+    fn url(&self) -> String {
+        if self.latest {
+            return format!("/catalogue/{}/latest", self.source_id);
+        }
+        match &self.keyword {
+            Some(query) => format!(
+                "/catalogue/{}?query={}",
+                self.source_id,
+                urlencoding::encode(query)
+            ),
+            None => format!("/catalogue/{}", self.source_id),
+        }
+    }
+}
+
+/// `/catalogue/:source_id`, popular manga or a search.
+#[component]
+pub fn Catalogue(source_id: i64, query: Option<String>, keyword: Option<String>) -> Element {
+    // `keyword` is the name older links used for `query`.
+    let query = query.or(keyword);
+    rsx! {
+        CataloguePage { key: "{source_id}-{query:?}", source_id, latest: false, query }
+    }
+}
+
+/// `/catalogue/:source_id/latest`
+#[component]
+pub fn CatalogueLatest(source_id: i64) -> Element {
+    rsx! {
+        CataloguePage { key: "{source_id}-latest", source_id, latest: true, query: None }
+    }
+}
+
+fn to_covers<'a>(
+    source_id: i64,
+    items: impl Iterator<Item = (i64, &'a str, &'a str, &'a str, bool)>,
+) -> Vec<Cover> {
+    items
+        .map(|(id, path, title, cover_url, is_favorite)| {
+            Cover::new(
+                id,
+                source_id,
+                path.to_string(),
+                title.to_string(),
+                cover_url.to_string(),
+                is_favorite,
+                None,
+                0,
+            )
+        })
+        .collect()
+}
+
+async fn fetch_page(state: &CatalogueState) -> Result<(String, Vec<Cover>), String> {
+    let (source_id, page) = (state.source_id, state.page);
+    macro_rules! covers {
+        ($data:ident . $field:ident) => {
+            (
+                $data.source.name,
+                to_covers(
+                    source_id,
+                    $data.$field.iter().map(|m| {
+                        (
+                            m.id,
+                            m.path.as_str(),
+                            m.title.as_str(),
+                            m.cover_url.as_str(),
+                            m.is_favorite,
+                        )
+                    }),
+                ),
+            )
+        };
+    }
+    let result = if let Some(keyword) = state.keyword.clone() {
+        query::fetch_manga_from_source(source_id, page, Some(keyword), None)
+            .await
+            .map(|data| covers!(data.browse_source))
+    } else if state.is_filter {
+        query::fetch_manga_from_source(source_id, page, None, Some(state.filters.clone()))
+            .await
+            .map(|data| covers!(data.browse_source))
+    } else if state.latest {
+        query::get_latest_manga(source_id, page)
+            .await
+            .map(|data| covers!(data.get_latest_manga))
+    } else {
+        query::get_popular_manga(source_id, page)
+            .await
+            .map(|data| covers!(data.get_popular_manga))
+    };
+    result.map_err(|e| format!("Fetch manga from source failed: {e}"))
+}
+
+#[component]
+fn CataloguePage(source_id: i64, latest: bool, query: Option<String>) -> Element {
+    let loader = use_loader();
+    // Consumed once, so a later visit doesn't restore it. Cancel and a
+    // finished migration clear it too.
+    let mut migration_state = use_signal(|| {
+        let ms = migration::get().filter(|s| s.to_source_id == source_id);
+        if ms.is_some() {
             migration::clear();
         }
-
-        // Discard source-specific fields when the restored state belongs to a
-        // different source (don't flash stale data), or when entering migrate
-        // mode: render() only fetches when cover_list is empty, so a cached
-        // same-source grid would otherwise shadow the prefilled search query.
-        if catalogue.source_id != source_id || entering_migrate_mode {
-            catalogue.cover_list = MutableVec::new();
-            catalogue.page = Mutable::new(1);
-            catalogue.latest = Mutable::new(false);
-            catalogue.keyword = Mutable::new(None);
-            catalogue.is_filter = Mutable::new(false);
-        }
-
-        catalogue.source_id = source_id;
-
-        let rc = Rc::new(catalogue);
-        rc.migration_state.set(ms);
-        rc
-    }
-
-    pub fn serialize_into_json(&self) -> String {
-        serde_json::to_string(self).unwrap_throw()
-    }
-
-    pub fn fetch_source_filters(catalogue: Rc<Self>) {
-        catalogue.spinner.set_active(true);
-        catalogue.loader.load(clone!(catalogue => async move {
-            match query::fetch_source_filters(catalogue.source_id).await {
-                Ok(data) => {
-                    catalogue.input_list_modal.set(data.source.filters);
-                }
-                Err(e) => {
-                    snackbar::show(format!("Fetch manga from source failed: {}", e))
-                }
-            }
-            catalogue.spinner.set_active(false);
-        }))
-    }
-
-    pub fn fetch_mangas(catalogue: Rc<Self>) {
-        catalogue.replace_state_with_url();
-        catalogue.spinner.set_active(true);
-        catalogue.loader.load(clone!(catalogue => async move {
-            match catalogue.keyword.get_cloned() { Some(keyword) => {
-                match query::fetch_manga_from_source(catalogue.source_id, catalogue.page.get(), Some(keyword), None).await {
-                    Ok(data) => {
-                        catalogue.source_name.set(data.source.name);
-                        map_data_to_cover!(data, catalogue, browse_source);
-                    }
-                    Err(e) => {
-                        snackbar::show(format!("Fetch manga from source failed: {}", e))
-                    }
-                }
-            } _ => if catalogue.is_filter.get() {
-                match query::fetch_manga_from_source(catalogue.source_id, catalogue.page.get(), None, Some(catalogue.input_list_modal.input_list.lock_ref().to_vec())).await {
-                    Ok(data) => {
-                        catalogue.source_name.set(data.source.name.clone());
-                        map_data_to_cover!(data, catalogue, browse_source);
-                    }
-                    Err(e) => {
-                        snackbar::show(format!("Fetch manga from source failed: {}", e))
-                    }
-                }
-            } else if catalogue.latest.get() {
-                match query::get_latest_manga(catalogue.source_id, catalogue.page.get()).await {
-                    Ok(data) => {
-                        catalogue.source_name.set(data.source.name.clone());
-                        map_data_to_cover!(data, catalogue, get_latest_manga);
-                    }
-                    Err(e) => {
-                        snackbar::show(format!("Fetch manga from source failed: {}", e))
-                    }
-                }
-            } else {
-                match query::get_popular_manga(catalogue.source_id, catalogue.page.get()).await {
-                    Ok(data) => {
-                        catalogue.source_name.set(data.source.name.clone());
-                        map_data_to_cover!(data, catalogue, get_popular_manga);
-                    }
-                    Err(e) => {
-                        snackbar::show(format!("Fetch manga from source failed: {}", e))
-                    }
-                }
-            }}
-
-            let state =  catalogue.serialize_into_json();
-            local_storage().set(STORAGE_KEY, state.as_str()).unwrap_throw();
-            catalogue.spinner.set_active(false);
-        }));
-    }
-
-    fn replace_state_with_url(&self) {
-        let url = if self.latest.get() {
-            format!("/catalogue/{}/latest", self.source_id,)
-        } else {
-            let mut param = vec![];
-
-            if let Some(query) = self.keyword.get_cloned() {
-                let q = urlencoding::encode(&query);
-                param.push(format!("query={}", q));
+        ms
+    });
+    let mut state = use_signal(|| {
+        let mut state = CatalogueState::load().unwrap_or_default();
+        // Don't flash another source's results, and don't let a cached grid
+        // shadow the migration's prefilled search.
+        if state.source_id != source_id || migration_state.peek().is_some() {
+            state = CatalogueState {
+                filters: if state.source_id == source_id {
+                    std::mem::take(&mut state.filters)
+                } else {
+                    Vec::new()
+                },
+                ..Default::default()
             };
-
-            // if let Ok(filters) = serde_json::to_string(&self.input_list_modal.input_list) {
-            //     param.push(format!("filters={}", filters));
-            // };
-
-            if param.is_empty() {
-                format!("/catalogue/{}", self.source_id,)
-            } else {
-                format!("/catalogue/{}?{}", self.source_id, param.join("&"))
-            }
-        };
-
-        if let Err(e) = history().replace_state_with_url(&JsValue::null(), "", Some(&url)) {
-            let message = e
-                .as_string()
-                .unwrap_or_else(|| "unknown reason".to_string());
-
-            error!("error replace_state_with_url: {}", message);
         }
-    }
+        state.source_id = source_id;
+        state.is_search = query.is_some();
+        state.keyword = query.clone();
+        state.latest = latest;
+        state
+    });
+    let mut filters = use_signal(|| state.peek().filters.clone());
+    let mut show_filters = use_signal(|| false);
+    let mut search_text = use_signal(|| query.clone().unwrap_or_default());
+    let mut pending_migration = use_signal(|| None::<Cover>);
 
-    pub fn render_topbar(catalogue: Rc<Self>) -> Dom {
-        html!("div", {
-            .class("topbar")
-            .child_signal(catalogue.is_search.signal().map(|is_search| {
-                (!is_search).then(|| html!("button", {
-                    .style("display", "flex")
-                    .style("align-items", "center")
-                    .event(|_: events::Click| {
-                        let history = window().history().unwrap();
-                        if history.length().unwrap() > 1 {
-                            let _ = history.back();
-                        } else {
-                            routing::go_to_url("/");
-                        }
-                    })
-                    .children(&mut [
-                        svg!("svg", {
-                            .attr("xmlns", "http://www.w3.org/2000/svg")
-                            .attr("fill", "none")
-                            .attr("viewBox", "0 0 24 24")
-                            .attr("stroke", "currentColor")
-                            .class("icon")
-                            .children(&mut [
-                                svg!("path", {
-                                    .attr("stroke-linecap", "round")
-                                    .attr("stroke-linejoin", "round")
-                                    .attr("stroke-width", "2")
-                                    .attr("d", "M15 19l-7-7 7-7")
-                                })
-                            ])
-                        }),
-                        html!("span", {
-                            .text("Sources")
-                        })
-                    ])
-                }))
-            }))
-            .child_signal(catalogue.is_search.signal().map(clone!(catalogue => move |is_search| {
-                if is_search {
-                    Some(html!("input" => HtmlInputElement, {
-                        .style("width", "100%")
-                        .attr("placeholder", "Search")
-                        .attr("type", "text")
-                        .attr("value", &catalogue.keyword.get_cloned().unwrap_or_default())
-                        .with_node!(input => {
-                            .event_with_options(&EventOptions::preventable(), clone!(catalogue => move |e: events::KeyDown| {
-                                if e.key() == "Enter" {
-                                    e.prevent_default();
-                                    catalogue.cover_list.lock_mut().clear();
-                                    catalogue.page.set_neq(1);
-                                    if !input.value().is_empty() {
-                                        catalogue.keyword.set_neq(Some(input.value()));
-                                        Self::fetch_mangas(catalogue.clone());
-                                    }
-                                }
-                            }))
-                        })
-                    }))
-                } else {
-                    Some(html!("span", {
-                        .class("title")
-                        .text_signal(catalogue.source_name.signal_cloned())
-                    }))
-                }
-            })))
-            .child_signal(catalogue.is_search.signal().map(clone!(catalogue => move |is_search| {
-                if is_search {
-                    Some(html!("button", {
-                        .attr("id", "cancel")
-                        .event(clone!(catalogue => move |_: events::Click| {
-                            catalogue.is_search.set_neq(false);
-                            if catalogue.keyword.get_cloned().is_some() {
-                                catalogue.keyword.set_neq(None);
-                                catalogue.cover_list.lock_mut().clear();
-                                catalogue.page.set_neq(1);
-                                Self::fetch_mangas(catalogue.clone());
-                            }
-                        }))
-                        .children(&mut [
-                            svg!("svg", {
-                                .attr("xmlns", "http://www.w3.org/2000/svg")
-                                .attr("fill", "none")
-                                .attr("viewBox", "0 0 24 24")
-                                .attr("stroke", "currentColor")
-                                .class("icon")
-                                .children(&mut [
-                                    svg!("path", {
-                                        .attr("stroke-linecap", "round")
-                                        .attr("stroke-linejoin", "round")
-                                        .attr("stroke-width", "2")
-                                        .attr("d", "M6 18L18 6M6 6l12 12")
-                                    })
-                                ])
-                            }),
-                        ])
-                    }))
-                } else {
-                    Some(html!("div", {
-                        .style("min-width", "5rem")
-                        .style("display", "flex")
-                        .style("justify-content", "flex-end")
-                        .children(&mut [
-                            html!("button", {
-                                .attr("id", "search")
-                                .event(clone!(catalogue => move |_: events::Click| {
-                                    catalogue.is_search.set_neq(true);
-                                }))
-                                .children(&mut [
-                                    svg!("svg", {
-                                        .attr("xmlns", "http://www.w3.org/2000/svg")
-                                        .attr("fill", "none")
-                                        .attr("viewBox", "0 0 24 24")
-                                        .attr("stroke", "currentColor")
-                                        .class("icon")
-                                        .children(&mut [
-                                            svg!("path", {
-                                                .attr("stroke-linecap", "round")
-                                                .attr("stroke-linejoin", "round")
-                                                .attr("stroke-width", "2")
-                                                .attr("d", "M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z")
-                                            })
-                                        ])
-                                    }),
-                                ])
-                            }),
-                            html!("button", {
-                                .attr("id", "filter")
-                                .style("margin-left", "0.5rem")
-                                .event(clone!(catalogue => move |_: events::Click| {
-                                    if catalogue.input_list_modal.input_list.lock_ref().is_empty() {
-                                        Self::fetch_source_filters(catalogue.clone());
-                                    }
-                                    catalogue.input_list_modal.show();
-                                }))
-                                .children(&mut [
-                                    svg!("svg", {
-                                        .attr("xmlns", "http://www.w3.org/2000/svg")
-                                        .attr("fill", "none")
-                                        .attr("viewBox", "0 0 24 24")
-                                        .attr("stroke", "currentColor")
-                                        .class("icon")
-                                        .children(&mut [
-                                            svg!("path", {
-                                                .attr("stroke-linecap", "round")
-                                                .attr("stroke-linejoin", "round")
-                                                .attr("stroke-width", "2")
-                                                .attr("d", "M3 4a1 1 0 011-1h16a1 1 0 011 1v2.586a1 1 0 01-.293.707l-6.414 6.414a1 1 0 00-.293.707V17l-4 4v-6.586a1 1 0 00-.293-.707L3.293 7.293A1 1 0 013 6.586V4z")
-                                            })
-                                        ])
-                                    }),
-                                ])
-                            })
-                        ])
-                    }))
-                }
-            })))
-        })
-    }
-
-    fn is_migrate_mode(&self) -> bool {
-        self.migration_state
-            .get_cloned()
-            .as_ref()
-            .map(|s| s.to_source_id == self.source_id)
-            .unwrap_or(false)
-    }
-
-    fn migrate_mode_signal(&self) -> impl Signal<Item = bool> + use<> {
-        let source_id = self.source_id;
-        self.migration_state
-            .signal_cloned()
-            .map(move |ms| {
-                ms.as_ref()
-                    .map(|s| s.to_source_id == source_id)
-                    .unwrap_or(false)
-            })
-    }
-
-    pub fn render_main(catalogue: Rc<Self>) -> Dom {
-        use futures_signals::signal::SignalExt;
-
-        let is_migrate_mode_signal = catalogue.migrate_mode_signal();
-
-        html!("div", {
-            .style("padding", "0.5rem")
-            .children(&mut [
-                // IMPORTANT: the child_signal returns the manga-grid itself
-                html!("div", {
-                    .child_signal(is_migrate_mode_signal.map(clone!(catalogue => move |is_migrate_mode| {
-                        if is_migrate_mode {
-                            Some(html!("div", {
-                                .class("manga-grid")
-                                .children_signal_vec(
-                                    catalogue.cover_list.signal_vec_cloned().map(clone!(catalogue => move |cover| {
-                                        html!("div", {
-                                            .class("manga-cover")
-                                            .class("animate__animated")
-                                            .class("animate__faster")
-                                            .class("animate__fadeIn")
-                                            .event(clone!(catalogue, cover => move |_: events::Click| {
-                                                Catalogue::confirm_migration_target(catalogue.clone(), cover.clone());
-                                            }))
-                                            .children(&mut [
-                                                html!("img", {
-                                                    .attr("src", &cover.cover_url)
-                                                    .attr("loading", "lazy")
-                                                }),
-                                                html!("div", {
-                                                    .class("title")
-                                                    .child(html!("span", { .text(&cover.title) }))
-                                                })
-                                            ])
-                                        })
-                                    }))
-                                )
-                            }))
-                        } else {
-                            Some(html!("div", {
-                                .class("manga-grid")
-                                .children_signal_vec(
-                                    catalogue.cover_list
-                                        .signal_vec_cloned()
-                                        .map(|cover| cover.render())
-                                )
-                            }))
-                        }
-                    })))
-                }),
-
-                html!("div", {
-                    .class("load-more-btn")
-                    .child_signal(catalogue.spinner.signal().map(clone!(catalogue => move |x| {
-                        if x {
-                            Some(Spinner::render(catalogue.spinner.clone()))
-                        } else {
-                            Some(html!("button", {
-                                .text("Load More")
-                                .event(clone!(catalogue => move |_: events::Click| {
-                                    catalogue.page.set(catalogue.page.get() + 1);
-                                    Self::fetch_mangas(catalogue.clone());
-                                }))
-                            }))
-                        }
-                    })))
-                }),
-            ])
-        })
-    }
-
-    pub fn render(self: Rc<Self>, latest: bool, query: Option<String>) -> Dom {
-        // migration_state is consumed from storage once in new(); don't
-        // re-read storage here or the consumed state would be wiped.
-        self.is_search.set_neq(query.is_some());
-        self.keyword.set_neq(query);
-        self.latest.set_neq(latest);
-
-        if self.cover_list.lock_ref().is_empty() {
-            Self::fetch_mangas(self.clone());
-        }
-
-        html!("div", {
-            .future(self.keyword.signal_cloned().for_each({
-                let catalogue = self.clone();
-                move |_| {
-                    catalogue.replace_state_with_url();
-
-                    async {}
-                }
-            }))
-            .children(&mut [
-                Self::render_topbar(self.clone()),
-                html!("div", {
-                    .class("topbar-spacing")
-                })
-            ])
-            .child_signal(self.migrate_mode_signal().map({
-                let catalogue = self.clone();
-                move |show| {
-                    show.then(|| {
-                        let from_title = catalogue
-                            .migration_state
-                            .get_cloned()
-                            .map(|s| s.from_title)
-                            .unwrap_or_default();
-
-                        html!("div", {
-                            .style("margin", "0.5rem")
-                            .style("padding", "0.5rem 0.75rem")
-                            .style("border-radius", "0.5rem")
-                            .style("background", "rgba(255,255,255,0.06)")
-                            .style("display", "flex")
-                            .style("justify-content", "space-between")
-                            .style("align-items", "center")
-                            .children(&mut [
-                                html!("div", {
-                                    .style("display", "flex")
-                                    .style("flex-direction", "column")
-                                    .children(&mut [
-                                        html!("span", { .text("Migration mode") }),
-                                        html!("span", {
-                                            .style("font-size", "0.875rem")
-                                            .style("opacity", "0.85")
-                                            .text(format!("Select the destination manga for: {from_title}").as_str())
-                                        })
-                                    ])
-                                }),
-                                html!("button", {
-                                    .text("Cancel")
-                                    .event(clone!(catalogue => move |_: events::Click| {
-                                        migration::clear();
-                                        catalogue.migration_state.set_neq(None);
-                                    }))
-                                })
-                            ])
-                        })
-                    })
-                }
-            }))
-            .children(&mut [
-                Self::render_main(self.clone()),
-                Self::render_migration_confirm_modal(self.clone()),
-                InputList::render(self.input_list_modal.clone(), {
-                    let catalogue = self.clone();
-                    move || {
-                        catalogue.cover_list.lock_mut().clear();
-                        catalogue.page.set(1);
-                        catalogue.keyword.set(None);
-                        catalogue.is_filter.set(true);
-                        Self::fetch_mangas(catalogue.clone());
+    let fetch_mangas = move || {
+        let mut snapshot = state.peek().clone();
+        snapshot.filters = filters.peek().clone();
+        replace_url(&snapshot.url());
+        loader.load(async move {
+            match fetch_page(&snapshot).await {
+                Ok((source_name, covers)) => {
+                    let mut state = state.write();
+                    state.source_name = source_name;
+                    if snapshot.page == 1 {
+                        state.cover_list = covers;
+                    } else {
+                        state.cover_list.extend(covers);
                     }
-                }),
-                html!("div", {
-                    .class("bottombar-spacing")
-                })
-            ])
-        })
-    }
-
-    // window.confirm doesn't work in the tauri webview (the dialog plugin
-    // replaces it with an async version), so confirmation is an in-app modal.
-    pub fn confirm_migration_target(catalogue: Rc<Self>, to_cover: Cover) {
-        if catalogue.is_migrate_mode() {
-            catalogue.pending_migration.set(Some(to_cover));
+                }
+                Err(e) => snackbar::show(e),
+            }
+            let mut state = state.peek().clone();
+            state.filters = filters.peek().clone();
+            state.save();
+        });
+    };
+    // Start a new search or browse from the first page.
+    let mut restart = move |update: &dyn Fn(&mut CatalogueState)| {
+        {
+            let mut state = state.write();
+            state.cover_list.clear();
+            state.page = 1;
+            update(&mut state);
         }
-    }
+        fetch_mangas();
+    };
+    use_hook(move || {
+        if state.peek().cover_list.is_empty() {
+            fetch_mangas();
+        } else {
+            replace_url(&state.peek().url());
+        }
+    });
 
-    fn migrate_to(catalogue: Rc<Self>, to_cover: Cover) {
-        let Some(ms) = catalogue.migration_state.get_cloned() else {
+    let fetch_filters = move || {
+        loader.load(async move {
+            match query::fetch_source_filters(source_id).await {
+                Ok(data) => filters.set(data.source.filters),
+                Err(e) => snackbar::show(format!("Fetch manga from source failed: {e}")),
+            }
+        })
+    };
+
+    let migrate_to = move |to_cover: Cover| {
+        let Some(ms) = migration_state() else {
             return;
         };
-
-        catalogue.spinner.set_active(true);
-        catalogue.loader.load(clone!(catalogue => async move {
-            // Migrate by source path: browse covers may not be in the database
-            // yet, so their id can be 0.
-            match query::migrate_manga(ms.from_manga_id, catalogue.source_id, to_cover.path.clone()).await {
-                Ok(to_manga_id) => {
+        loader.load(async move {
+            // By source path: browsed manga may not be in the database yet,
+            // so their id can be 0.
+            match query::migrate_manga(ms.from_manga_id, source_id, to_cover.path).await {
+                Ok(manga_id) => {
                     snackbar::show("Migration complete".to_string());
                     migration::clear();
-                    catalogue.migration_state.set_neq(None);
-
-                    // Go directly to the migrated manga
-                    routing::go_to_url(&crate::common::Route::Manga(to_manga_id).url());
+                    migration_state.set(None);
+                    navigator().push(Route::Manga { manga_id });
                 }
-                Err(e) => {
-                    snackbar::show(format!("Migration failed: {e}"));
+                Err(e) => snackbar::show(format!("Migration failed: {e}")),
+            }
+        });
+    };
+
+    let is_search = state.read().is_search;
+    let from_title = migration_state
+        .read()
+        .as_ref()
+        .map(|s| s.from_title.clone());
+
+    rsx! {
+        div {
+            div { class: "topbar",
+                if is_search {
+                    input {
+                        style: "width: 100%",
+                        placeholder: "Search",
+                        r#type: "text",
+                        autofocus: true,
+                        value: "{search_text}",
+                        oninput: move |e| search_text.set(e.value()),
+                        onkeydown: move |e| {
+                            if e.key() == Key::Named(NamedKey::Enter) {
+                                e.prevent_default();
+                                let text = search_text();
+                                if text.is_empty() {
+                                    state.write().cover_list.clear();
+                                } else {
+                                    restart(&|state| state.keyword = Some(text.clone()));
+                                }
+                            }
+                        },
+                    }
+                    button {
+                        id: "cancel",
+                        onclick: move |_| {
+                            state.write().is_search = false;
+                            search_text.set(String::new());
+                            if state.peek().keyword.is_some() {
+                                restart(&|state| state.keyword = None);
+                            }
+                        },
+                        icons::Outline { d: icons::X }
+                    }
+                } else {
+                    button {
+                        style: "display: flex; align-items: center;",
+                        onclick: move |_| go_back(),
+                        icons::Outline { d: icons::CHEVRON_LEFT }
+                        span { "Sources" }
+                    }
+                    span { class: "title", "{state.read().source_name}" }
+                    div { style: "min-width: 5rem; display: flex; justify-content: flex-end;",
+                        button {
+                            id: "search",
+                            onclick: move |_| state.write().is_search = true,
+                            icons::Outline { d: icons::SEARCH }
+                        }
+                        button {
+                            id: "filter",
+                            style: "margin-left: 0.5rem",
+                            onclick: move |_| {
+                                if filters.peek().is_empty() {
+                                    fetch_filters();
+                                }
+                                show_filters.set(true);
+                            },
+                            icons::Outline { d: icons::FILTER }
+                        }
+                    }
                 }
             }
-            catalogue.spinner.set_active(false);
-        }));
+            div { class: "topbar-spacing" }
+            if let Some(from_title) = &from_title {
+                div { style: "margin: 0.5rem; padding: 0.5rem 0.75rem; border-radius: 0.5rem; background: rgba(255,255,255,0.06); display: flex; justify-content: space-between; align-items: center;",
+                    div { style: "display: flex; flex-direction: column;",
+                        span { "Migration mode" }
+                        span { style: "font-size: 0.875rem; opacity: 0.85;",
+                            "Select the destination manga for: {from_title}"
+                        }
+                    }
+                    button {
+                        onclick: move |_| {
+                            migration::clear();
+                            migration_state.set(None);
+                        },
+                        "Cancel"
+                    }
+                }
+            }
+            div { style: "padding: 0.5rem",
+                div { class: "manga-grid",
+                    for cover in state.read().cover_list.iter() {
+                        if from_title.is_some() {
+                            MigrationTarget {
+                                key: "{cover.id}-{cover.path}",
+                                cover: cover.clone(),
+                                onselect: move |cover| pending_migration.set(Some(cover)),
+                            }
+                        } else {
+                            CoverCard { key: "{cover.id}-{cover.path}", cover: cover.clone() }
+                        }
+                    }
+                }
+                div { class: "load-more-btn",
+                    if loader.is_loading() {
+                        Spinner {}
+                    } else {
+                        button {
+                            onclick: move |_| {
+                                state.write().page += 1;
+                                fetch_mangas();
+                            },
+                            "Load More"
+                        }
+                    }
+                }
+            }
+            if let Some(to_cover) = pending_migration() {
+                ConfirmMigration {
+                    from_title: from_title.clone().unwrap_or_default(),
+                    to_cover,
+                    on_cancel: move |_| pending_migration.set(None),
+                    on_confirm: move |cover| {
+                        pending_migration.set(None);
+                        migrate_to(cover);
+                    },
+                }
+            }
+            InputListSheet {
+                inputs: filters,
+                show: show_filters,
+                on_apply: move |_| {
+                    show_filters.set(false);
+                    restart(&|state| {
+                        state.keyword = None;
+                        state.is_filter = true;
+                    });
+                },
+            }
+        }
     }
+}
 
-    fn render_migration_confirm_modal(catalogue: Rc<Self>) -> Dom {
-        html!("div", {
-            .child_signal(catalogue.pending_migration.signal_cloned().map(clone!(catalogue => move |pending| {
-                pending.map(|to_cover| {
-                    let from_title = catalogue
-                        .migration_state
-                        .get_cloned()
-                        .map(|s| s.from_title)
-                        .unwrap_or_default();
+#[component]
+fn MigrationTarget(cover: Cover, onselect: EventHandler<Cover>) -> Element {
+    rsx! {
+        div {
+            class: "manga-cover animate__animated animate__faster animate__fadeIn",
+            onclick: {
+                let cover = cover.clone();
+                move |_| onselect.call(cover.clone())
+            },
+            img { src: "{cover.cover_url}", loading: "lazy" }
+            div { class: "title",
+                span { "{cover.title}" }
+            }
+        }
+    }
+}
 
-                    html!("div", {
-                        .style("position", "fixed")
-                        .style("inset", "0")
-                        .style("background", "rgba(0,0,0,0.5)")
-                        .style("z-index", "9999")
-                        .child(html!("div", {
-                            .style("background", "var(--modal-background-color)")
-                            .style("color", "var(--color)")
-                            .style("box-shadow", "var(--shadow)")
-                            .style("border-radius", "0.75rem")
-                            .style("max-width", "32rem")
-                            .style("margin", "10vh auto")
-                            .style("padding", "1rem")
-                            .children(&mut [
-                                html!("h3", {
-                                    .style("margin", "0 0 0.5rem 0")
-                                    .text("Confirm migration")
-                                }),
-                                html!("div", { .text(format!("From: {from_title}").as_str()) }),
-                                html!("div", { .text(format!("To: {}", to_cover.title).as_str()) }),
-                                html!("div", {
-                                    .style("display", "flex")
-                                    .style("justify-content", "flex-end")
-                                    .style("gap", "0.5rem")
-                                    .style("margin-top", "0.75rem")
-                                    .children(&mut [
-                                        html!("button", {
-                                            .text("Cancel")
-                                            .event(clone!(catalogue => move |_: events::Click| {
-                                                catalogue.pending_migration.set(None);
-                                            }))
-                                        }),
-                                        html!("button", {
-                                            .text("Migrate")
-                                            .event(clone!(catalogue, to_cover => move |_: events::Click| {
-                                                catalogue.pending_migration.set(None);
-                                                Self::migrate_to(catalogue.clone(), to_cover.clone());
-                                            }))
-                                        })
-                                    ])
-                                })
-                            ])
-                        }))
-                    })
-                })
-            })))
-        })
+/// `window.confirm` doesn't work in the tauri webview (its dialog plugin
+/// makes it async), so confirming is an in-app modal.
+#[component]
+fn ConfirmMigration(
+    from_title: String,
+    to_cover: Cover,
+    on_cancel: EventHandler,
+    on_confirm: EventHandler<Cover>,
+) -> Element {
+    rsx! {
+        div { style: "position: fixed; inset: 0; background: rgba(0,0,0,0.5); z-index: 9999;",
+            div { style: "background: var(--modal-background-color); color: var(--color); box-shadow: var(--shadow); border-radius: 0.75rem; max-width: 32rem; margin: 10vh auto; padding: 1rem;",
+                h3 { style: "margin: 0 0 0.5rem 0", "Confirm migration" }
+                div { "From: {from_title}" }
+                div { "To: {to_cover.title}" }
+                div { style: "display: flex; justify-content: flex-end; gap: 0.5rem; margin-top: 0.75rem;",
+                    button { onclick: move |_| on_cancel.call(()), "Cancel" }
+                    button { onclick: move |_| on_confirm.call(to_cover.clone()), "Migrate" }
+                }
+            }
+        }
     }
 }

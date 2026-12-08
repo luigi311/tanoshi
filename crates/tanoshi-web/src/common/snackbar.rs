@@ -1,86 +1,53 @@
-use std::rc::Rc;
+use dioxus::core::spawn_forever;
+use dioxus::prelude::*;
+use gloo_timers::future::TimeoutFuture;
 
-use dominator::{clone, html, svg, Dom};
-use futures_signals::signal::{Mutable, SignalExt};
-use gloo_timers::callback::Timeout;
+use crate::common::icons;
 
-use crate::common::events;
+static MESSAGE: GlobalSignal<Option<String>> = Signal::global(|| None);
+static GENERATION: GlobalSignal<u64> = Signal::global(|| 0);
 
-thread_local! {
-    static SNACKBAR: std::cell::RefCell<Rc<Snackbar>> = std::cell::RefCell::new(Snackbar::new());
-}
-
-fn close() {
-    SNACKBAR.with(|s| s.borrow().close());
-}
-
+/// Shows a message at the bottom of the screen for five seconds.
 pub fn show(message: String) {
-    SNACKBAR.with(|s| s.borrow().show(message));
-
-    let timeout = Timeout::new(5_000, || {
-        close();
+    *MESSAGE.write() = Some(message);
+    let generation = *GENERATION.peek() + 1;
+    *GENERATION.write() = generation;
+    spawn_forever(async move {
+        TimeoutFuture::new(5_000).await;
+        // A newer message gets its own five seconds.
+        if *GENERATION.peek() == generation {
+            *MESSAGE.write() = None;
+        }
     });
-    timeout.forget();
 }
 
-pub fn render() -> Dom {
-    SNACKBAR.with(|s| Snackbar::render(s.borrow().clone()))
-}
-
-pub struct Snackbar {
-    message: Mutable<Option<String>>,
-}
-
-impl Snackbar {
-    pub fn new() -> Rc<Self> {
-        Rc::new(Self {
-            message: Mutable::new(None),
-        })
-    }
-
-    pub fn show(&self, message: String) {
-        self.message.set(Some(message));
-    }
-
-    pub fn close(&self) {
-        self.message.set(None);
-    }
-
-    pub fn render(snackbar: Rc<Self>) -> Dom {
-        html!("div", {
-            .class("snackbar")
-            .visible_signal(snackbar.message.signal_cloned().map(|message| message.is_some()))
-            .children(&mut [
-                html!("div", {
-                    .child_signal(snackbar.message.signal_cloned().map(|message| message.map(|msg| html!("span", {
-                            .text(msg.as_str())
-                        })
-                    )))
-                    .children(&mut [
-                        html!("button", {
-                            .event(clone!(snackbar => move |_: events::Click| snackbar.close()))
-                            .children(&mut [
-                                svg!("svg", {
-                                    .attr("xmlns", "http://www.w3.org/2000/svg")
-                                    .attr("viewBox", "0 0 24 24")
-                                    .attr("stroke", "currentColor")
-                                    .attr("fill", "none")
-                                    .class("icon")
-                                    .children(&mut [
-                                        svg!("path", {
-                                            .attr("stroke-linecap", "round")
-                                            .attr("stroke-linejoin", "round")
-                                            .attr("stroke-width", "2")
-                                            .class("heroicon-ui")
-                                            .attr("d", "M6 18L18 6M6 6l12 12")
-                                        }),
-                                    ])
-                                })
-                            ])
-                        })
-                    ])
-                })
-            ])
-        })
+#[component]
+pub fn Snackbar() -> Element {
+    let Some(message) = MESSAGE() else {
+        return rsx! {};
+    };
+    rsx! {
+        div { class: "snackbar",
+            div {
+                span { "{message}" }
+                button {
+                    onclick: move |_| *MESSAGE.write() = None,
+                    svg {
+                        xmlns: "http://www.w3.org/2000/svg",
+                        view_box: "0 0 24 24",
+                        stroke: "currentColor",
+                        fill: "none",
+                        class: "icon",
+                        path {
+                            stroke_linecap: "round",
+                            stroke_linejoin: "round",
+                            stroke_width: "2",
+                            class: "heroicon-ui",
+                            d: icons::X,
+                        }
+                    }
+                }
+            }
+        }
     }
 }
