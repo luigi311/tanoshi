@@ -12,6 +12,10 @@ fn only_hashed_bundles_are_immutable() {
         "app-0123456789abcdef.wasm",
         "app-0123456789abcdef_bg.wasm",
         "styles-0123456789abcdef.css",
+        // Trunk drops leading zeros from the hash.
+        "app-123456789abcdef.js",
+        "app-0123456789ab.js",
+        "tanoshi-web-ed24c681ad6c784_bg.wasm",
     ] {
         assert_eq!(cache_control(path), IMMUTABLE, "{path}");
     }
@@ -23,7 +27,9 @@ fn only_hashed_bundles_are_immutable() {
         "icons/tanoshi.png",
         "images/cover-placeholder.jpg",
         "app.js",
-        "app-0123456789abcde.js",
+        "app-.js",
+        "app-face.js",
+        "app-0123456789a.js",
         "app-0123456789abcdef0.js",
         "app-0123456789abcdeg.js",
         "app-0123456789abcdef.js.map",

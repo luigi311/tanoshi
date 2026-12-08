@@ -33,7 +33,19 @@ strip = true
 # practice. Remove this override to go back to -O3.
 opt-level = 2
 
-[profile.release.package.tanoshi-web]
-# Optimize wasm build for size
-# Strip symbols breaks wasm opt https://github.com/rust-lang/rust/issues/93294
-opt-level = "s"
+# Used by trunk for the tanoshi-web release build (data-cargo-profile-release
+# in crates/tanoshi-web/index.html; dev builds keep the dev profile). The
+# browser downloads this binary, so it is tuned for size rather than speed:
+# every crate in the wasm build is compiled at opt-level "z" (not just
+# tanoshi-web itself) and fat LTO with a single codegen unit lets LLVM dedupe
+# and drop code across crates. Kept separate from `release` so the native
+# server and desktop builds keep -O3 and thin LTO.
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+# Stripping drops the target_features section wasm-opt needs to validate the
+# module (https://github.com/rust-lang/rust/issues/93294). wasm-bindgen and
+# wasm-opt remove debug names from the shipped binary anyway.
+strip = false

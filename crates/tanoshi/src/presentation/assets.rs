@@ -82,8 +82,14 @@ fn cache_control(path: &str) -> &'static str {
             stem
         };
         if matches!(extension, "js" | "wasm" | "css")
+            // Trunk names bundles `<name>-<hash>` where the hash is a u64
+            // printed as hex without leading zeros: usually 16 digits, but
+            // about 1 build in 16 gets 15. Fewer than 12 happens about once in
+            // a million builds, and a lower bound keeps word-like suffixes
+            // such as `app-face.js` from being cached for a year.
             && stem.rsplit_once('-').is_some_and(|(_, hash)| {
-                hash.len() == 16 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+                (12..=16).contains(&hash.len())
+                    && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
             })
         {
             return "public, max-age=31536000, immutable";

@@ -26,13 +26,8 @@ futures = "0.3"
 # Enable browser timers for the WebSocket client's keepalive dependency.
 futures-timer = { version = "3", features = ["wasm-bindgen"] }
 js-sys = "0.3"
-reqwest = { version = "0.13", default-features = false, features = [
-    "json",
-    "rustls",
-] }
 base64 = "0.23"
 gloo-timers = { version = "0.4", features = ["futures"] }
-anyhow = "1"
 ws_stream_wasm = "0.7"
 graphql_client = "0.16"
 graphql-ws-client = { version = "0.13", features = [
@@ -44,6 +39,8 @@ urlencoding = "2"
 [dependencies.web-sys]
 version = "0.3"
 features = [
+    "AbortController",
+    "AbortSignal",
     "Cache",
     "CacheStorage",
     "CssStyleDeclaration",
@@ -53,6 +50,7 @@ features = [
     "ErrorEvent",
     "EventSource",
     "FocusEvent",
+    "Headers",
     "HtmlCollection",
     "HtmlImageElement",
     "HtmlOptionElement",
@@ -68,6 +66,8 @@ features = [
     "NotificationOptions",
     "NotificationPermission",
     "PopStateEvent",
+    "RequestInit",
+    "Response",
     "ServiceWorkerContainer",
     "Storage",
     "Url",

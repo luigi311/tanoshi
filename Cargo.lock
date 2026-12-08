@@ -6286,7 +6286,6 @@ dependencies = [
 name = "tanoshi-web"
 version = "0.0.0"
 dependencies = [
- "anyhow",
  "base64 0.23.1",
  "chrono",
  "console_error_panic_hook",
@@ -6299,7 +6298,6 @@ dependencies = [
  "graphql_client",
  "js-sys",
  "log",
- "reqwest 0.13.5",
  "serde",
  "serde_json",
  "tanoshi-schema",
