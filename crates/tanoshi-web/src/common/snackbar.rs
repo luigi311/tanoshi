@@ -21,6 +21,13 @@ pub fn show(message: String) {
     });
 }
 
+/// Dismisses any visible snackbar immediately.
+pub fn clear() {
+    let generation = *GENERATION.peek() + 1;
+    *GENERATION.write() = generation;
+    *MESSAGE.write() = None;
+}
+
 #[component]
 pub fn Snackbar() -> Element {
     let Some(message) = MESSAGE() else {

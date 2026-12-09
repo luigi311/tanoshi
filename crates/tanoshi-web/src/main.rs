@@ -62,6 +62,9 @@ fn main() {
 
     closure.forget();
 
+    // Start initial GraphQL fetches before Dioxus initializes its VirtualDom.
+    query::prefetch_initial_route();
+
     dioxus::launch(App);
 }
 

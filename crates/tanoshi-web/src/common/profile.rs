@@ -65,6 +65,7 @@ pub fn Profile() -> Element {
                 style: "max-width: 1024px; margin-left: auto; margin-right: auto;",
                 onclick: move |_| {
                     let _ = local_storage().delete("token");
+                    snackbar::clear();
                     // Signed out, which closes this account's recent updates
                     // subscription; the next sign in opens its own.
                     app.refresh_server_status();
