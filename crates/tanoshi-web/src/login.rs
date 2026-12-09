@@ -27,12 +27,20 @@ pub fn Login() -> Element {
     let mut username = use_signal(String::new);
     let mut password = use_signal(String::new);
     let activated = app.server_status().map(|s| s.activated);
+    // Only the latest submission signs in or reports an error.
+    let mut attempt = use_hook(|| CopyValue::new(0u32));
 
     let login = move |e: MouseEvent| {
         e.prevent_default();
         let (username, password) = (username(), password());
+        let current = *attempt.peek() + 1;
+        attempt.set(current);
         async move {
-            match query::user_login(username, password).await {
+            let result = query::user_login(username, password).await;
+            if *attempt.peek() != current {
+                return;
+            }
+            match result {
                 Ok(token) => {
                     local_storage().set("token", &token).unwrap_throw();
                     navigator().push(Route::Root {});

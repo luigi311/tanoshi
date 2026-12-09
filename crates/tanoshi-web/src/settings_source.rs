@@ -13,8 +13,17 @@ struct SourceInfo {
     preferences: Vec<Input>,
 }
 
+/// Keyed by the source, so going to another source starts a new fetch and
+/// draft, and shows no actions for the old source while it loads.
 #[component]
 pub fn SettingsSource(source_id: i64) -> Element {
+    rsx! {
+        SourcePage { key: "{source_id}", source_id }
+    }
+}
+
+#[component]
+fn SourcePage(source_id: i64) -> Element {
     let source = use_resource(move || async move {
         let s = report(query::fetch_source(source_id).await, "")?;
         Some(SourceInfo {

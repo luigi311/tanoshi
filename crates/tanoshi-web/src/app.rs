@@ -12,13 +12,21 @@ use crate::{
 /// App wide state, provided by [`AppShell`].
 #[derive(Clone, Copy)]
 pub struct AppState {
+    /// The latest status request, `Some(None)` when it failed.
     server_status: Resource<Option<ServerStatus>>,
+    last_status: CopyValue<Option<ServerStatus>>,
 }
 
 impl AppState {
-    /// The last fetched server status, `None` until the first one arrives.
+    /// The last successfully fetched server status, `None` until the first
+    /// one arrives. A failed refresh keeps the last known status, so the
+    /// page (the login page after signing out) stays up.
     pub fn server_status(&self) -> Option<ServerStatus> {
-        self.server_status.read().clone().flatten()
+        self.server_status
+            .read()
+            .clone()
+            .flatten()
+            .or_else(|| self.last_status.peek().clone())
     }
 
     pub fn refresh_server_status(mut self) {
@@ -43,20 +51,23 @@ async fn fetch_server_status() -> Option<ServerStatus> {
 #[component]
 pub fn AppShell() -> Element {
     let route = use_route::<Route>();
-    // A failed refresh keeps the last known status, so the page (the login
-    // page after signing out) stays up.
     let mut last_status = use_hook(|| CopyValue::new(None::<ServerStatus>));
     let server_status = use_resource(move || async move {
-        let status = fetch_server_status()
-            .await
-            .or_else(|| last_status.peek().clone());
-        last_status.set(status.clone());
+        let status = fetch_server_status().await;
+        if status.is_some() {
+            last_status.set(status.clone());
+        }
         status
     });
-    let app = use_context_provider(|| AppState { server_status });
+    let app = use_context_provider(|| AppState {
+        server_status,
+        last_status,
+    });
 
+    // Only a successful status redirects: a failed refresh says nothing
+    // about whether the stored token is valid.
     use_effect(move || {
-        let Some(status) = app.server_status() else {
+        let Some(Some(status)) = server_status.read().clone() else {
             return;
         };
         trace!("server_status: {status:?}");

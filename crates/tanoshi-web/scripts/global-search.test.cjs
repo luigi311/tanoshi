@@ -225,7 +225,7 @@ test("global search bounds requests, shows completed sources, and cancels replac
   assert.deepEqual(await dispatchedIds("old"), [1, 2, 3, 4]);
   assert.equal(await evaluate("window.__searchPeak.replacement"), 4);
   assert.equal(await evaluate("document.body.innerText.includes('old source')"), false);
-  const saved = await evaluate("JSON.parse(localStorage.getItem('catalogue_list'))");
+  const saved = await evaluate("JSON.parse(sessionStorage.getItem('catalogue_list'))");
   assert.equal(saved.keyword, "replacement");
   assert.deepEqual(Object.values(saved.cover_list_map).map(({ covers }) => covers[0].title).sort(),
     sources.map(({ id }) => `replacement source ${id}`).sort());

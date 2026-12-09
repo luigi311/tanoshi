@@ -1,12 +1,6 @@
 use dioxus::prelude::*;
-use wasm_bindgen::UnwrapThrowExt;
 
-use crate::{
-    catalogue_list,
-    common::icons,
-    route::Route,
-    utils::{is_tauri, local_storage},
-};
+use crate::{catalogue_list, common::icons, route::Route, utils::is_tauri};
 
 #[component]
 pub fn Bottombar() -> Element {
@@ -23,7 +17,7 @@ pub fn Bottombar() -> Element {
             Link {
                 to: Route::CatalogueList {},
                 class: active(matches!(route, Route::CatalogueList {})),
-                onclick: |_| local_storage().delete(catalogue_list::STORAGE_KEY).unwrap_throw(),
+                onclick: |_| catalogue_list::clear_saved(),
                 BarIcon { d: icons::COLLECTION }
                 span { "Catalogue" }
             }

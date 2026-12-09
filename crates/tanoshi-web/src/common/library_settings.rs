@@ -116,6 +116,13 @@ pub fn LibrarySettingsSheet(
     }
 }
 
+/// A category's option value: its id, since names can repeat (a custom
+/// category can be named Default too). The built-in category has no id, and
+/// the blank option is "".
+fn option_value(id: Option<i64>) -> String {
+    id.map_or_else(|| "default".to_string(), |id| id.to_string())
+}
+
 /// Which category `/` opens.
 #[component]
 fn DefaultCategorySelect(settings: Signal<LibrarySettings>) -> Element {
@@ -137,7 +144,7 @@ fn DefaultCategorySelect(settings: Signal<LibrarySettings>) -> Element {
         .read()
         .default_category
         .as_ref()
-        .map(|c| c.name.clone());
+        .map(|c| option_value(c.id));
 
     rsx! {
         div {
@@ -150,7 +157,7 @@ fn DefaultCategorySelect(settings: Signal<LibrarySettings>) -> Element {
                             .read()
                             .as_ref()
                             .and_then(|categories: &Vec<Category>| {
-                                categories.iter().find(|cat| cat.name == value).cloned()
+                                categories.iter().find(|cat| option_value(cat.id) == value).cloned()
                             });
                         debug!("change {category:?}");
                         settings.write().default_category = category;
@@ -158,9 +165,9 @@ fn DefaultCategorySelect(settings: Signal<LibrarySettings>) -> Element {
                     option { value: "", selected: selected.is_none(), "" }
                     for cat in categories.read().iter().flatten() {
                         option {
-                            key: "{cat.name}",
-                            value: "{cat.name}",
-                            selected: selected.as_deref() == Some(cat.name.as_str()),
+                            key: "{option_value(cat.id)}",
+                            value: "{option_value(cat.id)}",
+                            selected: selected == Some(option_value(cat.id)),
                             "{cat.name}"
                         }
                     }

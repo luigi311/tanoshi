@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use chrono::NaiveDateTime;
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -56,6 +58,13 @@ impl Cover {
             }
         }
     }
+
+    /// Drops repeats, which a source can return within a page or across
+    /// pages. Lists key covers by id and path, so they must be unique.
+    pub fn dedup(covers: &mut Vec<Cover>) {
+        let mut seen = HashSet::new();
+        covers.retain(|c| seen.insert((c.id, c.path.clone())));
+    }
 }
 
 /// A manga cover in a grid, linking to the manga.
@@ -65,7 +74,8 @@ pub fn CoverCard(cover: Cover) -> Element {
         Link {
             to: cover.route(),
             class: if cover.is_favorite { "manga-cover animate__animated animate__faster animate__fadeIn favorite" } else { "manga-cover animate__animated animate__faster animate__fadeIn" },
-            img { src: "{cover.cover_url}", loading: "lazy" }
+            // Decorative, as the link has the title.
+            img { src: "{cover.cover_url}", alt: "", loading: "lazy" }
             if cover.unread_chapter_count > 0 {
                 div { class: "unread-badge",
                     span { "{cover.unread_chapter_count}" }

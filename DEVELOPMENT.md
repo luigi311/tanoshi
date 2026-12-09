@@ -171,9 +171,11 @@ the other device.
 rm -rf target/dx crates/tanoshi-web/dist
 cd crates/tanoshi-web
 dx bundle --web --release -p tanoshi-web --profile wasm-release --debug-symbols false
+cd ../..
 ```
 
-This writes the site to `crates/tanoshi-web/dist/public`. Then:
+This writes the site to `crates/tanoshi-web/dist/public`. Then, from the
+repository root:
 
 - **Server:** `cargo build -p tanoshi --release` embeds that folder in the binary.
 - **Desktop app:** `cd crates/tanoshi-tauri && cargo tauri build` bundles it

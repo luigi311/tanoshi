@@ -10,19 +10,30 @@ pub fn CreateUser() -> Element {
     let mut username = use_signal(String::new);
     let mut password = use_signal(String::new);
     let mut is_admin = use_signal(|| false);
+    // Blocks a second registration of the same user while one is pending.
+    let mut creating = use_signal(|| false);
 
     rsx! {
         form {
             style: "display: flex; flex-direction: column; max-width: 1024px; margin: auto;",
             onsubmit: move |e| {
                 e.prevent_default();
+                let start = !creating();
+                if start {
+                    creating.set(true);
+                }
                 let (name, pass, admin) = (username(), password(), is_admin());
                 async move {
+                    if !start {
+                        return;
+                    }
                     let write = query::user_register(name, pass, admin);
                     if detach_report(write, "error register").await.is_some() {
                         username.set(String::new());
                         password.set(String::new());
                         navigator().push(Route::SettingsUsers {});
+                    } else {
+                        creating.set(false);
                     }
                 }
             },
@@ -49,7 +60,7 @@ pub fn CreateUser() -> Element {
                 "Admin"
             }
             div { style: "display: flex; align-items: center; padding: 0.5rem;",
-                input { r#type: "submit", value: "Create" }
+                input { r#type: "submit", value: "Create", disabled: creating() }
             }
         }
     }

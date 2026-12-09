@@ -14,17 +14,18 @@ pub fn TrackerLogin(tracker: String) -> Element {
         let name = name.clone();
         async move {
             let authorize_url = match name.as_str() {
-                "myanimelist" => query::myanimelist_login_start().await.map(|session| {
-                    let session_storage = session_storage();
-                    session_storage
-                        .set("csrf-state", &session.csrf_state)
-                        .unwrap_throw();
-                    if let Some(pkce_code_verifier) = session.pkce_code_verifier {
-                        session_storage
-                            .set("pkce-code-verifier", &pkce_code_verifier)
-                            .unwrap_throw();
+                "myanimelist" => query::myanimelist_login_start().await.and_then(|session| {
+                    let saved = session_storage().is_some_and(|storage| {
+                        storage.set("csrf-state", &session.csrf_state).is_ok()
+                            && session.pkce_code_verifier.as_ref().is_none_or(|verifier| {
+                                storage.set("pkce-code-verifier", verifier).is_ok()
+                            })
+                    });
+                    if saved {
+                        Ok(session.authorize_url)
+                    } else {
+                        Err("session storage is not available".into())
                     }
-                    session.authorize_url
                 }),
                 "anilist" => query::anilist_login_start()
                     .await

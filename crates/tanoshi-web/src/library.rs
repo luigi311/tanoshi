@@ -46,10 +46,12 @@ async fn fetch_library(category_id: Option<i64>) -> Option<LibraryData> {
             ("Default".to_string(), res.len() > 1)
         }
     };
+    // A failed request is reported, and keeps the category navigation.
     let covers = report(
         query::fetch_manga_from_favorite(category_id).await,
         "failed to fetch library",
-    )?;
+    )
+    .unwrap_or_default();
     Some(LibraryData {
         category_name,
         categories_available,

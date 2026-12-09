@@ -20,8 +20,10 @@ pub fn TrackerRedirect(tracker: String, code: String, state: Option<String>) -> 
         async move {
             let result = match name.as_str() {
                 "myanimelist" => {
-                    let session_storage = session_storage();
-                    let stored = |key| session_storage.get(key).ok().flatten();
+                    // The callback's state is checked before storage, which
+                    // the browser can deny.
+                    let session = state.as_ref().and_then(|_| session_storage());
+                    let stored = |key| session.as_ref()?.get(key).ok().flatten();
                     match (state, stored("csrf-state"), stored("pkce-code-verifier")) {
                         (Some(state), Some(csrf_state), Some(pkce_code_verifier)) => {
                             query::myanimelist_login_end(

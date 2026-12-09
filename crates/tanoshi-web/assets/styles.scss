@@ -531,8 +531,20 @@ $grid in $manga-grid {
     cursor: pointer;
     position: relative;
     border-radius: 0.375rem;
-    padding-bottom: 141.5094339622642%;
+    padding: 0 0 141.5094339622642%;
     background-color: var(--manga-cover-background-color);
+    // For the covers that are buttons.
+    font: inherit;
+    text-align: inherit;
+
+    &:hover,
+    &:active {
+        opacity: 1;
+    }
+
+    &:focus-visible {
+        outline: 2px solid $primary-color;
+    }
 
     &.favorite {
         filter: brightness(50%);

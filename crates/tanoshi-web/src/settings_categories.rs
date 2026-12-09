@@ -8,41 +8,60 @@ use wasm_bindgen::JsCast;
 use crate::common::{Category, icons};
 use crate::query;
 use crate::settings::CategoryEditing;
-use crate::utils::{detach_report, report};
+use crate::utils::{detach, report};
+
+/// Bumped by each category change that succeeds, which refetches the list,
+/// including on a page opened again before the change finished.
+static CATEGORIES_CHANGED: GlobalSignal<u32> = Signal::global(|| 0);
 
 const INPUT_STYLE: &str = "width: 100%; background-color: initial !important; margin: 0 !important; padding-bottom: 0 !important; padding-top: 0 !important;";
 
 #[component]
 pub fn SettingsCategory() -> Element {
     let mut editing = use_context::<CategoryEditing>().0;
-    let mut categories = use_resource(|| async {
-        report(
-            query::fetch_categories().await,
-            "failed to fetch categories",
-        )
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|c| c.id.is_some())
-        .map(|c| Category {
-            id: c.id,
-            name: c.name,
-            count: c.count,
-        })
-        .collect::<Vec<_>>()
+    // A failed refresh keeps the last list.
+    let mut last = use_hook(|| CopyValue::new(None::<Vec<Category>>));
+    let categories = use_resource(move || {
+        CATEGORIES_CHANGED.read();
+        async move {
+            let Some(result) = report(
+                query::fetch_categories().await,
+                "failed to fetch categories",
+            ) else {
+                return last.peek().clone().unwrap_or_default();
+            };
+            let list = result
+                .into_iter()
+                .filter(|c| c.id.is_some())
+                .map(|c| Category {
+                    id: c.id,
+                    name: c.name,
+                    count: c.count,
+                })
+                .collect::<Vec<_>>();
+            last.set(Some(list.clone()));
+            list
+        }
     });
     let mut new_category = use_signal(String::new);
 
-    // Runs a change, then leaves edit mode and refetches. The change itself
-    // is detached, so leaving the page does not abort it.
+    // Runs a change, then leaves edit mode. The change and the refetch it
+    // triggers are detached, so leaving the page does not abort them; edit
+    // mode and the draft belong to this page.
     let change = move |job: LocalBoxFuture<'static, Result<(), Box<dyn Error>>>,
                        leave_edit: bool| {
         spawn(async move {
-            if detach_report(job, "").await.is_some() {
-                if leave_edit {
-                    editing.set(false);
-                    new_category.set(String::new());
+            let done = detach(async move {
+                let done = report(job.await, "");
+                if done.is_some() {
+                    *CATEGORIES_CHANGED.write() += 1;
                 }
-                categories.restart();
+                done
+            })
+            .await;
+            if done.is_some() && leave_edit {
+                editing.set(false);
+                new_category.set(String::new());
             }
         });
     };

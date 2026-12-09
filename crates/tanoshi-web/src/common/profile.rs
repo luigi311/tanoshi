@@ -25,15 +25,22 @@ struct Me {
 #[component]
 pub fn Profile() -> Element {
     let app = use_context::<AppState>();
-    let mut me = use_resource(|| async {
-        let result = report(query::fetch_me().await, "")?;
-        Some(Me {
+    // A failed refresh keeps the last result, so the notification form and
+    // its edits stay.
+    let mut last = use_hook(|| CopyValue::new(None::<Me>));
+    let mut me = use_resource(move || async move {
+        let Some(result) = report(query::fetch_me().await, "") else {
+            return last.peek().clone();
+        };
+        let me = Me {
             telegram_chat_id: result.telegram_chat_id.map(|id| id.to_string()),
             pushover_user_key: result.pushover_user_key,
             gotify_token: result.gotify_token,
             myanimelist_status: result.myanimelist_status,
             anilist_status: result.anilist_status,
-        })
+        };
+        last.set(Some(me.clone()));
+        Some(me)
     });
     let loaded = me.read().clone().flatten();
 
@@ -133,6 +140,9 @@ fn ChangePassword() -> Element {
 #[component]
 fn NotificationSettings(initial: Me) -> Element {
     let mut me = use_signal(|| initial.clone());
+    // One save at a time: writes are not cancelled, and the server applies
+    // them in arrival order, so an earlier one could land last.
+    let mut saving = use_signal(|| false);
 
     let test_browser_notification = move |_| {
         // Asked for within the click, as browsers require.
@@ -199,6 +209,7 @@ fn NotificationSettings(initial: Me) -> Element {
             style: FORM_STYLE,
             onsubmit: move |e| {
                 e.prevent_default();
+                let start = !saving();
                 let (telegram_chat_id, pushover_user_key, gotify_token) = {
                     let me = me.read();
                     (
@@ -207,11 +218,21 @@ fn NotificationSettings(initial: Me) -> Element {
                         me.gotify_token.clone(),
                     )
                 };
-                detach(async move {
-                    if let Err(e) = query::update_profile(telegram_chat_id, pushover_user_key, gotify_token).await {
-                        snackbar::show(format!("update profile error: {e}"));
+                if start {
+                    saving.set(true);
+                }
+                async move {
+                    if !start {
+                        return;
                     }
-                })
+                    detach(async move {
+                        if let Err(e) = query::update_profile(telegram_chat_id, pushover_user_key, gotify_token).await {
+                            snackbar::show(format!("update profile error: {e}"));
+                        }
+                    })
+                    .await;
+                    saving.set(false);
+                }
             },
             span { style: TITLE_STYLE, "Notification" }
             div { style: "display: flex; justify-content: flex-end; margin-right: 0.5rem; margin-top: 0.5rem;",
@@ -252,7 +273,7 @@ fn NotificationSettings(initial: Me) -> Element {
                 input { r#type: "button", value: "Test", onclick: test_gotify }
             }
             div { style: "display: flex; justify-content: flex-end; margin-top: 0.5rem;",
-                input { r#type: "submit", value: "Submit" }
+                input { r#type: "submit", value: "Submit", disabled: saving() }
             }
         }
     }

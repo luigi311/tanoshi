@@ -279,14 +279,17 @@ fn MangaSearch(manga_id: i64, tracker: String, title: String, on_tracked: EventH
     let mut selected = use_signal(|| None::<TrackerManga>);
     // Linking is detached so closing the modal does not cancel it.
     let mut track = use_action(move |manga: TrackerManga| async move {
-        detach(async move {
+        // On failure the search and selection stay, to retry.
+        let linked = detach(async move {
             report(
                 query::track_manga(manga_id, manga.tracker, manga.tracker_manga_id).await,
                 "failed to add manga to tracker",
             )
         })
         .await;
-        on_tracked.call(());
+        if linked.is_some() {
+            on_tracked.call(());
+        }
         dioxus::Ok(())
     });
 

@@ -255,8 +255,13 @@ pub fn SettingsSources() -> Element {
                             SourceRow {
                                 key: "{source.id}",
                                 source,
+                                busy: install.pending(),
+                                // One write at a time: a new call would
+                                // cancel the refresh after the running one.
                                 oninstall: move |(id, update)| {
-                                    install.call(id, update);
+                                    if !install.pending() {
+                                        install.call(id, update);
+                                    }
                                 },
                             }
                         }
@@ -271,7 +276,7 @@ pub fn SettingsSources() -> Element {
 }
 
 #[component]
-fn SourceRow(source: Source, oninstall: EventHandler<(i64, bool)>) -> Element {
+fn SourceRow(source: Source, busy: bool, oninstall: EventHandler<(i64, bool)>) -> Element {
     let id = source.id;
     let detail = rsx! {
         img {
@@ -295,9 +300,9 @@ fn SourceRow(source: Source, oninstall: EventHandler<(i64, bool)>) -> Element {
                 div { style: "display: flex; width: 100%;", {detail} }
             }
             if source.installed && source.has_update {
-                button { onclick: move |_| oninstall.call((id, true)), "Update" }
+                button { disabled: busy, onclick: move |_| oninstall.call((id, true)), "Update" }
             } else if !source.installed {
-                button { onclick: move |_| oninstall.call((id, false)), "Install" }
+                button { disabled: busy, onclick: move |_| oninstall.call((id, false)), "Install" }
             } else {
                 div {}
             }
@@ -358,9 +363,14 @@ pub fn SettingsUsers() -> Element {
                     }
                     if confirm_delete() == Some(user.id) {
                         div { style: "display: flex; align-items: center;",
+                            // One deletion at a time: a new call would cancel
+                            // the refresh after the running one.
                             button {
+                                disabled: delete.pending(),
                                 onclick: move |_| {
-                                    delete.call(user.id);
+                                    if !delete.pending() {
+                                        delete.call(user.id);
+                                    }
                                 },
                                 "Confirm"
                             }
@@ -370,6 +380,7 @@ pub fn SettingsUsers() -> Element {
                     } else if me_id != Some(user.id) {
                         button {
                             id: "remove-user",
+                            disabled: delete.pending(),
                             onclick: move |_| confirm_delete.set(Some(user.id)),
                             icons::Solid { paths: icons::S_TRASH, class: "icon-sm" }
                         }

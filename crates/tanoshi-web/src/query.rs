@@ -19,6 +19,17 @@ async fn post_graphql<Q>(var: Q::Variables) -> Result<Q::ResponseData, Box<dyn s
 where
     Q: GraphQLQuery,
 {
+    Ok(post_graphql_partial::<Q>(var).await?.0)
+}
+
+/// Like [`post_graphql`], but also returns the errors that came with the
+/// data, for a query that can use partial data.
+async fn post_graphql_partial<Q>(
+    var: Q::Variables,
+) -> Result<(Q::ResponseData, Vec<graphql_client::Error>), Box<dyn std::error::Error>>
+where
+    Q: GraphQLQuery,
+{
     let request_body = serde_json::to_string(&Q::build_query(var))?;
     let (status, response_body) = post_json(request_body).await?;
     // Non-2xx responses can still carry GraphQL errors, so always try to
@@ -27,7 +38,7 @@ where
         serde_json::from_str(&response_body).map_err(|e| parse_error(status, e))?;
 
     match response.data {
-        Some(data) => Ok(data),
+        Some(data) => Ok((data, response.errors.unwrap_or_default())),
         None => Err(graphql_errors(status, response.errors)),
     }
 }
@@ -221,14 +232,21 @@ pub async fn fetch_manga_detail(
     )
 }
 
+/// The chapter, and whether its read progress failed to load: then
+/// `read_progress` is `None` for an error, not for a chapter never read.
 pub async fn fetch_chapter(
     chapter_id: i64,
-) -> Result<fetch_chapter::FetchChapterChapter, Box<dyn Error>> {
-    Ok(post_graphql::<FetchChapter>(fetch_chapter::Variables {
+) -> Result<(fetch_chapter::FetchChapterChapter, bool), Box<dyn Error>> {
+    let (data, errors) = post_graphql_partial::<FetchChapter>(fetch_chapter::Variables {
         chapter_id: Some(chapter_id),
     })
-    .await?
-    .chapter)
+    .await?;
+    let progress_failed = errors.iter().any(|error| {
+        error.path.iter().flatten().any(|fragment| {
+            matches!(fragment, graphql_client::PathFragment::Key(key) if key == "readProgress")
+        })
+    });
+    Ok((data.chapter, progress_failed))
 }
 
 pub async fn add_to_library(manga_id: i64, category_ids: Vec<i64>) -> Result<(), Box<dyn Error>> {

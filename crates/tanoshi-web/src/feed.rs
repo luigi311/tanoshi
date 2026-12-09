@@ -30,50 +30,69 @@ struct FeedEntry {
     cursor: String,
 }
 
-/// The next page of `feed` after `cursor`.
-async fn fetch(feed: Feed, cursor: Option<String>) -> Result<Vec<FeedEntry>, String> {
-    let entries = match feed {
-        Feed::Updates => query::fetch_recent_updates(cursor)
-            .await
-            .map_err(|e| e.to_string())?
-            .edges
-            .into_iter()
-            .map(|edge| {
-                let node = edge.node;
-                FeedEntry {
-                    manga_id: node.manga_id,
-                    manga_title: node.manga_title,
-                    cover_url: proxied_image_url(&node.cover_url, node.source_id),
-                    chapter_id: node.chapter_id,
-                    chapter_title: node.chapter_title,
-                    page: 0,
-                    detail: parse_date(&node.uploaded).map(days_ago).unwrap_or_default(),
-                    cursor: edge.cursor,
-                }
-            })
-            .collect(),
-        Feed::History => query::fetch_histories(cursor)
-            .await
-            .map_err(|e| e.to_string())?
-            .edges
-            .into_iter()
-            .map(|edge| {
-                let node = edge.node;
-                let read_at = parse_date(&node.read_at).map(days_ago).unwrap_or_default();
-                FeedEntry {
-                    manga_id: node.manga_id,
-                    manga_title: node.manga_title,
-                    cover_url: proxied_image_url(&node.cover_url, node.source_id),
-                    chapter_id: node.chapter_id,
-                    chapter_title: node.chapter_title,
-                    page: node.last_page_read,
-                    detail: format!("Page: {} • {read_at}", node.last_page_read + 1),
-                    cursor: edge.cursor,
-                }
-            })
-            .collect(),
+/// The next page of `feed` after `cursor`, and whether more follow it.
+async fn fetch(feed: Feed, cursor: Option<String>) -> Result<(Vec<FeedEntry>, bool), String> {
+    let page = match feed {
+        Feed::Updates => {
+            let updates = query::fetch_recent_updates(cursor)
+                .await
+                .map_err(|e| e.to_string())?;
+            let entries = updates
+                .edges
+                .into_iter()
+                .map(|edge| {
+                    let node = edge.node;
+                    FeedEntry {
+                        manga_id: node.manga_id,
+                        manga_title: node.manga_title,
+                        cover_url: proxied_image_url(&node.cover_url, node.source_id),
+                        chapter_id: node.chapter_id,
+                        chapter_title: node.chapter_title,
+                        page: 0,
+                        detail: parse_date(&node.uploaded).map(days_ago).unwrap_or_default(),
+                        cursor: edge.cursor,
+                    }
+                })
+                .collect();
+            (entries, updates.page_info.has_next_page)
+        }
+        Feed::History => {
+            let histories = query::fetch_histories(cursor)
+                .await
+                .map_err(|e| e.to_string())?;
+            let entries = histories
+                .edges
+                .into_iter()
+                .map(|edge| {
+                    let node = edge.node;
+                    let read_at = parse_date(&node.read_at).map(days_ago).unwrap_or_default();
+                    FeedEntry {
+                        manga_id: node.manga_id,
+                        manga_title: node.manga_title,
+                        cover_url: proxied_image_url(&node.cover_url, node.source_id),
+                        chapter_id: node.chapter_id,
+                        chapter_title: node.chapter_title,
+                        page: node.last_page_read,
+                        detail: format!("Page: {} • {read_at}", node.last_page_read + 1),
+                        cursor: edge.cursor,
+                    }
+                })
+                .collect();
+            (entries, histories.page_info.has_next_page)
+        }
     };
-    Ok(entries)
+    Ok(page)
+}
+
+/// Where a feed's paging stands.
+#[derive(Clone, Copy, PartialEq)]
+enum Paging {
+    /// Not fetched yet, or more pages follow.
+    More,
+    /// The last request failed; retrying uses the same cursor.
+    Failed,
+    /// The server reported the last page.
+    Done,
 }
 
 #[component]
@@ -89,14 +108,19 @@ pub fn Histories() -> Element {
 #[component]
 fn FeedPage(feed: Feed) -> Element {
     let mut entries = use_signal(Vec::<FeedEntry>::new);
-    let mut fetched = use_signal(|| false);
+    let mut paging = use_signal(|| Paging::More);
     let mut fetch_more = use_action(move || async move {
         let cursor = entries.peek().last().map(|e| e.cursor.clone());
         match fetch(feed, cursor).await {
-            Ok(page) => entries.extend(page),
-            Err(err) => snackbar::show(err),
+            Ok((page, has_next)) => {
+                entries.extend(page);
+                paging.set(if has_next { Paging::More } else { Paging::Done });
+            }
+            Err(err) => {
+                snackbar::show(err);
+                paging.set(Paging::Failed);
+            }
         }
-        fetched.set(true);
         dioxus::Ok(())
     });
     use_hook(move || {
@@ -113,7 +137,8 @@ fn FeedPage(feed: Feed) -> Element {
             "No recent histories, favorite manga to see recent histories",
         ),
     };
-    let empty = fetched() && entries.read().is_empty();
+    let paging = paging();
+    let empty = paging == Paging::Done && entries.read().is_empty();
     rsx! {
         div { class: "main",
             div { class: if is_tauri() { "topbar tauri" } else { "topbar" },
@@ -148,13 +173,14 @@ fn FeedPage(feed: Feed) -> Element {
             div { class: "load-more-btn",
                 if fetch_more.pending() {
                     Spinner {}
-                } else {
+                } else if empty {
+                    button { class: "disabled", "{empty_text}" }
+                } else if paging != Paging::Done {
                     button {
-                        class: if empty { "disabled" },
                         onclick: move |_| {
                             fetch_more.call();
                         },
-                        if empty { "{empty_text}" } else { "Load More" }
+                        if paging == Paging::Failed { "Retry" } else { "Load More" }
                     }
                 }
             }

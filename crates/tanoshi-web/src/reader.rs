@@ -118,6 +118,9 @@ struct ReaderState {
     /// would only set trackers back to it, since the server keeps a chapter
     /// complete once it is.
     already_read: CopyValue<bool>,
+    /// Whether the current page was reached by a page turn, not by opening
+    /// the chapter.
+    page_turned: CopyValue<bool>,
 }
 
 fn viewport_h() -> f64 {
@@ -180,12 +183,20 @@ impl ReaderState {
     /// peeks at signals, since reads in a resource would restart it.
     async fn fetch_chapter(mut self, chapter_id: i64, nav: Nav) {
         let current_page = *self.current_page.peek();
-        let Some(result) = report(query::fetch_chapter(chapter_id).await, "") else {
+        let Some((result, progress_failed)) = report(query::fetch_chapter(chapter_id).await, "")
+        else {
             return;
         };
-        let settings = ReaderSettings::load(result.manga.id);
-        self.settings.set(settings);
-        self.manga_id.set_neq(result.manga.id);
+        // Loaded for a new manga only: moving to another chapter keeps
+        // settings changed in the sheet without saving.
+        let settings = if *self.manga_id.peek() != result.manga.id {
+            let settings = ReaderSettings::load(result.manga.id);
+            self.settings.set(settings);
+            self.manga_id.set(result.manga.id);
+            settings
+        } else {
+            *self.settings.peek()
+        };
         self.info.set(ChapterInfo {
             manga_title: result.manga.title,
             chapter_title: format_number_title(result.number, &result.title),
@@ -194,7 +205,8 @@ impl ReaderState {
         });
         let source_id = result.source.id;
         let len = result.pages.len();
-        // A `#page` past the end opens the last page.
+        // A `#page` past the end opens the last page, not the spread before it.
+        let past_end = current_page >= len;
         let current_page = current_page.min(len.saturating_sub(1));
         self.pages.set(
             result
@@ -211,14 +223,19 @@ impl ReaderState {
             && settings.display_mode.get() == DisplayMode::Double;
         let page = match nav {
             // Spreads start on even pages.
-            Nav::None if double => current_page - current_page % 2,
+            Nav::None if double && !past_end => current_page - current_page % 2,
             Nav::None => current_page,
             Nav::Prev if double && len.is_multiple_of(2) => len.saturating_sub(2),
             Nav::Prev => len.saturating_sub(1),
             Nav::Next => 0,
         };
+        // Unknown when the lookup failed, and completing a read chapter
+        // again would set trackers back to it, so it is taken as read.
+        if progress_failed {
+            warn!("read progress of chapter {chapter_id} failed to load");
+        }
         self.already_read
-            .set(result.read_progress.is_some_and(|p| p.is_complete));
+            .set(progress_failed || result.read_progress.is_some_and(|p| p.is_complete));
         // Set even when unchanged, so the progress effect records the
         // opened page.
         self.opened.set(true);
@@ -261,11 +278,12 @@ impl ReaderState {
         if pages_len == 0 {
             return;
         }
+        self.page_turned.set(!opened);
         let paged = !self.is_continuous();
         // The last spread shows the last page too, once the reader has
         // turned to it. A chapter that opens on its last page completes when
         // the reader turns past it (`go_to_next_page`).
-        let page = if !opened && self.is_double() && page + 2 == pages_len {
+        let page = if !opened && self.spread_shows_last_page(page) {
             page + 1
         } else {
             page
@@ -279,15 +297,33 @@ impl ReaderState {
         self.cancel_progress();
         let task = self.spawn(async move {
             TimeoutFuture::new(500).await;
+            self.progress_task.set(None);
+            // The same path as turning past the end, so the chapter
+            // completes once.
+            if is_complete {
+                self.complete_chapter();
+                return;
+            }
             // Not cancelled by the next page turn once it is sent.
             spawn_forever(async move {
                 report(
-                    query::update_page_read_at(chapter_id, page as i64, is_complete).await,
+                    query::update_page_read_at(chapter_id, page as i64, false).await,
                     "",
                 );
             });
         });
         self.progress_task.set(Some(task));
+    }
+
+    /// Whether the double page spread at `page` shows the last page as its
+    /// second: not when either page is landscape, which shows alone.
+    fn spread_shows_last_page(self, page: usize) -> bool {
+        if !self.is_double() || page + 2 != self.pages.peek().len() {
+            return false;
+        }
+        self.update_double_page_layout();
+        let layout = *self.double_layout.peek();
+        layout.current_page == page && layout.show_second
     }
 
     fn maybe_complete_chapter(self) {
@@ -481,7 +517,18 @@ impl ReaderState {
             next_page: (next_page < pages.len()).then_some(next_page),
         };
         drop(pages);
+        let prev = *self.double_layout.peek();
         self.double_layout.set_neq(layout);
+        // The last page's size arrived after a page turn to the last
+        // spread, and puts it in the spread.
+        if layout.show_second
+            && !prev.show_second
+            && prev.current_page == current_page
+            && layout.next_page.is_none()
+            && *self.page_turned.peek()
+        {
+            self.update_page_read(current_page);
+        }
     }
 
     fn next_page(self) -> Option<usize> {
@@ -564,6 +611,7 @@ fn ReaderPage(chapter_id: i64, page: usize) -> Element {
         progress_task: CopyValue::new(None),
         opened: CopyValue::new(false),
         already_read: CopyValue::new(false),
+        page_turned: CopyValue::new(false),
     });
     let mut chapter = use_resource(move || {
         let (chapter_id, nav) = (reader.target)();

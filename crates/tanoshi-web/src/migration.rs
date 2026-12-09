@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::utils::{load_json, local_storage, save_json};
+use crate::utils::{load_json, local_storage};
 
 pub const MIGRATION_KEY: &str = "migration:state";
 
@@ -15,8 +15,13 @@ pub struct MigrationState {
     pub to_source_id: i64,
 }
 
-pub fn set(state: &MigrationState) {
-    save_json(MIGRATION_KEY, state);
+/// Fails when local storage can't save it, in which case the catalogue
+/// would not know it is picking a target.
+pub fn set(state: &MigrationState) -> Result<(), String> {
+    let value = serde_json::to_string(state).map_err(|e| e.to_string())?;
+    local_storage()
+        .set_item(MIGRATION_KEY, &value)
+        .map_err(|e| format!("{e:?}"))
 }
 
 pub fn get() -> Option<MigrationState> {

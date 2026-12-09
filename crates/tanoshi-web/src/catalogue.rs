@@ -12,12 +12,15 @@ pub const STORAGE_KEY: &str = "catalogue";
 /// A source's manga, kept in local storage so going back from a manga shows
 /// the same page of results.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
-#[serde(default)]
 struct CatalogueState {
     source_id: i64,
     source_name: String,
     keyword: Option<String>,
     latest: bool,
+    /// The last page loaded, 0 before the first. Older versions saved the
+    /// page requested as `page`, even if it failed, so their caches lack
+    /// this field and are discarded.
+    #[serde(rename = "loaded_page")]
     page: i64,
     is_search: bool,
     is_filter: bool,
@@ -32,7 +35,7 @@ impl Default for CatalogueState {
             source_name: "Catalogue".to_string(),
             keyword: None,
             latest: false,
-            page: 1,
+            page: 0,
             is_search: false,
             is_filter: false,
             cover_list: Vec::new(),
@@ -42,13 +45,22 @@ impl Default for CatalogueState {
 }
 
 impl CatalogueState {
-    /// A search keeps `latest`, so cancelling it goes back to Latest, but
-    /// its URL is the search's, matching what `fetch_page` fetches.
+    /// A search started from Latest stays on the Latest route, so reloading
+    /// it and cancelling it go back to Latest.
     fn url(&self) -> String {
-        if self.latest && self.keyword.is_none() {
-            return format!("/catalogue/{}/latest", self.source_id);
-        }
-        Route::catalogue(self.source_id, self.keyword.clone()).to_string()
+        let query = CatalogueQuery(self.keyword.clone());
+        let route = if self.latest {
+            Route::CatalogueLatest {
+                source_id: self.source_id,
+                query,
+            }
+        } else {
+            Route::Catalogue {
+                source_id: self.source_id,
+                query,
+            }
+        };
+        route.to_string()
     }
 }
 
@@ -61,11 +73,12 @@ pub fn Catalogue(source_id: i64, query: CatalogueQuery) -> Element {
     }
 }
 
-/// `/catalogue/:source_id/latest`
+/// `/catalogue/:source_id/latest`, or a search started from Latest.
 #[component]
-pub fn CatalogueLatest(source_id: i64) -> Element {
+pub fn CatalogueLatest(source_id: i64, query: CatalogueQuery) -> Element {
+    let query = query.0;
     rsx! {
-        CataloguePage { key: "{source_id}-latest", source_id, latest: true, query: None }
+        CataloguePage { key: "{source_id}-latest-{query:?}", source_id, latest: true, query }
     }
 }
 
@@ -155,7 +168,7 @@ fn CataloguePage(source_id: i64, latest: bool, query: Option<String>) -> Element
                 ..Default::default()
             };
         }
-        let (cached_url, cached_latest) = (state.url(), state.latest);
+        let cached_url = state.url();
         state.source_id = source_id;
         state.is_search = query.is_some();
         state.keyword = query.clone();
@@ -163,41 +176,40 @@ fn CataloguePage(source_id: i64, latest: bool, query: Option<String>) -> Element
         if state.url() != cached_url {
             // Results cached for another search or mode of this source.
             state.cover_list.clear();
-            state.page = 1;
+            state.page = 0;
             state.is_filter = false;
-        } else if query.is_some() {
-            // The same search, back from a manga: its URL does not say
-            // whether it started from Latest, which Cancel returns to.
-            state.latest = cached_latest;
         }
         state
     });
+    // The sheet's draft. The applied filters are `state.filters`, which
+    // Apply copies it to.
     let mut filters = use_signal(|| state.peek().filters.clone());
     let mut show_filters = use_signal(|| false);
     let mut search_text = use_signal(|| query.clone().unwrap_or_default());
     let mut pending_migration = use_signal(|| None::<Cover>);
 
-    // Fetches the page `state` is on, replacing the results on the first page.
-    let mut fetch_mangas = use_action(move || {
+    // Fetches `page`, replacing the results on the first page. `state.page`
+    // only advances once its covers arrive, so a failed page is retried.
+    let mut fetch_mangas = use_action(move |page: i64| {
         let mut snapshot = state.peek().clone();
-        snapshot.filters = filters.peek().clone();
+        snapshot.page = page;
         replace_url(&snapshot.url());
         async move {
             match fetch_page(&snapshot).await {
                 Ok((source_name, covers)) => {
                     let mut state = state.write();
                     state.source_name = source_name;
-                    if snapshot.page == 1 {
+                    state.page = page;
+                    if page == 1 {
                         state.cover_list = covers;
                     } else {
                         state.cover_list.extend(covers);
                     }
+                    Cover::dedup(&mut state.cover_list);
                 }
                 Err(e) => snackbar::show(e),
             }
-            let mut state = state.peek().clone();
-            state.filters = filters.peek().clone();
-            save_json(STORAGE_KEY, &state);
+            save_json(STORAGE_KEY, &*state.peek());
             dioxus::Ok(())
         }
     });
@@ -206,22 +218,31 @@ fn CataloguePage(source_id: i64, latest: bool, query: Option<String>) -> Element
         {
             let mut state = state.write();
             state.cover_list.clear();
-            state.page = 1;
+            state.page = 0;
             update(&mut state);
         }
-        fetch_mangas.call();
+        fetch_mangas.call(1);
     };
     use_hook(move || {
-        if state.peek().cover_list.is_empty() {
-            fetch_mangas.call();
+        // An empty page that loaded is kept; one that failed is retried.
+        if state.peek().page == 0 {
+            fetch_mangas.call(1);
         } else {
             replace_url(&state.peek().url());
         }
     });
 
+    // Opens the sheet once the filters arrive, so Apply can't send an empty
+    // draft before then, unless a search was opened meanwhile.
+    let mut open_filters = use_hook(|| CopyValue::new(false));
     let mut fetch_filters = use_action(move || async move {
         match query::fetch_source_filters(source_id).await {
-            Ok(data) => filters.set(data.source.filters),
+            Ok(data) => {
+                filters.set(data.source.filters);
+                if open_filters.take() {
+                    show_filters.set(true);
+                }
+            }
             Err(e) => snackbar::show(format!("Fetch manga from source failed: {e}")),
         }
         dioxus::Ok(())
@@ -261,10 +282,9 @@ fn CataloguePage(source_id: i64, latest: bool, query: Option<String>) -> Element
                         onkeydown: move |e| {
                             if e.key() == Key::Named(NamedKey::Enter) {
                                 e.prevent_default();
+                                // A blank search keeps the current results.
                                 let text = search_text();
-                                if text.is_empty() {
-                                    state.write().cover_list.clear();
-                                } else {
+                                if !text.is_empty() {
                                     restart(&|state| state.keyword = Some(text.clone()));
                                 }
                             }
@@ -292,7 +312,10 @@ fn CataloguePage(source_id: i64, latest: bool, query: Option<String>) -> Element
                     div { style: "min-width: 5rem; display: flex; justify-content: flex-end;",
                         button {
                             id: "search",
-                            onclick: move |_| state.write().is_search = true,
+                            onclick: move |_| {
+                                open_filters.set(false);
+                                state.write().is_search = true;
+                            },
                             icons::Outline { d: icons::SEARCH }
                         }
                         button {
@@ -300,9 +323,11 @@ fn CataloguePage(source_id: i64, latest: bool, query: Option<String>) -> Element
                             style: "margin-left: 0.5rem",
                             onclick: move |_| {
                                 if filters.peek().is_empty() {
+                                    open_filters.set(true);
                                     fetch_filters.call();
+                                } else {
+                                    show_filters.set(true);
                                 }
-                                show_filters.set(true);
                             },
                             icons::Outline { d: icons::FILTER }
                         }
@@ -315,10 +340,17 @@ fn CataloguePage(source_id: i64, latest: bool, query: Option<String>) -> Element
                     div { style: "display: flex; flex-direction: column;",
                         span { "Migration mode" }
                         span { style: "font-size: 0.875rem; opacity: 0.85;",
-                            "Select the destination manga for: {from_title}"
+                            if migrate.pending() {
+                                "Migrating: {from_title}"
+                            } else {
+                                "Select the destination manga for: {from_title}"
+                            }
                         }
                     }
                     button {
+                        // The write can't be cancelled once it is sent.
+                        opacity: if migrate.pending() { "0.5" },
+                        disabled: migrate.pending(),
                         onclick: move |_| {
                             migration::clear();
                             migration_state.set(None);
@@ -334,7 +366,12 @@ fn CataloguePage(source_id: i64, latest: bool, query: Option<String>) -> Element
                             MigrationTarget {
                                 key: "{cover.id}-{cover.path}",
                                 cover: cover.clone(),
-                                onselect: move |cover| pending_migration.set(Some(cover)),
+                                // No new target while a migration is in flight.
+                                onselect: move |cover| {
+                                    if !migrate.pending() {
+                                        pending_migration.set(Some(cover));
+                                    }
+                                },
                             }
                         } else {
                             CoverCard { key: "{cover.id}-{cover.path}", cover: cover.clone() }
@@ -347,8 +384,8 @@ fn CataloguePage(source_id: i64, latest: bool, query: Option<String>) -> Element
                     } else {
                         button {
                             onclick: move |_| {
-                                state.write().page += 1;
-                                fetch_mangas.call();
+                                let next = state.peek().page + 1;
+                                fetch_mangas.call(next);
                             },
                             "Load More"
                         }
@@ -362,7 +399,9 @@ fn CataloguePage(source_id: i64, latest: bool, query: Option<String>) -> Element
                     on_cancel: move |_| pending_migration.set(None),
                     on_confirm: move |cover| {
                         pending_migration.set(None);
-                        if let Some(ms) = migration_state() {
+                        if let Some(ms) = migration_state()
+                            && !migrate.pending()
+                        {
                             migrate.call(ms.from_manga_id, cover);
                         }
                     },
@@ -373,10 +412,12 @@ fn CataloguePage(source_id: i64, latest: bool, query: Option<String>) -> Element
                 show: show_filters,
                 on_apply: move |_| {
                     show_filters.set(false);
+                    let applied = filters.peek().clone();
                     restart(&|state| {
                         state.keyword = None;
                         state.latest = false;
                         state.is_filter = true;
+                        state.filters = applied.clone();
                     });
                 },
             }
@@ -387,14 +428,15 @@ fn CataloguePage(source_id: i64, latest: bool, query: Option<String>) -> Element
 #[component]
 fn MigrationTarget(cover: Cover, onselect: EventHandler<Cover>) -> Element {
     rsx! {
-        div {
+        button {
+            r#type: "button",
             class: "manga-cover animate__animated animate__faster animate__fadeIn",
             onclick: {
                 let cover = cover.clone();
                 move |_| onselect.call(cover.clone())
             },
-            img { src: "{cover.cover_url}", loading: "lazy" }
-            div { class: "title",
+            img { src: "{cover.cover_url}", alt: "", loading: "lazy" }
+            span { class: "title",
                 span { "{cover.title}" }
             }
         }

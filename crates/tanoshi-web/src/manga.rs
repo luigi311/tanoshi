@@ -248,7 +248,8 @@ fn MangaPage(lookup: MangaKey) -> Element {
     let mut hide_write_spinner = use_signal(|| false);
     let mut edit = use_action(move |action: EditAction| {
         hide_write_spinner.set(false);
-        let mut ids: Vec<i64> = selected.peek().iter().copied().collect();
+        let submitted = selected.peek().clone();
+        let mut ids: Vec<i64> = submitted.iter().copied().collect();
         async move {
             let write = async move {
                 match action {
@@ -263,8 +264,11 @@ fn MangaPage(lookup: MangaKey) -> Element {
                 }
             };
             detach_report(write, "").await;
-            is_edit.set(false);
-            selected.write().clear();
+            // Leave a selection made since the write started alone.
+            if *selected.peek() == submitted {
+                is_edit.set(false);
+                selected.write().clear();
+            }
             detail.restart();
             dioxus::Ok(())
         }

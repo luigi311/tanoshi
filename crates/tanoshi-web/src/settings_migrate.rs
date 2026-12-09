@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use dioxus::prelude::*;
 
-use crate::common::{Cover, Spinner};
+use crate::common::{Cover, Spinner, snackbar};
 use crate::route::Route;
 use crate::utils::report;
 use crate::{migration, query};
@@ -140,12 +140,16 @@ pub fn SettingsMigrate() -> Element {
                                             let cover = cover.clone();
                                             move |_| {
                                                 // Tells the catalogue it is picking a target.
-                                                migration::set(&migration::MigrationState {
+                                                let saved = migration::set(&migration::MigrationState {
                                                     from_manga_id: cover.id,
                                                     from_source_id: cover.source_id,
                                                     from_title: cover.title.clone(),
                                                     to_source_id: source.id,
                                                 });
+                                                if let Err(e) = saved {
+                                                    snackbar::show(format!("Failed to start migration: {e}"));
+                                                    return;
+                                                }
                                                 selected.set(None);
                                                 navigator().push(Route::catalogue(source.id, Some(cover.title.clone())));
                                             }

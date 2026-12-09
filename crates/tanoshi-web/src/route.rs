@@ -46,8 +46,8 @@ pub enum Route {
         CatalogueList {},
         #[route("/catalogue/:source_id?:..query")]
         Catalogue { source_id: i64, query: CatalogueQuery },
-        #[route("/catalogue/:source_id/latest", CatalogueLatest)]
-        CatalogueLatest { source_id: i64 },
+        #[route("/catalogue/:source_id/latest?:..query", CatalogueLatest)]
+        CatalogueLatest { source_id: i64, query: CatalogueQuery },
         #[route("/manga/:manga_id")]
         Manga { manga_id: i64 },
         #[route("/manga/:source_id/:path", MangaBySourcePath)]

@@ -12,7 +12,6 @@ thread_local! {
     static DOCUMENT: Document = WINDOW.with(|w| w.document().unwrap_throw());
     static BODY: HtmlElement = DOCUMENT.with(|d| d.body().unwrap_throw());
     static LOCAL_STORAGE: Storage = WINDOW.with(|w| w.local_storage().unwrap_throw().unwrap_throw());
-    static SESSION_STORAGE: Storage = WINDOW.with(|w| w.session_storage().unwrap_throw().unwrap_throw());
     static HISTORY: History = WINDOW.with(|w| w.history().unwrap_throw());
     static IMAGE_PROXY_HOST: std::cell::RefCell<String> = std::cell::RefCell::new("/image".to_string());
     static GRAPHQL_HOST: std::cell::RefCell<String> = std::cell::RefCell::new("/graphql".to_string());
@@ -148,6 +147,18 @@ pub fn load_json<T: serde::de::DeserializeOwned>(key: &str) -> Option<T> {
 pub fn save_json<T: serde::Serialize>(key: &str, value: &T) {
     if let Ok(value) = serde_json::to_string(value) {
         let _ = local_storage().set_item(key, &value);
+    }
+}
+
+/// Like [`load_json`], from session storage, which each tab has its own of.
+pub fn load_session_json<T: serde::de::DeserializeOwned>(key: &str) -> Option<T> {
+    let value = session_storage()?.get_item(key).ok().flatten()?;
+    serde_json::from_str(&value).ok()
+}
+
+pub fn save_session_json<T: serde::Serialize>(key: &str, value: &T) {
+    if let (Some(storage), Ok(value)) = (session_storage(), serde_json::to_string(value)) {
+        let _ = storage.set_item(key, &value);
     }
 }
 
@@ -361,8 +372,9 @@ pub fn local_storage() -> Storage {
     LOCAL_STORAGE.with(|s| s.clone())
 }
 
-pub fn session_storage() -> Storage {
-    SESSION_STORAGE.with(|s| s.clone())
+/// `None` when the browser denies access to it.
+pub fn session_storage() -> Option<Storage> {
+    window().session_storage().ok().flatten()
 }
 
 pub fn history() -> History {

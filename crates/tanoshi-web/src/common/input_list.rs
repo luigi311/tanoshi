@@ -285,8 +285,15 @@ fn SortOption(
                     name: "{group}",
                     id: "{label}",
                     checked: selected.is_some(),
+                    // `e.checked()` parses the value, which is "on" for a
+                    // radio, so read the element's checked state instead.
                     onchange: move |e| {
-                        if e.checked() {
+                        let checked = e
+                            .try_as_web_event()
+                            .and_then(|e| e.target())
+                            .and_then(|t| t.dyn_into::<HtmlInputElement>().ok())
+                            .is_some_and(|input| input.checked());
+                        if checked {
                             onselect.call(Some((index, true)));
                         }
                     },
