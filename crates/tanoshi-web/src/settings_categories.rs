@@ -1,246 +1,154 @@
-use crate::{
-    common::{events, snackbar, Category},
-    query,
-    utils::AsyncLoader,
-};
-use dominator::{clone, html, svg, with_node, Dom, EventOptions};
+use std::error::Error;
 
-use futures_signals::{
-    signal::{Mutable, SignalExt},
-    signal_vec::MutableVec,
-    signal_vec::SignalVecExt,
-};
-use std::rc::Rc;
-use wasm_bindgen::UnwrapThrowExt;
-use web_sys::HtmlInputElement;
+use dioxus::prelude::*;
+use dioxus::web::WebEventExt;
+use futures::future::LocalBoxFuture;
+use wasm_bindgen::JsCast;
 
-pub struct SettingsCategories {
-    pub is_edit: Mutable<bool>,
-    categories: MutableVec<Category>,
-    new_category: Mutable<Option<String>>,
-    loader: AsyncLoader,
-}
+use crate::common::{Category, icons};
+use crate::query;
+use crate::settings::CategoryEditing;
+use crate::utils::{detach, report};
 
-impl SettingsCategories {
-    pub fn new() -> Rc<Self> {
-        Rc::new(Self {
-            is_edit: Mutable::new(false),
-            new_category: Mutable::new(None),
-            categories: MutableVec::new(),
-            loader: AsyncLoader::new(),
-        })
-    }
+/// Bumped by each category change that succeeds, which refetches the list,
+/// including on a page opened again before the change finished.
+static CATEGORIES_CHANGED: GlobalSignal<u32> = Signal::global(|| 0);
 
-    fn create_category(self: &Rc<Self>, name: String) {
-        AsyncLoader::new().load({
-            let settings = self.clone();
-            async move {
-                match query::create_category(&name).await {
-                    Ok(_) => {
-                        settings.new_category.set(None);
-                        settings.is_edit.set(false);
-                        settings.fetch_categories();
-                    }
-                    Err(err) => {
-                        snackbar::show(format!("{err}"));
-                    }
-                }
-            }
-        });
-    }
+const INPUT_STYLE: &str = "width: 100%; background-color: initial !important; margin: 0 !important; padding-bottom: 0 !important; padding-top: 0 !important;";
 
-    fn delete_category(self: &Rc<Self>, id: i64) {
-        AsyncLoader::new().load({
-            let settings = self.clone();
-            async move {
-                match query::delete_category(id).await {
-                    Ok(_) => {
-                        settings.fetch_categories();
-                    }
-                    Err(err) => {
-                        snackbar::show(format!("{err}"));
-                    }
-                }
-            }
-        });
-    }
-
-    fn update_category(self: &Rc<Self>, id: i64, name: String) {
-        AsyncLoader::new().load({
-            let settings = self.clone();
-            async move {
-                match query::update_category(id, &name).await {
-                    Ok(_) => {
-                        settings.is_edit.set(false);
-                        settings.fetch_categories();
-                    }
-                    Err(err) => {
-                        snackbar::show(format!("{err}"));
-                    }
-                }
-            }
-        });
-    }
-
-    pub fn fetch_categories(self: Rc<Self>) {
-        let settings = self.clone();
-        self.loader.load(clone!(settings => async move {
-            match query::fetch_categories().await {
-                Ok(res) => {
-                    let res: Vec<Category> = res.into_iter().filter_map(|c| (c.id.is_some()).then(|| Category{
-                        id: c.id,
-                        name: c.name.clone(),
-                        count: c.count,
-                    })).collect();
-                    settings.categories.lock_mut().replace_cloned(res);
-                }
-                Err(e) => {
-                    snackbar::show(format!("failed to fetch categories {e}"));
-                }
-            }
-        }));
-    }
-
-    pub fn render(settings: Rc<Self>) -> Dom {
-        settings.clone().fetch_categories();
-        html!("div", {
-            .class("content")
-            .children(&mut [
-                html!("div",{
-                    .style("font-size", "smaller")
-                    .style("display", "flex")
-                    .style("justify-content", "flex-end")
-                }),
-                html!("ul", {
-                    .class("list")
-                    .children_signal_vec(settings.categories.signal_vec_cloned().enumerate().map(clone!(settings => move |(index, cat)|
-                        html!("li", {
-                            .class("list-item")
-                            .style("display", "flex")
-                            .style("align-items", "center")
-                            .style("padding", "0.25rem")
-                            .children(&mut [
-                                html!("div", {
-                                    .style("width", "100%")
-                                    .child_signal(settings.is_edit.signal().map(clone!(settings, index, cat => move |is_edit| {
-                                        let dom = if is_edit {
-                                            html!("input" => HtmlInputElement, {
-                                                .style("width", "100%")
-                                                .style_important("background-color", "initial")
-                                                .style_important("margin", "0")
-                                                .style_important("padding-bottom", "0")
-                                                .style_important("padding-top", "0")
-                                                .attr("type", "text")
-                                                .attr("value", &cat.name)
-                                                .with_node!(input => {
-                                                    .after_inserted(clone!(input, index => move |_| {
-                                                        if index.get().map(|i| i == 0).unwrap_or(false) {
-                                                            input.focus().unwrap_throw();
-                                                        }
-                                                    }))
-                                                    .event_with_options(&EventOptions::preventable(), clone!(cat, input, settings => move |event: events::KeyDown| {
-                                                        if event.key() == "Enter" {
-                                                            event.prevent_default();
-                                                            if let Some(cat_id) = cat.id {
-                                                                settings.update_category(cat_id, input.value());
-                                                            }
-                                                        }
-                                                    }))
-                                                })
-                                            })
-                                        } else {
-                                            html!("div", {
-                                                .style("padding", "0.25rem")
-                                                .children(&mut [
-                                                    html!("span", {
-                                                        .style("margin", "0.25rem")
-                                                        .text(&cat.name)
-                                                    })
-                                                ])
-                                            })
-                                        };
-
-                                        Some(dom)
-                                    })))
-                                }),
-                            ])
-                            .child_signal(settings.is_edit.signal().map(clone!(settings => move |is_edit| {
-                                is_edit.then(|| html!("button", {
-                                    .style("margin-right","0.5rem")
-                                    .style("color","darkred")
-                                    .event(clone!(cat, settings => move |_: events::Click| {
-                                        if let Some(cat_id) = cat.id {
-                                            settings.delete_category(cat_id);
-                                        }
-                                    }))
-                                    .children(&mut [
-                                        svg!("svg", {
-                                            .attr("xmlns", "http://www.w3.org/2000/svg")
-                                            .attr("fill", "currentColor")
-                                            .attr("viewBox", "0 0 20 20")
-                                            .class("icon-sm")
-                                            .children(&mut [
-                                                svg!("path", {
-                                                    .attr("fill-rule", "evenodd")
-                                                    .attr("clip-rule", "evenodd")
-                                                    .attr("d", "M9 2a1 1 0 00-.894.553L7.382 4H4a1 1 0 000 2v10a2 2 0 002 2h8a2 2 0 002-2V6a1 1 0 100-2h-3.382l-.724-1.447A1 1 0 0011 2H9zM7 8a1 1 0 012 0v6a1 1 0 11-2 0V8zm5-1a1 1 0 00-1 1v6a1 1 0 102 0V8a1 1 0 00-1-1z")
-                                                })
-                                            ])
-                                        }),
-                                    ])
-                                }))
-                            })))
-                        })
-                    )))
-                    .child_signal(settings.is_edit.signal().map(clone!(settings => move |is_edit| {
-                        is_edit.then(|| html!("li", {
-                            .class("list-item")
-                            .style("display", "flex")
-                            .style("align-items", "center")
-                            .children(&mut [
-                                html!("input" => HtmlInputElement, {
-                                    .style("width", "100%")
-                                    .style_important("background-color", "initial")
-                                    .attr("type", "text")
-                                    .attr("placeholder", "New Category")
-                                    .with_node!(input => {
-                                        .event(clone!(input, settings => move |_: events::Change| {
-                                            settings.new_category.set(Some(input.value()));
-                                        }))
-                                        .event_with_options(&EventOptions::preventable(), clone!(input, settings => move |event: events::KeyDown| {
-                                            if event.key() == "Enter" {
-                                                event.prevent_default();
-                                                settings.create_category(input.value());
-                                            }
-                                        }))
-                                    })
-                                }),
-                                html!("button", {
-                                    .style("margin-right","0.5rem")
-                                    .event(clone!(settings => move |_: events::Click| {
-                                        if let Some(new_category_name) = settings.new_category.get_cloned() {
-                                            settings.create_category(new_category_name);
-                                        }
-                                    }))
-                                    .children(&mut [
-                                        svg!("svg", {
-                                            .attr("xmlns", "http://www.w3.org/2000/svg")
-                                            .attr("fill", "currentColor")
-                                            .attr("viewBox", "0 0 20 20")
-                                            .class("icon-sm")
-                                            .children(&mut [
-                                                svg!("path", {
-                                                    .attr("d", "M5 3a2 2 0 00-2 2v2a2 2 0 002 2h2a2 2 0 002-2V5a2 2 0 00-2-2H5zM5 11a2 2 0 00-2 2v2a2 2 0 002 2h2a2 2 0 002-2v-2a2 2 0 00-2-2H5zM11 5a2 2 0 012-2h2a2 2 0 012 2v2a2 2 0 01-2 2h-2a2 2 0 01-2-2V5zM14 11a1 1 0 011 1v1h1a1 1 0 110 2h-1v1a1 1 0 11-2 0v-1h-1a1 1 0 110-2h1v-1a1 1 0 011-1z")
-                                                })
-                                            ])
-                                        }),
-                                    ])
-                                })
-                            ])
-                        }))
-                    })))
+#[component]
+pub fn SettingsCategory() -> Element {
+    let mut editing = use_context::<CategoryEditing>().0;
+    // A failed refresh keeps the last list.
+    let mut last = use_hook(|| CopyValue::new(None::<Vec<Category>>));
+    let categories = use_resource(move || {
+        CATEGORIES_CHANGED.read();
+        async move {
+            let Some(result) = report(
+                query::fetch_categories().await,
+                "failed to fetch categories",
+            ) else {
+                return last.peek().clone().unwrap_or_default();
+            };
+            let list = result
+                .into_iter()
+                .filter(|c| c.id.is_some())
+                .map(|c| Category {
+                    id: c.id,
+                    name: c.name,
+                    count: c.count,
                 })
-            ])
-        })
+                .collect::<Vec<_>>();
+            last.set(Some(list.clone()));
+            list
+        }
+    });
+    let mut new_category = use_signal(String::new);
+
+    // Runs a change, then leaves edit mode. The change and the refetch it
+    // triggers are detached, so leaving the page does not abort them; edit
+    // mode and the draft belong to this page.
+    let change = move |job: LocalBoxFuture<'static, Result<(), Box<dyn Error>>>,
+                       leave_edit: bool| {
+        spawn(async move {
+            let done = detach(async move {
+                let done = report(job.await, "");
+                if done.is_some() {
+                    *CATEGORIES_CHANGED.write() += 1;
+                }
+                done
+            })
+            .await;
+            if done.is_some() && leave_edit {
+                editing.set(false);
+                new_category.set(String::new());
+            }
+        });
+    };
+    let create = move || {
+        let name = new_category();
+        if !name.is_empty() {
+            change(
+                Box::pin(async move { query::create_category(&name).await }),
+                true,
+            );
+        }
+    };
+    let is_edit = editing();
+
+    rsx! {
+        div { class: "content",
+            div { style: "font-size: smaller; display: flex; justify-content: flex-end;" }
+            ul { class: "list",
+                for (index, cat) in categories.read().iter().flatten().cloned().enumerate() {
+                    li {
+                        key: "{cat.id:?}",
+                        class: "list-item",
+                        style: "display: flex; align-items: center; padding: 0.25rem;",
+                        div { style: "width: 100%",
+                            if is_edit {
+                                input {
+                                    style: INPUT_STYLE,
+                                    r#type: "text",
+                                    initial_value: "{cat.name}",
+                                    onmounted: move |e| {
+                                        if index == 0 {
+                                            let _ = e.data().as_web_event().dyn_into::<web_sys::HtmlElement>().map(|el| el.focus());
+                                        }
+                                    },
+                                    onkeydown: move |e| {
+                                        if e.key() == Key::Named(NamedKey::Enter) {
+                                            e.prevent_default();
+                                            let input = e.data().as_web_event().target().and_then(|t| t.dyn_into::<web_sys::HtmlInputElement>().ok());
+                                            if let (Some(id), Some(input)) = (cat.id, input) {
+                                                let name = input.value();
+                                                change(Box::pin(async move { query::update_category(id, &name).await }), true);
+                                            }
+                                        }
+                                    },
+                                }
+                            } else {
+                                div { style: "padding: 0.25rem",
+                                    span { style: "margin: 0.25rem", "{cat.name}" }
+                                }
+                            }
+                        }
+                        if is_edit {
+                            button {
+                                style: "margin-right: 0.5rem; color: darkred;",
+                                onclick: move |_| {
+                                    if let Some(id) = cat.id {
+                                        change(Box::pin(async move { query::delete_category(id).await }), false);
+                                    }
+                                },
+                                icons::Solid { paths: icons::S_TRASH, class: "icon-sm" }
+                            }
+                        }
+                    }
+                }
+                if is_edit {
+                    li { class: "list-item", style: "display: flex; align-items: center;",
+                        input {
+                            style: "width: 100%; background-color: initial !important;",
+                            r#type: "text",
+                            placeholder: "New Category",
+                            value: "{new_category}",
+                            oninput: move |e| new_category.set(e.value()),
+                            onkeydown: move |e| {
+                                if e.key() == Key::Named(NamedKey::Enter) {
+                                    e.prevent_default();
+                                    create();
+                                }
+                            },
+                        }
+                        button {
+                            style: "margin-right: 0.5rem",
+                            onclick: move |_| create(),
+                            icons::Solid { paths: icons::S_VIEW_GRID_ADD, class: "icon-sm" }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

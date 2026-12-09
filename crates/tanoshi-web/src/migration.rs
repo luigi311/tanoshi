@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
-use wasm_bindgen::UnwrapThrowExt;
 
-use crate::utils::local_storage;
+use crate::utils::{load_json, local_storage};
 
 pub const MIGRATION_KEY: &str = "migration:state";
 
@@ -16,16 +15,17 @@ pub struct MigrationState {
     pub to_source_id: i64,
 }
 
-pub fn set(state: &MigrationState) {
-    let json = serde_json::to_string(state).unwrap_throw();
-    local_storage().set(MIGRATION_KEY, &json).unwrap_throw();
+/// Fails when local storage can't save it, in which case the catalogue
+/// would not know it is picking a target.
+pub fn set(state: &MigrationState) -> Result<(), String> {
+    let value = serde_json::to_string(state).map_err(|e| e.to_string())?;
+    local_storage()
+        .set_item(MIGRATION_KEY, &value)
+        .map_err(|e| format!("{e:?}"))
 }
 
 pub fn get() -> Option<MigrationState> {
-    local_storage()
-        .get(MIGRATION_KEY)
-        .unwrap_throw()
-        .and_then(|s| serde_json::from_str(&s).ok())
+    load_json(MIGRATION_KEY)
 }
 
 pub fn clear() {

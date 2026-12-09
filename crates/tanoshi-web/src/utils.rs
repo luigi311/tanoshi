@@ -1,21 +1,17 @@
-use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::future::Future;
 
-use futures::{
-    future::{abortable, AbortHandle},
-    Future,
-};
-use futures_signals::signal::{self, Mutable, Signal};
+use dioxus::core::{Runtime, RuntimeGuard, spawn_forever};
+use dioxus::prelude::*;
 use wasm_bindgen::prelude::*;
-use wasm_bindgen_futures::spawn_local;
 use web_sys::{Document, History, HtmlElement, Storage, Window};
+
+use crate::route::Route;
 
 thread_local! {
     static WINDOW: Window = web_sys::window().unwrap_throw();
     static DOCUMENT: Document = WINDOW.with(|w| w.document().unwrap_throw());
     static BODY: HtmlElement = DOCUMENT.with(|d| d.body().unwrap_throw());
     static LOCAL_STORAGE: Storage = WINDOW.with(|w| w.local_storage().unwrap_throw().unwrap_throw());
-    static SESSION_STORAGE: Storage = WINDOW.with(|w| w.session_storage().unwrap_throw().unwrap_throw());
     static HISTORY: History = WINDOW.with(|w| w.history().unwrap_throw());
     static IMAGE_PROXY_HOST: std::cell::RefCell<String> = std::cell::RefCell::new("/image".to_string());
     static GRAPHQL_HOST: std::cell::RefCell<String> = std::cell::RefCell::new("/graphql".to_string());
@@ -23,87 +19,204 @@ thread_local! {
     static IS_TAURI: std::cell::RefCell<bool> = const { std::cell::RefCell::new(false) };
 }
 
-pub struct AsyncState {
-    id: usize,
-    handle: AbortHandle,
-}
-
-impl AsyncState {
-    fn new(handle: AbortHandle) -> Self {
-        static ID: AtomicUsize = AtomicUsize::new(0);
-        let id = ID.fetch_add(1, Ordering::SeqCst);
-
-        Self { id, handle }
+/// Runs `fut` to completion even if the component that started it goes away,
+/// and returns a future for its output. Writes that have to reach the server
+/// go through this: awaiting the result can be cancelled (a newer
+/// `use_action` call, the component unmounting) without cancelling the
+/// request itself, which would abort it (see `query::post_json`).
+pub fn detach<T: 'static>(fut: impl Future<Output = T> + 'static) -> impl Future<Output = T> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    spawn_forever(async move {
+        let _ = tx.send(fut.await);
+    });
+    async move {
+        match rx.await {
+            Ok(value) => value,
+            // Only when the runtime shuts down.
+            Err(_) => std::future::pending().await,
+        }
     }
 }
 
-pub struct AsyncLoader {
-    loading: Mutable<Option<AsyncState>>,
+/// Runs the write `fut` with [`detach`], showing a failure in the snackbar
+/// even when the page that started it has gone, and returns its value
+/// otherwise.
+pub fn detach_report<T: 'static, E: std::fmt::Display + 'static>(
+    fut: impl Future<Output = Result<T, E>> + 'static,
+    context: &'static str,
+) -> impl Future<Output = Option<T>> {
+    detach(async move { report(fut.await, context) })
 }
 
-impl Default for AsyncLoader {
-    fn default() -> Self {
-        Self::new()
+/// Whether `resource` is running, subscribing to it (`Resource::pending`
+/// only peeks).
+pub fn is_pending<T>(resource: &Resource<T>) -> bool {
+    *resource.state().read() == UseResourceState::Pending
+}
+
+/// Shows a failed request in the snackbar and returns its value otherwise.
+pub fn report<T, E: std::fmt::Display>(result: Result<T, E>, context: &str) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(err) if context.is_empty() => {
+            crate::common::snackbar::show(err.to_string());
+            None
+        }
+        Err(err) => {
+            crate::common::snackbar::show(format!("{context}: {err}"));
+            None
+        }
     }
 }
 
-impl AsyncLoader {
-    pub fn new() -> Self {
-        Self {
-            loading: Mutable::new(None),
+/// Sets a signal only when the value changed, so readers are not rerun.
+pub trait SetNeq<T> {
+    fn set_neq(&mut self, value: T);
+}
+
+impl<T: PartialEq + 'static> SetNeq<T> for Signal<T> {
+    fn set_neq(&mut self, value: T) {
+        if *self.peek() != value {
+            self.set(value);
+        }
+    }
+}
+
+/// Adds a listener on `window` for as long as the calling component is
+/// mounted. The handler runs inside the Dioxus runtime, so it can use signals.
+pub fn use_window_listener(event: &'static str, handler: impl FnMut(web_sys::Event) + 'static) {
+    use_window_listener_with(event, false, handler)
+}
+
+pub fn use_window_listener_with(
+    event: &'static str,
+    passive: bool,
+    handler: impl FnMut(web_sys::Event) + 'static,
+) {
+    struct Listener {
+        event: &'static str,
+        closure: Closure<dyn FnMut(web_sys::Event)>,
+    }
+
+    impl Drop for Listener {
+        fn drop(&mut self) {
+            let _ = window().remove_event_listener_with_callback(
+                self.event,
+                self.closure.as_ref().unchecked_ref(),
+            );
         }
     }
 
-    pub fn cancel(&self) {
-        self.replace(None)
+    let listener = use_hook(move || {
+        let handler = std::cell::RefCell::new(handler);
+        let closure: Closure<dyn FnMut(web_sys::Event)> =
+            Closure::new(Runtime::wrap_closure(move |event| {
+                (handler.borrow_mut())(event)
+            }));
+        let options = web_sys::AddEventListenerOptions::new();
+        options.set_passive(passive);
+        let _ = window().add_event_listener_with_callback_and_add_event_listener_options(
+            event,
+            closure.as_ref().unchecked_ref(),
+            &options,
+        );
+        CopyValue::new(Some(Listener { event, closure }))
+    });
+    use_drop(move || {
+        let mut listener = listener;
+        listener.set(None);
+    });
+}
+
+/// Runs `f` before the next repaint, inside the Dioxus runtime.
+pub fn request_animation_frame(f: impl FnOnce() + 'static) {
+    let runtime = Runtime::current();
+    let cb = Closure::once_into_js(move || {
+        let _guard = RuntimeGuard::new(runtime);
+        f();
+    });
+    let _ = window().request_animation_frame(cb.unchecked_ref());
+}
+
+/// The JSON value saved under `key` in local storage, if it parses.
+pub fn load_json<T: serde::de::DeserializeOwned>(key: &str) -> Option<T> {
+    let value = local_storage().get_item(key).ok().flatten()?;
+    serde_json::from_str(&value).ok()
+}
+
+pub fn save_json<T: serde::Serialize>(key: &str, value: &T) {
+    if let Ok(value) = serde_json::to_string(value) {
+        let _ = local_storage().set_item(key, &value);
     }
+}
 
-    pub fn replace(&self, value: Option<AsyncState>) {
-        let mut loading = self.loading.lock_mut();
-        if let Some(state) = loading.as_mut() {
-            state.handle.abort();
-        }
-        *loading = value;
+/// Like [`load_json`], from session storage, which each tab has its own of.
+pub fn load_session_json<T: serde::de::DeserializeOwned>(key: &str) -> Option<T> {
+    let value = session_storage()?.get_item(key).ok().flatten()?;
+    serde_json::from_str(&value).ok()
+}
+
+pub fn save_session_json<T: serde::Serialize>(key: &str, value: &T) {
+    if let (Some(storage), Ok(value)) = (session_storage(), serde_json::to_string(value)) {
+        let _ = storage.set_item(key, &value);
     }
+}
 
-    pub fn load<F>(&self, fut: F)
-    where
-        F: Future<Output = ()> + 'static,
-    {
-        // Box before handing off so the abort/bookkeeping below is compiled
-        // once rather than once per call site (there are dozens).
-        self.load_boxed(Box::pin(fut))
+/// The key for settings saved globally under `key`, or for one manga when
+/// `manga_id` is set.
+pub fn manga_key(key: &str, manga_id: i64) -> String {
+    if manga_id > 0 {
+        format!("{key}:{manga_id}")
+    } else {
+        key.to_string()
     }
+}
 
-    fn load_boxed(&self, fut: Pin<Box<dyn Future<Output = ()>>>) {
-        let (fut, handle) = abortable(fut);
-
-        let state = AsyncState::new(handle);
-        let id = state.id;
-
-        self.replace(Some(state));
-
-        let loading = self.loading.clone();
-
-        spawn_local(async move {
-            match fut.await {
-                Ok(()) => {
-                    let mut loading = loading.lock_mut();
-
-                    if let Some(current_id) = loading.as_ref().map(|x| x.id)
-                        && current_id == id {
-                            *loading = None;
-                        }
-                }
-                Err(e) => {
-                    error!("failed to spawn task: {e}");
-                }
-            }
-        });
+/// Back to the previous page, or to the library when the app was opened here.
+pub fn go_back() {
+    if history().length().unwrap_or(0) > 1 {
+        let _ = history().back();
+    } else {
+        navigator().push(Route::Root {});
     }
+}
 
-    pub fn is_loading(&self) -> impl Signal<Item = bool> + use<> {
-        self.loading.signal_ref(|x| x.is_some())
+/// Replaces the URL without rerendering the router, for state that is mirrored
+/// into the URL (the reader's page, the catalogue's query). This bypasses the
+/// router's history on purpose: `WebHistory::replace` scrolls to the top, which
+/// would throw the continuous reader back to the first page on every update.
+/// The existing state is kept, since the router stores scroll positions there.
+pub fn replace_url(url: &str) {
+    let history = history();
+    let state = history.state().unwrap_or(JsValue::NULL);
+    if let Err(e) = history.replace_state_with_url(&state, "", Some(url)) {
+        error!("error replace_state_with_url: {e:?}");
+    }
+}
+
+pub fn parse_date(value: &str) -> Option<chrono::NaiveDateTime> {
+    chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f").ok()
+}
+
+pub fn days_ago(at: chrono::NaiveDateTime) -> String {
+    let timestamp = js_sys::Date::now();
+    let secs: i64 = (timestamp / 1000.0).floor() as i64;
+    let nanos: u32 = (timestamp as u32 % 1000) * 1_000_000;
+    let today = chrono::DateTime::from_timestamp(secs, nanos)
+        .map(|dt| dt.naive_utc())
+        .unwrap_or_default();
+    let days = today.date().signed_duration_since(at.date()).num_days();
+
+    if days == 0 {
+        "Today".to_string()
+    } else if days == 1 {
+        "Yesterday".to_string()
+    } else if days > 1 && days <= 7 {
+        format!("{days} Days Ago")
+    } else if days > 7 && days < 31 {
+        format!("{} Weeks Ago", days / 7)
+    } else {
+        format!("{} Months Ago", days / 30)
     }
 }
 
@@ -196,10 +309,6 @@ pub fn is_tauri() -> bool {
     IS_TAURI.with(|v| *v.borrow())
 }
 
-pub fn is_tauri_signal() -> impl Signal<Item = bool> {
-    signal::always(is_tauri())
-}
-
 pub fn image_proxy_host() -> String {
     IMAGE_PROXY_HOST.with(|v| v.borrow().clone())
 }
@@ -263,8 +372,9 @@ pub fn local_storage() -> Storage {
     LOCAL_STORAGE.with(|s| s.clone())
 }
 
-pub fn session_storage() -> Storage {
-    SESSION_STORAGE.with(|s| s.clone())
+/// `None` when the browser denies access to it.
+pub fn session_storage() -> Option<Storage> {
+    window().session_storage().ok().flatten()
 }
 
 pub fn history() -> History {

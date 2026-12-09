@@ -1,537 +1,342 @@
-use std::rc::Rc;
-
-use dominator::{clone, html, routing, Dom};
-use dominator::{with_node, EventOptions};
-use futures_signals::signal::Mutable;
-use futures_signals::signal::SignalExt;
-use wasm_bindgen::prelude::Closure;
-use wasm_bindgen::{JsValue, UnwrapThrowExt};
+use dioxus::prelude::*;
 use wasm_bindgen_futures::JsFuture;
-use web_sys::{HtmlInputElement, Notification, NotificationPermission};
+use web_sys::{Notification, NotificationPermission};
 
-use crate::common::{events, snackbar, Route};
+use crate::app::AppState;
+use crate::common::snackbar;
 use crate::query;
-use crate::utils::{local_storage, AsyncLoader};
+use crate::route::Route;
+use crate::utils::{detach, detach_report, local_storage, report};
 
-pub struct Profile {
-    old_password: Mutable<String>,
-    new_password: Mutable<String>,
-    confirm_password: Mutable<String>,
-    telegram_chat_id: Mutable<Option<String>>,
-    pushover_user_key: Mutable<Option<String>>,
-    gotify_token: Mutable<Option<String>>,
-    myanimelist_status: Mutable<bool>,
-    anilist_status: Mutable<bool>,
-    notification_cb: Closure<dyn FnMut(JsValue)>,
-    pub loader: AsyncLoader,
+const FORM_STYLE: &str = "display: flex; flex-direction: column; max-width: 1024px; margin-left: auto; margin-right: auto; margin-bottom: 0.5rem; padding: 0.5rem; border-radius: 0.5rem; border: var(--list-group-border);";
+const TITLE_STYLE: &str = "margin-left: 0.25rem; margin-bottom: 0.5rem;";
+const ERROR_STYLE: &str = "margin-left: 0.5rem; margin-right: 0.5rem; color: red;";
+
+#[derive(Clone, Default, PartialEq)]
+struct Me {
+    telegram_chat_id: Option<String>,
+    pushover_user_key: Option<String>,
+    gotify_token: Option<String>,
+    myanimelist_status: bool,
+    anilist_status: bool,
 }
 
-impl Profile {
-    pub fn new() -> Rc<Self> {
-        Rc::new(Self {
-            old_password: Mutable::new("".to_string()),
-            new_password: Mutable::new("".to_string()),
-            confirm_password: Mutable::new("".to_string()),
-            telegram_chat_id: Mutable::new(None),
-            pushover_user_key: Mutable::new(None),
-            gotify_token: Mutable::new(None),
-            myanimelist_status: Mutable::new(false),
-            anilist_status: Mutable::new(false),
-            notification_cb: Closure::wrap(Box::new(|value| {
+/// The signed in user's settings: password, notifications and trackers.
+#[component]
+pub fn Profile() -> Element {
+    let app = use_context::<AppState>();
+    // A failed refresh keeps the last result, so the notification form and
+    // its edits stay.
+    let mut last = use_hook(|| CopyValue::new(None::<Me>));
+    let mut me = use_resource(move || async move {
+        let Some(result) = report(query::fetch_me().await, "") else {
+            return last.peek().clone();
+        };
+        let me = Me {
+            telegram_chat_id: result.telegram_chat_id.map(|id| id.to_string()),
+            pushover_user_key: result.pushover_user_key,
+            gotify_token: result.gotify_token,
+            myanimelist_status: result.myanimelist_status,
+            anilist_status: result.anilist_status,
+        };
+        last.set(Some(me.clone()));
+        Some(me)
+    });
+    let loaded = me.read().clone().flatten();
+
+    rsx! {
+        div {
+            ChangePassword {}
+            // Seeded once: refetching after a tracker logout keeps the
+            // notification fields as edited.
+            if let Some(loaded) = &loaded {
+                NotificationSettings { initial: loaded.clone() }
+            }
+            TrackerSettings {
+                myanimelist: loaded.as_ref().is_some_and(|me| me.myanimelist_status),
+                anilist: loaded.as_ref().is_some_and(|me| me.anilist_status),
+                on_logout: move |tracker: &'static str| async move {
+                    if detach_report(query::tracker_logout(tracker.to_string()), "").await.is_some() {
+                        me.restart();
+                    }
+                },
+            }
+            div {
+                style: "max-width: 1024px; margin-left: auto; margin-right: auto;",
+                onclick: move |_| {
+                    let _ = local_storage().delete("token");
+                    // Signed out, which closes this account's recent updates
+                    // subscription; the next sign in opens its own.
+                    app.refresh_server_status();
+                    navigator().push(Route::Login {});
+                },
+                button { class: "uninstall-btn", span { "Logout" } }
+            }
+        }
+    }
+}
+
+#[component]
+fn ChangePassword() -> Element {
+    let mut old_password = use_signal(String::new);
+    let mut new_password = use_signal(String::new);
+    let mut confirm_password = use_signal(String::new);
+    let mismatch = confirm_password() != new_password();
+    let too_short = new_password().len() < 8;
+
+    rsx! {
+        form {
+            style: FORM_STYLE,
+            onsubmit: move |e| {
+                e.prevent_default();
+                let (old, new) = (old_password(), new_password());
+                detach(async move {
+                    if let Err(e) = query::change_password(old, new).await {
+                        snackbar::show(format!("change password error: {e}"));
+                    }
+                })
+            },
+            span { style: TITLE_STYLE, "Change Password" }
+            input {
+                r#type: "password",
+                placeholder: "Current Password",
+                autocomplete: "current-password",
+                value: "{old_password}",
+                oninput: move |e| old_password.set(e.value()),
+            }
+            if mismatch {
+                span { style: ERROR_STYLE, "Password do not match" }
+            }
+            if too_short {
+                span { style: ERROR_STYLE, "Minimum password length is 8" }
+            }
+            input {
+                class: if mismatch { "error" },
+                r#type: "password",
+                placeholder: "New Password",
+                autocomplete: "new-password",
+                value: "{new_password}",
+                oninput: move |e| new_password.set(e.value()),
+            }
+            input {
+                class: if mismatch { "error" },
+                r#type: "password",
+                placeholder: "Confirm Password",
+                autocomplete: "new-password",
+                value: "{confirm_password}",
+                oninput: move |e| confirm_password.set(e.value()),
+            }
+            div { style: "display: flex; justify-content: flex-end; margin-top: 0.5rem;",
+                input {
+                    r#type: "submit",
+                    value: "Submit",
+                    disabled: mismatch || confirm_password().len() < 8,
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn NotificationSettings(initial: Me) -> Element {
+    let mut me = use_signal(|| initial.clone());
+    // One save at a time: writes are not cancelled, and the server applies
+    // them in arrival order, so an earlier one could land last.
+    let mut saving = use_signal(|| false);
+
+    let test_browser_notification = move |_| {
+        // Asked for within the click, as browsers require.
+        let request = match Notification::permission() {
+            NotificationPermission::Denied => {
+                snackbar::show("Notification perimission is not granted".to_string());
+                None
+            }
+            NotificationPermission::Granted => {
+                let _ = Notification::new("Notification enabled");
+                None
+            }
+            _ => Notification::request_permission().ok(),
+        };
+        async move {
+            if let Some(promise) = request
+                && let Ok(value) = JsFuture::from(promise).await
+            {
                 let permission = NotificationPermission::from_js_value(&value)
                     .unwrap_or(NotificationPermission::Default);
-
                 debug!("notification: {permission:?}");
-
-                if matches!(permission, NotificationPermission::Granted) {
-                    let _notification = Notification::new("Notification enabled");
-                }
-            })),
-            loader: AsyncLoader::new(),
-        })
-    }
-
-    fn fetch_me(profile: Rc<Self>) {
-        profile.loader.load(clone!(profile => async move {
-            match query::fetch_me().await {
-                Ok(result) => {
-                    profile.telegram_chat_id.set(result.telegram_chat_id.map(|id| id.to_string()));
-                    profile.pushover_user_key.set(result.pushover_user_key);
-                    profile.gotify_token.set(result.gotify_token);
-                    profile.myanimelist_status.set(result.myanimelist_status);
-                    profile.anilist_status.set(result.anilist_status);
-                },
-                Err(err) => {
-                    snackbar::show(format!("{err}"));
+                if permission == NotificationPermission::Granted {
+                    let _ = Notification::new("Notification enabled");
                 }
             }
-        }));
-    }
+        }
+    };
 
-    fn test_telegram(profile: Rc<Self>) {
-        if let Some(chat_id) = profile
+    let test_telegram = move |_| {
+        let chat_id = me
+            .read()
             .telegram_chat_id
-            .get_cloned()
-            .map(|id| id.parse().unwrap_or_default())
-        {
-            profile.loader.load(async move {
-                match query::test_telegram(chat_id).await {
-                    Ok(_) => {}
-                    Err(err) => {
-                        snackbar::show(format!("{err}"));
-                    }
-                }
-            });
+            .as_ref()
+            .map(|id| id.parse().unwrap_or_default());
+        async move {
+            if let Some(chat_id) = chat_id {
+                report(query::test_telegram(chat_id).await, "");
+            }
         }
-    }
-
-    fn test_pushover(profile: Rc<Self>) {
-        if let Some(user_key) = profile.pushover_user_key.get_cloned() {
-            profile.loader.load(async move {
-                match query::test_pushover(&user_key).await {
-                    Ok(_) => {}
-                    Err(err) => {
-                        snackbar::show(format!("{err}"));
-                    }
-                }
-            });
+    };
+    let test_pushover = move |_| {
+        let user_key = me.read().pushover_user_key.clone();
+        async move {
+            if let Some(user_key) = user_key {
+                report(query::test_pushover(&user_key).await, "");
+            }
         }
-    }
-
-    fn test_gotify(profile: Rc<Self>) {
-        if let Some(token) = profile.gotify_token.get_cloned() {
-            profile.loader.load(async move {
-                match query::test_gotify(&token).await {
-                    Ok(_) => {}
-                    Err(err) => {
-                        snackbar::show(format!("{err}"));
-                    }
-                }
-            });
+    };
+    let test_gotify = move |_| {
+        let token = me.read().gotify_token.clone();
+        async move {
+            if let Some(token) = token {
+                report(query::test_gotify(&token).await, "");
+            }
         }
-    }
+    };
 
-    fn test_browser_notification(profile: Rc<Self>) {
-        profile.loader.load({
-            let profile = profile.clone();
-            async move {
-                match Notification::permission() {
-                    NotificationPermission::Denied => {
-                        snackbar::show("Notification perimission is not granted".to_string());
+    let telegram = me.read().telegram_chat_id.clone().unwrap_or_default();
+    let pushover = me.read().pushover_user_key.clone().unwrap_or_default();
+    let gotify = me.read().gotify_token.clone().unwrap_or_default();
+    rsx! {
+        form {
+            class: "content",
+            style: FORM_STYLE,
+            onsubmit: move |e| {
+                e.prevent_default();
+                let start = !saving();
+                let (telegram_chat_id, pushover_user_key, gotify_token) = {
+                    let me = me.read();
+                    (
+                        me.telegram_chat_id.as_ref().and_then(|id| id.parse().ok()),
+                        me.pushover_user_key.clone(),
+                        me.gotify_token.clone(),
+                    )
+                };
+                if start {
+                    saving.set(true);
+                }
+                async move {
+                    if !start {
+                        return;
                     }
-                    NotificationPermission::Granted => {
-                        let _notification = Notification::new("Notification enabled");
-                    }
-                    _ => {
-                        let promise = Notification::request_permission()
-                            .unwrap_throw()
-                            .then(&profile.notification_cb);
-
-                        JsFuture::from(promise).await.unwrap_throw();
-                    }
+                    detach(async move {
+                        if let Err(e) = query::update_profile(telegram_chat_id, pushover_user_key, gotify_token).await {
+                            snackbar::show(format!("update profile error: {e}"));
+                        }
+                    })
+                    .await;
+                    saving.set(false);
+                }
+            },
+            span { style: TITLE_STYLE, "Notification" }
+            div { style: "display: flex; justify-content: flex-end; margin-right: 0.5rem; margin-top: 0.5rem;",
+                input {
+                    r#type: "button",
+                    value: "Test Browser Notification",
+                    onclick: test_browser_notification,
                 }
             }
-        });
+            div { style: "display: flex;",
+                input {
+                    style: "width: 100%",
+                    r#type: "text",
+                    placeholder: "Telegram chat id, get from telegram bot",
+                    value: "{telegram}",
+                    oninput: move |e| me.write().telegram_chat_id = Some(e.value()),
+                }
+                input { r#type: "button", value: "Test", onclick: test_telegram }
+            }
+            div { style: "display: flex;",
+                input {
+                    style: "width: 100%",
+                    r#type: "text",
+                    placeholder: "Pushover user key, get from pushover dashboard",
+                    value: "{pushover}",
+                    oninput: move |e| me.write().pushover_user_key = Some(e.value()),
+                }
+                input { r#type: "button", value: "Test", onclick: test_pushover }
+            }
+            div { style: "display: flex;",
+                input {
+                    style: "width: 100%",
+                    r#type: "text",
+                    placeholder: "Gotify token, get from Gotify dashboard",
+                    value: "{gotify}",
+                    oninput: move |e| me.write().gotify_token = Some(e.value()),
+                }
+                input { r#type: "button", value: "Test", onclick: test_gotify }
+            }
+            div { style: "display: flex; justify-content: flex-end; margin-top: 0.5rem;",
+                input { r#type: "submit", value: "Submit", disabled: saving() }
+            }
+        }
     }
+}
 
-    fn tracker_logout(profile: Rc<Self>, tracker: String) {
-        profile.loader.load(clone!(profile => async move {
-            match query::tracker_logout(tracker).await {
-                Ok(_) => Self::fetch_me(profile),
-                Err(err) => {
-                    snackbar::show(format!("{err}"));
+#[component]
+fn TrackerSettings(
+    myanimelist: bool,
+    anilist: bool,
+    on_logout: EventHandler<&'static str>,
+) -> Element {
+    rsx! {
+        form { class: "content", style: FORM_STYLE,
+            span { style: TITLE_STYLE, "Tracker" }
+            TrackerRow {
+                id: "myanimelist",
+                name: "MyAnimeList",
+                icon: "https://myanimelist.net/img/common/pwa/launcher-icon-0-75x.png",
+                logged_in: myanimelist,
+                on_logout,
+            }
+            TrackerRow {
+                id: "anilist",
+                name: "AniList",
+                icon: "https://upload.wikimedia.org/wikipedia/commons/6/61/AniList_logo.svg",
+                logged_in: anilist,
+                on_logout,
+            }
+        }
+    }
+}
+
+#[component]
+fn TrackerRow(
+    id: &'static str,
+    name: &'static str,
+    icon: &'static str,
+    logged_in: bool,
+    on_logout: EventHandler<&'static str>,
+) -> Element {
+    rsx! {
+        div { id, style: "display: flex; margin-bottom: 0.5rem;",
+            div { style: "display: flex; align-items: center; width: 100%;",
+                img { style: "height: 20px; width: 20px; margin-right: 0.5rem;", src: icon }
+                span { "{name}" }
+            }
+            if logged_in {
+                button {
+                    style: "color: red",
+                    onclick: move |e| {
+                        e.prevent_default();
+                        on_logout.call(id);
+                    },
+                    "Logout"
+                }
+            } else {
+                a {
+                    class: "button",
+                    href: Route::tracker_login(id).to_string(),
+                    target: "_blank",
+                    "Login"
                 }
             }
-        }))
-    }
-
-    fn change_password(profile: Rc<Self>) {
-        profile.loader.load(clone!(profile => async move {
-            let old_password = profile.old_password.get_cloned();
-            let new_password = profile.new_password.get_cloned();
-            match query::change_password(old_password, new_password).await {
-                Ok(_) => {
-                    // routing::go_to_url(Route::Settings(SettingCategory::None).url().as_str());
-                },
-                Err(e) => {
-                    snackbar::show(format!("change password error: {e}"));
-                }
-            };
-        }));
-    }
-
-    fn update_profile(profile: Rc<Self>) {
-        profile.loader.load(clone!(profile => async move {
-            let telegram_chat_id = profile.telegram_chat_id.get_cloned().and_then(|telegram_chat_id| telegram_chat_id.parse().ok());
-            let pushover_user_key = profile.pushover_user_key.get_cloned();
-            let gotify_token = profile.gotify_token.get_cloned();
-            match query::update_profile(telegram_chat_id, pushover_user_key, gotify_token).await {
-                Ok(_) => {
-                    // routing::go_to_url(Route::Settings(SettingCategory::None).url().as_str());
-                },
-                Err(e) => {
-                    snackbar::show(format!("update profile error: {e}"));
-                }
-            };
-        }));
-    }
-
-    pub fn render_change_password(profile: Rc<Self>) -> Dom {
-        html!("form", {
-            .style("display", "flex")
-            .style("flex-direction", "column")
-            .style("max-width", "1024px")
-            .style("margin-left", "auto")
-            .style("margin-right", "auto")
-            .style("margin-bottom", "0.5rem")
-            .style("padding", "0.5rem")
-            .style("border-radius", "0.5rem")
-            .style("border", "var(--list-group-border)")
-            .children(&mut [
-                html!("span", {
-                    .style("margin-left", "0.25rem")
-                    .style("margin-bottom", "0.5rem")
-                    .text("Change Password")
-                }),
-                html!("input" => HtmlInputElement, {
-                    .attr("type", "password")
-                    .attr("placeholder", "Current Password")
-                    .attr("autocomplete", "current-password")
-                    .prop_signal("value", profile.old_password.signal_cloned())
-                    .with_node!(input => {
-                        .event(clone!(profile => move |_: events::Input| {
-                            profile.old_password.set(input.value());
-                        }))
-                    })
-                }),
-                html!("span", {
-                    .visible_signal(profile.confirm_password.signal_cloned().map(clone!(profile => move |x| x != profile.new_password.get_cloned())))
-                    .style("margin-left", "0.5rem")
-                    .style("margin-right", "0.5rem")
-                    .style("color", "red")
-                    .text("Password do not match")
-                }),
-
-                html!("span", {
-                    .visible_signal(profile.new_password.signal_cloned().map(|x| x.len() < 8))
-                    .style("margin-left", "0.5rem")
-                    .style("margin-right", "0.5rem")
-                    .style("color", "red")
-                    .text("Minimum password length is 8")
-                }),
-                html!("input" => HtmlInputElement, {
-                    .class_signal("error", profile.confirm_password.signal_cloned().map(clone!(profile => move |x| x != profile.new_password.get_cloned())))
-                    .attr("type", "password")
-                    .attr("placeholder", "New Password")
-                    .attr("autocomplete", "new-password")
-                    .prop_signal("value", profile.new_password.signal_cloned())
-                    .with_node!(input => {
-                        .event(clone!(profile => move |_: events::Input| {
-                            profile.new_password.set(input.value());
-                        }))
-                    })
-                }),
-                html!("input" => HtmlInputElement, {
-                    .class_signal("error", profile.confirm_password.signal_cloned().map(clone!(profile => move |x| x != profile.new_password.get_cloned())))
-                    .attr("type", "password")
-                    .attr("placeholder", "Confirm Password")
-                    .attr("autocomplete", "new-password")
-                    .prop_signal("value", profile.confirm_password.signal_cloned())
-                    .with_node!(input => {
-                        .event(clone!(profile => move |_: events::Input| {
-                            profile.confirm_password.set(input.value());
-                        }))
-                    })
-                }),
-                html!("div", {
-                    .style("display", "flex")
-                    .style("justify-content", "flex-end")
-                    .style("margin-top", "0.5rem")
-                    .children(&mut [
-                        html!("input", {
-                            .attr("type", "submit")
-                            .attr_signal("disabled", profile.confirm_password.signal_cloned().map(clone!(profile => move |x| {
-                                if x != profile.new_password.get_cloned() || x.len() < 8 {
-                                    Some("true")
-                                } else {
-                                    None
-                                }
-                            })))
-                            .text("Submit")
-                            .event_with_options(&EventOptions::preventable(), clone!(profile => move |e: events::Click| {
-                                e.prevent_default();
-                                Self::change_password(profile.clone());
-                            }))
-                        })
-                    ])
-                })
-            ])
-        })
-    }
-
-    pub fn render_notification_setting(profile: Rc<Self>) -> Dom {
-        html!("form", {
-            .class("content")
-            .style("display", "flex")
-            .style("flex-direction", "column")
-            .style("max-width", "1024px")
-            .style("margin-left", "auto")
-            .style("margin-right", "auto")
-            .style("margin-bottom", "0.5rem")
-            .style("padding", "0.5rem")
-            .style("border-radius", "0.5rem")
-            .style("border", "var(--list-group-border)")
-            .children(&mut [
-                html!("span", {
-                    .style("margin-left", "0.25rem")
-                    .style("margin-bottom", "0.5rem")
-                    .text("Notification")
-                }),
-                // Browser
-                html!("div", {
-                    .style("display", "flex")
-                    .style("justify-content", "flex-end")
-                    .style("margin-right", "0.5rem")
-                    .style("margin-top", "0.5rem")
-                    .children(&mut [
-                        html!("input", {
-                            .attr("type", "button")
-                            .attr("value", "Test Browser Notification")
-                            .text("Test Browser Notification")
-                            .event_with_options(&EventOptions::preventable(), clone!(profile => move |e: events::Click| {
-                                e.prevent_default();
-                                Self::test_browser_notification(profile.clone());
-                            }))
-                        }),
-                    ])
-                }),
-                // Telegram
-                html!("div", {
-                    .style("display", "flex")
-                    .children(&mut [
-                        html!("input" => HtmlInputElement, {
-                            .style("width", "100%")
-                            .attr("type", "text")
-                            .attr("placeholder", "Telegram chat id, get from telegram bot")
-                            .prop_signal("value", profile.telegram_chat_id.signal_cloned().map(|id| id.unwrap_or_else(|| "".to_string())))
-                            .with_node!(input => {
-                                .event(clone!(profile => move |_: events::Input| {
-                                    profile.telegram_chat_id.set(Some(input.value()));
-                                }))
-                            })
-                        }),
-                        html!("input", {
-                            .attr("type", "button")
-                            .attr("value", "Test")
-                            .text("Test Telegram")
-                            .event_with_options(&EventOptions::preventable(), clone!(profile => move |e: events::Click| {
-                                e.prevent_default();
-                                Self::test_telegram(profile.clone());
-                            }))
-                        }),
-                    ])
-                }),
-                // Pushover
-                html!("div", {
-                    .style("display", "flex")
-                    .children(&mut [
-                        html!("input" => HtmlInputElement, {
-                            .style("width", "100%")
-                            .attr("type", "text")
-                            .attr("placeholder", "Pushover user key, get from pushover dashboard")
-                            .prop_signal("value", profile.pushover_user_key.signal_cloned().map(|id| id.unwrap_or_else(|| "".to_string())))
-                            .with_node!(input => {
-                                .event(clone!(profile => move |_: events::Input| {
-                                    profile.pushover_user_key.set(Some(input.value()));
-                                }))
-                            })
-                        }),
-                        html!("input", {
-                            .attr("type", "button")
-                            .attr("value", "Test")
-                            .text("Test Pushover")
-                            .event_with_options(&EventOptions::preventable(), clone!(profile => move |e: events::Click| {
-                                e.prevent_default();
-                                Self::test_pushover(profile.clone());
-                            }))
-                        }),
-                    ])
-                }),
-                // Gotify
-                html!("div", {
-                    .style("display", "flex")
-                    .children(&mut [
-                        html!("input" => HtmlInputElement, {
-                            .style("width", "100%")
-                            .attr("type", "text")
-                            .attr("placeholder", "Gotify token, get from Gotify dashboard")
-                            .prop_signal("value", profile.gotify_token.signal_cloned().map(|id| id.unwrap_or_else(|| "".to_string())))
-                            .with_node!(input => {
-                                .event(clone!(profile => move |_: events::Input| {
-                                    profile.gotify_token.set(Some(input.value()));
-                                }))
-                            })
-                        }),
-                        html!("input", {
-                            .attr("type", "button")
-                            .attr("value", "Test")
-                            .text("Test Gotify")
-                            .event_with_options(&EventOptions::preventable(), clone!(profile => move |e: events::Click| {
-                                e.prevent_default();
-                                Self::test_gotify(profile.clone());
-                            }))
-                        }),
-                    ])
-                }),
-                html!("div", {
-                    .style("display", "flex")
-                    .style("justify-content", "flex-end")
-                    .style("margin-top", "0.5rem")
-                    .children(&mut [
-                        html!("input", {
-                            .attr("type", "submit")
-                            .text("Submit")
-                            .event_with_options(&EventOptions::preventable(), clone!(profile => move |e: events::Click| {
-                                e.prevent_default();
-                                Self::update_profile(profile.clone());
-                            }))
-                        })
-                    ])
-                })
-            ])
-        })
-    }
-
-    fn render_tracker_setting(profile: Rc<Self>) -> Dom {
-        html!("form", {
-            .class("content")
-            .style("display", "flex")
-            .style("flex-direction", "column")
-            .style("max-width", "1024px")
-            .style("margin-left", "auto")
-            .style("margin-right", "auto")
-            .style("margin-bottom", "0.5rem")
-            .style("padding", "0.5rem")
-            .style("border-radius", "0.5rem")
-            .style("border", "var(--list-group-border)")
-            .children(&mut [
-                html!("span", {
-                    .style("margin-left", "0.25rem")
-                    .style("margin-bottom", "0.5rem")
-                    .text("Tracker")
-                }),
-                html!("div", {
-                    .attr("id", "myanimelist")
-                    .style("display", "flex")
-                    .style("margin-bottom", "0.5rem")
-                    .children(&mut [
-                        html!("div", {
-                            .style("display", "flex")
-                            .style("align-items", "center")
-                            .style("width", "100%")
-                            .children(&mut [
-                                html!("img", {
-                                    .style("height", "20px")
-                                    .style("width", "20px")
-                                    .style("margin-right", "0.5rem")
-                                    .attr("src", "https://myanimelist.net/img/common/pwa/launcher-icon-0-75x.png")
-                                }),
-                                html!("span", {
-                                    .text("MyAnimeList")
-                                })
-                            ])
-                        }),
-                    ])
-                    .child_signal(profile.myanimelist_status.signal_cloned().map(clone!(profile => move |status| if status {
-                        Some(html!("button", {
-                            .style("color", "red")
-                            .text("Logout")
-                            .event_with_options(&EventOptions::preventable(), clone!(profile => move |e: events::Click| {
-                                e.prevent_default();
-                                Self::tracker_logout(profile.clone(), "myanimelist".to_string());
-                            }))
-                        }))
-                    } else {
-                        Some(html!("a", {
-                            .class("button")
-                            .attr("href", &Route::TrackerLogin("myanimelist".to_string()).url())
-                            .attr("target", "_blank")
-                            .text("Login")
-                        }))
-                    })))
-                }),
-                html!("div", {
-                    .attr("id", "anilist")
-                    .style("display", "flex")
-                    .style("margin-bottom", "0.5rem")
-                    .children(&mut [
-                        html!("div", {
-                            .style("display", "flex")
-                            .style("align-items", "center")
-                            .style("width", "100%")
-                            .children(&mut [
-                                html!("img", {
-                                    .style("height", "20px")
-                                    .style("width", "20px")
-                                    .style("margin-right", "0.5rem")
-                                    .attr("src", "https://upload.wikimedia.org/wikipedia/commons/6/61/AniList_logo.svg")
-                                }),
-                                html!("span", {
-                                    .text("AniList")
-                                })
-                            ])
-                        }),
-                    ])
-                    .child_signal(profile.anilist_status.signal_cloned().map(clone!(profile => move |status| if status {
-                        Some(html!("button", {
-                            .style("color", "red")
-                            .text("Logout")
-                            .event_with_options(&EventOptions::preventable(), clone!(profile => move |e: events::Click| {
-                                e.prevent_default();
-                                Self::tracker_logout(profile.clone(), "anilist".to_string());
-                            }))
-                        }))
-                    } else {
-                        Some(html!("a", {
-                            .class("button")
-                            .attr("href", &Route::TrackerLogin("anilist".to_string()).url())
-                            .attr("target", "_blank")
-                            .text("Login")
-                        }))
-                    })))
-                }),
-            ])
-        })
-    }
-
-    pub fn render(profile: Rc<Self>) -> Dom {
-        Self::fetch_me(profile.clone());
-
-        html!("div", {
-            .children(&mut [
-                Self::render_change_password(profile.clone()),
-                Self::render_notification_setting(profile.clone()),
-                Self::render_tracker_setting(profile),
-                html!("div", {
-                    .style("max-width", "1024px")
-                    .style("margin-left", "auto")
-                    .style("margin-right", "auto")
-                    .event(|_: events::Click| {
-                        local_storage().delete("token").unwrap_throw();
-                        routing::go_to_url("/login");
-                    })
-                    .children(&mut [
-                        html!("button", {
-                            .class("uninstall-btn")
-                            .children(&mut [
-                                html!("span", {
-                                    .text("Logout")
-                                })
-                            ])
-                        })
-                    ])
-                })
-            ])
-        })
+        }
     }
 }

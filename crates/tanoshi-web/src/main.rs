@@ -5,34 +5,32 @@ mod app;
 mod catalogue;
 mod catalogue_list;
 mod common;
-mod histories;
+mod feed;
 mod library;
 mod library_list;
 mod login;
 mod manga;
 mod migration;
-#[allow(dead_code)]
 mod query;
 mod reader;
+mod route;
 mod settings;
 mod settings_categories;
 mod settings_download_queue;
-mod settings_manage_downloads;
 mod settings_migrate;
 mod settings_source;
 mod tracker_login;
 mod tracker_redirect;
-mod updates;
 mod utils;
 
+use dioxus::prelude::*;
 use utils::{apply_theme_color, initialize_urls, local_storage, window};
-use wasm_bindgen::{prelude::*, JsCast};
-
-use app::App;
+use wasm_bindgen::{JsCast, prelude::*};
 use web_sys::MediaQueryListEvent;
 
-#[wasm_bindgen(start)]
-pub async fn main_js() -> Result<(), JsValue> {
+use route::Route;
+
+fn main() {
     #[cfg(debug_assertions)]
     console_error_panic_hook::set_once();
     wasm_logger::init(wasm_logger::Config::default());
@@ -63,7 +61,20 @@ pub async fn main_js() -> Result<(), JsValue> {
 
     closure.forget();
 
-    dominator::append_dom(&dominator::body(), App::render(App::new()));
+    dioxus::launch(App);
+}
 
-    Ok(())
+// Bundled as /assets/styles.css and linked from index.html so styles apply
+// before the wasm loads. Ideally this would be
+// `AssetOptions::css().with_static_head(true)`, but dx 0.8.0-alpha.4 skips
+// the scss compiler when css options are given, and the default options need
+// a stable (unhashed) name for index.html to link it.
+const _: Asset = asset!(
+    "/assets/styles.scss",
+    AssetOptions::builder().with_hash_suffix(false)
+);
+
+#[component]
+fn App() -> Element {
+    rsx! { Router::<Route> {} }
 }

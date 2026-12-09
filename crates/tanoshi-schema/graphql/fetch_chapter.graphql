@@ -13,5 +13,8 @@ query FetchChapter($chapterId:Int) {
       title
     }
     pages
+    readProgress {
+      isComplete
+    }
   }
 }

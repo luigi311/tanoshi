@@ -1,0 +1,31 @@
+[application]
+name = "tanoshi-web"
+# `dx bundle` writes the site to dist/public, which the server embeds and
+# Tauri bundles.
+out_dir = "dist"
+# Copied verbatim to the site root (service worker, manifest, icons).
+public_dir = "public"
+
+[web.app]
+# Replaces {app_title} in index.html.
+title = "Tanoshi"
+
+[web.wasm_opt]
+# The browser downloads this binary, so optimize it for size like the
+# wasm-release cargo profile does.
+level = "z"
+
+[web.watcher]
+# Client side routing: serve index.html for unknown paths.
+index_on_404 = true
+
+# `dx serve` forwards API requests to a tanoshi server on port 3030 (see
+# DEVELOPMENT.md).
+[[web.proxy]]
+backend = "http://localhost:3030/graphql"
+
+[[web.proxy]]
+backend = "http://localhost:3030/ws"
+
+[[web.proxy]]
+backend = "http://localhost:3030/image"

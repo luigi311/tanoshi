@@ -1,12 +1,8 @@
-use dominator::{clone, events, html, Dom};
-use futures_signals::{
-    map_ref,
-    signal::{Mutable, Signal, SignalExt},
-};
+use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::rc::Rc;
 
-use crate::utils::{apply_theme, local_storage};
+use crate::common::OptionButtons;
+use crate::utils::{apply_theme, load_json, local_storage, save_json};
 
 #[derive(PartialEq, Copy, Clone, Serialize, Deserialize, Default)]
 pub enum Theme {
@@ -26,105 +22,41 @@ impl std::fmt::Display for Theme {
     }
 }
 
-pub struct AppearanceSettingsSignal {
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppearanceSettings {
     pub theme: Theme,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
-pub struct AppearanceSettings {
-    pub theme: Mutable<Theme>,
-}
-
 impl AppearanceSettings {
-    pub fn new() -> Rc<Self> {
-        let settings = local_storage()
-            .get_item("settings:appearance")
-            .ok()
-            .flatten()
-            .map(|settings| {
-                serde_json::from_str::<AppearanceSettings>(&settings).unwrap_or_default()
-            })
-            .unwrap_or_default();
-
-        Rc::new(settings)
+    pub fn load() -> Self {
+        load_json("settings:appearance").unwrap_or_default()
     }
 
     pub fn save(&self) {
-        let theme = self.theme.get().to_string();
-        let _ =
-            local_storage().set_item("settings:appearance", &serde_json::to_string(self).unwrap());
-        let _ = local_storage().set_item("theme", &theme);
+        save_json("settings:appearance", self);
+        let _ = local_storage().set_item("theme", &self.theme.to_string());
     }
+}
 
-    fn signal(&self) -> impl Signal<Item = AppearanceSettingsSignal> + use<> {
-        map_ref! {
-            let theme = self.theme.signal_cloned() =>
+/// The appearance settings page; changes apply and save immediately.
+#[component]
+pub fn AppearanceSettingsPanel() -> Element {
+    let mut settings = use_signal(AppearanceSettings::load);
+    use_effect(move || {
+        let settings = settings();
+        settings.save();
+        apply_theme(Some(settings.theme.to_string()));
+    });
 
-            AppearanceSettingsSignal {
-                theme: *theme,
+    rsx! {
+        div { class: "reader-settings non-modal",
+            OptionButtons {
+                label: "Theme",
+                options: vec![("Light", Theme::Light), ("Dark", Theme::Dark), ("Auto", Theme::Auto)],
+                selected: settings().theme,
+                onselect: move |theme| settings.write().theme = theme,
             }
         }
-    }
-
-    fn render_theme(reader: Rc<Self>) -> Dom {
-        html!("div", {
-            .children(&mut [
-                html!("label", {
-                    .style("margin", "0.5rem")
-                    .text("Theme")
-                }),
-                html!("div", {
-                    .class("reader-settings-row")
-                    .children(&mut [
-                        html!("button", {
-                            .style("width", "33.333333%")
-                            .class_signal("active", reader.theme.signal_cloned().map(|x| match x {
-                                Theme::Light => true,
-                                Theme::Dark => false,
-                                Theme::Auto => false
-                            }))
-                            .text("Light")
-                            .event(clone!(reader => move |_: events::Click| reader.theme.set_neq(Theme::Light)))
-                        }),
-                        html!("button", {
-                            .style("width", "33.333333%")
-                            .class_signal("active", reader.theme.signal_cloned().map(|x| match x {
-                                Theme::Light => false,
-                                Theme::Dark => true,
-                                Theme::Auto => false
-                            }))
-                            .text("Dark")
-                            .event(clone!(reader => move |_: events::Click| reader.theme.set_neq(Theme::Dark)))
-                        }),
-                        html!("button", {
-                            .style("width", "33.333333%")
-                            .class_signal("active", reader.theme.signal_cloned().map(|x| match x {
-                                Theme::Light => false,
-                                Theme::Dark => false,
-                                Theme::Auto => true
-                            }))
-                            .text("Auto")
-                            .event(clone!(reader => move |_: events::Click| reader.theme.set_neq(Theme::Auto)))
-                        }),
-                    ])
-                })
-            ])
-        })
-    }
-
-    pub fn render(reader: Rc<Self>) -> Dom {
-        html!("div", {
-            .future(reader.signal().for_each(clone!(reader => move |s| {
-                reader.save();
-                apply_theme(Some(s.theme.to_string()));
-
-                async {}
-            })))
-            .class("reader-settings")
-            .class("non-modal")
-            .children(&mut [
-                Self::render_theme(reader),
-            ])
-        })
     }
 }

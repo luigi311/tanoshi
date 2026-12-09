@@ -1,6 +1,6 @@
-// Build first: cd crates/tanoshi-web && trunk build --release
+// Build first: cd crates/tanoshi-web && dx bundle --web --release -p tanoshi-web --profile wasm-release --debug-symbols false
 // Run: node --test crates/tanoshi-web/scripts/global-search.test.cjs
-// Optional: TANOSHI_WEB_DIST=/path/to/dist CHROMIUM=/path/to/chromium
+// Optional: TANOSHI_WEB_DIST=/path/to/dist/public CHROMIUM=/path/to/chromium
 const assert = require("node:assert/strict");
 const { spawn } = require("node:child_process");
 const fs = require("node:fs");
@@ -9,7 +9,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { test } = require("node:test");
 
-const dist = path.resolve(process.env.TANOSHI_WEB_DIST || path.join(__dirname, "../dist"));
+const dist = path.resolve(process.env.TANOSHI_WEB_DIST || path.join(__dirname, "../dist/public"));
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 test("global search bounds requests, shows completed sources, and cancels replaced searches", { timeout: 60000 }, async (t) => {
@@ -225,11 +225,26 @@ test("global search bounds requests, shows completed sources, and cancels replac
   assert.deepEqual(await dispatchedIds("old"), [1, 2, 3, 4]);
   assert.equal(await evaluate("window.__searchPeak.replacement"), 4);
   assert.equal(await evaluate("document.body.innerText.includes('old source')"), false);
-  const saved = await evaluate("JSON.parse(localStorage.getItem('catalogue_list'))");
+  const saved = await evaluate("JSON.parse(sessionStorage.getItem('catalogue_list'))");
   assert.equal(saved.keyword, "replacement");
   assert.deepEqual(Object.values(saved.cover_list_map).map(({ covers }) => covers[0].title).sort(),
     sources.map(({ id }) => `replacement source ${id}`).sort());
   assert.deepEqual(await evaluate("window.__errors"), []);
+
+  // The router splits the query string on `&` after decoding it, so check a
+  // search with `&` survives the catalogue URL, both when "More" opens the
+  // catalogue and when it is loaded from that URL.
+  const ampersand = "Love & Lies";
+  await search(ampersand);
+  await finishSearch(ampersand);
+  await evaluate("[...document.querySelectorAll('button')].find(button => button.textContent === 'More').click()");
+  await until(() => evaluate("location.pathname.startsWith('/catalogue/') && location.search !== ''"), "catalogue from More");
+  assert.equal(await evaluate("new URLSearchParams(location.search).get('query')"), ampersand);
+  await until(() => requested(ampersand).length === sources.length + 1, "catalogue search from More");
+  const catalogueUrl = await evaluate("location.href");
+  await evaluate("localStorage.removeItem('catalogue')");
+  await rpc("Page.navigate", { url: catalogueUrl });
+  await until(() => requested(ampersand).length === sources.length + 2, "catalogue search from its URL");
   for (const { page } of requests) assert.equal(page, 1);
   await rpc("Page.navigate", { url: "about:blank" });
 });

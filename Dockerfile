@@ -1,13 +1,13 @@
-FROM ghcr.io/luigi311/tanoshi-builder:sha-d949faa AS base
+FROM ghcr.io/luigi311/tanoshi-builder:sha-4065825 AS base
 
 # Backend builder
 FROM base AS builder
 
 # The builder image runs as the non-root 'ubuntu' user; without --chown the
-# copied sources are root-owned and trunk/cargo can't write build output.
+# copied sources are root-owned and dx/cargo can't write build output.
 COPY --chown=ubuntu:ubuntu . .
 
-RUN cd crates/tanoshi-web && trunk build --release
+RUN cd crates/tanoshi-web && dx bundle --web --release -p tanoshi-web --profile wasm-release --debug-symbols false
 
 RUN cargo build -p tanoshi --release
 

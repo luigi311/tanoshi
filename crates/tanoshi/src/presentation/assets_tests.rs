@@ -2,20 +2,19 @@ use super::*;
 use axum::{Router, body::to_bytes, routing::get};
 use tower_http::compression::CompressionLayer;
 
-const BUNDLE: &str = "/app-0123456789abcdef.js";
+const BUNDLE: &str = "/assets/app-dxh0123456789abcdef.js";
 const IMMUTABLE: &str = "public, max-age=31536000, immutable";
 
 #[test]
 fn only_hashed_bundles_are_immutable() {
     for path in [
-        "app-0123456789abcdef.js",
-        "app-0123456789abcdef.wasm",
-        "app-0123456789abcdef_bg.wasm",
-        "styles-0123456789abcdef.css",
-        // Trunk drops leading zeros from the hash.
-        "app-123456789abcdef.js",
-        "app-0123456789ab.js",
-        "tanoshi-web-ed24c681ad6c784_bg.wasm",
+        "assets/tanoshi-web-dxh43bdb1d9f5eb9e36.js",
+        "assets/tanoshi-web_bg-dxh15b7778ef9eb2e98.wasm",
+        "assets/styles-dxh79b08ef5fbebbc1e.css",
+        // dx drops leading zeros from each hash byte.
+        "assets/tanoshi-web-dxh5b6a309c72181ea.js",
+        "assets/app-dxh01234567.js",
+        "assets/cover-dxh0123456789abcdef.png",
     ] {
         assert_eq!(cache_control(path), IMMUTABLE, "{path}");
     }
@@ -27,12 +26,14 @@ fn only_hashed_bundles_are_immutable() {
         "icons/tanoshi.png",
         "images/cover-placeholder.jpg",
         "app.js",
-        "app-.js",
-        "app-face.js",
-        "app-0123456789a.js",
-        "app-0123456789abcdef0.js",
-        "app-0123456789abcdeg.js",
-        "app-0123456789abcdef.js.map",
+        "app-dxh.js",
+        "app-dxhface.js",
+        "app-dxh0123456.js",
+        "app-dxh0123456789abcdef0.js",
+        "app-dxh0123456789abcdeg.js",
+        "app-0123456789abcdef.js",
+        "app.js-dxh0123456789abcdef",
+        "app-dxh0123456789abcdef.js.map",
     ] {
         assert_eq!(cache_control(path), "no-cache", "{path}");
     }
@@ -119,7 +120,7 @@ async fn spa_fallbacks_revalidate_index_instead_of_caching_the_requested_filenam
     .await;
     let etag = response.headers()[header::ETAG].clone();
     let body = to_bytes(response.into_body(), 1024).await.unwrap();
-    for path in ["/", "/library", "/missing-0123456789abcdef.js"] {
+    for path in ["/", "/library", "/assets/missing-dxh0123456789abcdef.js"] {
         let response = static_handler(
             Request::builder()
                 .uri(path)
@@ -177,7 +178,7 @@ async fn compressed_fallbacks_share_weak_etags_and_return_empty_conditional_resp
         .build()
         .unwrap();
     let url = format!("http://{address}{BUNDLE}");
-    let original = include_bytes!("assets_test_files/app-0123456789abcdef.js");
+    let original = include_bytes!("assets_test_files/assets/app-dxh0123456789abcdef.js");
     let mut previous_etag = None;
     for encoding in ["gzip", "br", "zstd", "deflate", "identity"] {
         let response = client
