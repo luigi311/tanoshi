@@ -14,10 +14,10 @@ enum AuthorizationState {
 /// Finishes a tracker OAuth flow with the code the tracker redirected with.
 #[component]
 pub fn TrackerRedirect(tracker: String, code: String, state: Option<String>) -> Element {
-    let mut authorization = use_signal(|| AuthorizationState::Authorizing);
     let name = tracker.clone();
-    use_hook(move || {
-        spawn(async move {
+    let authorization = use_resource(move || {
+        let (name, code, state) = (name.clone(), code.clone(), state.clone());
+        async move {
             let result = match name.as_str() {
                 "myanimelist" => {
                     let session_storage = session_storage();
@@ -39,18 +39,22 @@ pub fn TrackerRedirect(tracker: String, code: String, state: Option<String>) -> 
                 "anilist" => query::anilist_login_end(code).await,
                 _ => Err("unknown tracker".into()),
             };
-            authorization.set(match result {
+            match result {
                 Ok(()) => AuthorizationState::Success,
                 Err(e) => AuthorizationState::Failed(e.to_string()),
-            });
-        })
+            }
+        }
     });
+    let authorization = authorization
+        .read()
+        .clone()
+        .unwrap_or(AuthorizationState::Authorizing);
 
     rsx! {
         div { class: "content", style: CONTENT_STYLE,
             Logo {}
             div { style: "padding: 0.5rem; margin: 0.5rem; text-align: center;",
-                match authorization() {
+                match authorization {
                     AuthorizationState::Authorizing => format!("Authorizing {tracker}..."),
                     AuthorizationState::Success => {
                         format!("Authorization {tracker} success. You can close this window")

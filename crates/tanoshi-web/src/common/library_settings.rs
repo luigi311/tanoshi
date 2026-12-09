@@ -2,9 +2,9 @@ use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    common::{Category, OptionButtons, SettingsSheet, SheetHeader, snackbar},
+    common::{Category, OptionButtons, SettingsSheet, SheetHeader},
     query,
-    utils::local_storage,
+    utils::{load_json, report, save_json},
 };
 
 const KEY: &str = "settings:library";
@@ -54,16 +54,11 @@ pub struct LibrarySettings {
 
 impl LibrarySettings {
     pub fn load() -> Self {
-        local_storage()
-            .get_item(KEY)
-            .ok()
-            .flatten()
-            .map(|settings| serde_json::from_str(&settings).unwrap_or_default())
-            .unwrap_or_default()
+        load_json(KEY).unwrap_or_default()
     }
 
     pub fn save(&self) {
-        let _ = local_storage().set_item(KEY, &serde_json::to_string(self).unwrap_or_default());
+        save_json(KEY, self);
     }
 }
 
@@ -125,20 +120,18 @@ pub fn LibrarySettingsSheet(
 #[component]
 fn DefaultCategorySelect(settings: Signal<LibrarySettings>) -> Element {
     let categories = use_resource(|| async {
-        match query::fetch_categories().await {
-            Ok(res) => res
-                .into_iter()
-                .map(|c| Category {
-                    id: c.id,
-                    name: c.name,
-                    count: c.count,
-                })
-                .collect(),
-            Err(e) => {
-                snackbar::show(format!("failed to fetch categories {e}"));
-                Vec::new()
-            }
-        }
+        report(
+            query::fetch_categories().await,
+            "failed to fetch categories",
+        )
+        .unwrap_or_default()
+        .into_iter()
+        .map(|c| Category {
+            id: c.id,
+            name: c.name,
+            count: c.count,
+        })
+        .collect::<Vec<_>>()
     });
     let selected = settings
         .read()

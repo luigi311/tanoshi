@@ -10,8 +10,9 @@ use crate::utils::{session_storage, window};
 #[component]
 pub fn TrackerLogin(tracker: String) -> Element {
     let name = tracker.clone();
-    use_hook(move || {
-        spawn(async move {
+    use_future(move || {
+        let name = name.clone();
+        async move {
             let authorize_url = match name.as_str() {
                 "myanimelist" => query::myanimelist_login_start().await.map(|session| {
                     let session_storage = session_storage();
@@ -34,7 +35,7 @@ pub fn TrackerLogin(tracker: String) -> Element {
                 Ok(url) => window().location().replace(&url).unwrap_throw(),
                 Err(e) => snackbar::show(format!("error redirecting: {e}")),
             }
-        })
+        }
     });
 
     rsx! {

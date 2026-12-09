@@ -12,7 +12,9 @@ use crate::common::{
 };
 use crate::query;
 use crate::route::{Route, SourcePath};
-use crate::utils::{format_number_title, go_back, parse_date, proxied_image_url, use_loader};
+use crate::utils::{
+    detach_report, format_number_title, go_back, is_pending, parse_date, proxied_image_url, report,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct ReadProgress {
@@ -152,7 +154,7 @@ async fn fetch_detail(lookup: &MangaKey, refresh: bool) -> Option<MangaDetail> {
                 .map(|result| detail!(result.id, *source_id, result))
         }
     };
-    result.map_err(|err| snackbar::show(format!("{err}"))).ok()
+    report(result, "")
 }
 
 fn compare(sort: ChapterSort, a: &Chapter, b: &Chapter) -> Ordering {
@@ -188,12 +190,6 @@ enum EditAction {
 
 #[component]
 fn MangaPage(lookup: MangaKey) -> Element {
-    let loader = use_loader();
-    let mut detail = use_signal(|| None::<MangaDetail>);
-    let mut manga_id = use_signal(|| match lookup {
-        MangaKey::Id(id) => id,
-        MangaKey::SourcePath(..) => 0,
-    });
     let mut chapter_settings = use_signal(ChapterSettings::default);
     let mut show_settings = use_signal(|| false);
     let mut is_edit = use_signal(|| false);
@@ -204,28 +200,36 @@ fn MangaPage(lookup: MangaKey) -> Element {
     let mut long_press = use_hook(|| CopyValue::new(None::<Task>));
 
     let lookup = use_hook(|| CopyValue::new(lookup.clone()));
-    let mut apply = move |result: Option<MangaDetail>| {
-        if let Some(result) = result {
-            if *manga_id.peek() != result.id {
-                manga_id.set(result.id);
-            }
-            chapter_settings.set(ChapterSettings::load(result.id));
-            detail.set(Some(result));
-        }
-    };
-    let load = move |refresh: bool| {
-        // Once resolved, look the manga up by id.
-        let lookup = match *manga_id.peek() {
-            0 => lookup.cloned(),
-            id => MangaKey::Id(id),
+    // Set by the refresh button: that fetch also asks the source for new
+    // chapters.
+    let mut refresh_next = use_hook(|| CopyValue::new(false));
+    // The id a source path lookup resolved to, so later fetches go by id.
+    let mut resolved_id = use_hook(|| CopyValue::new(None::<i64>));
+    let mut detail = use_resource(move || {
+        let refresh = refresh_next.replace(false);
+        let lookup = match *resolved_id.peek() {
+            Some(id) => MangaKey::Id(id),
+            None => lookup.cloned(),
         };
-        loader.load(async move { apply(fetch_detail(&lookup, refresh).await) });
-    };
-    use_hook(move || load(false));
+        async move {
+            let result = fetch_detail(&lookup, refresh).await;
+            if let Some(result) = &result {
+                resolved_id.set(Some(result.id));
+                chapter_settings.set(ChapterSettings::load(result.id));
+            }
+            result
+        }
+    });
+    // 0 until a manga looked up by source path is resolved.
+    let manga_id = use_memo(move || match (&*detail.read(), lookup.cloned()) {
+        (Some(Some(detail)), _) => detail.id,
+        (_, MangaKey::Id(id)) => id,
+        (_, MangaKey::SourcePath(..)) => resolved_id.peek().unwrap_or(0),
+    });
 
     let chapters = use_memo(move || {
         let detail = detail.read();
-        let Some(detail) = &*detail else {
+        let Some(Some(detail)) = &*detail else {
             return Vec::new();
         };
         let settings = chapter_settings.read();
@@ -239,57 +243,61 @@ fn MangaPage(lookup: MangaKey) -> Element {
         chapters
     });
 
-    let edit = move |action: EditAction| {
+    // Cancel on a write's spinner only hides it: the write is detached and
+    // its follow-up still runs when it finishes.
+    let mut hide_write_spinner = use_signal(|| false);
+    let mut edit = use_action(move |action: EditAction| {
+        hide_write_spinner.set(false);
         let mut ids: Vec<i64> = selected.peek().iter().copied().collect();
-        let id = *manga_id.peek();
-        let lookup = if id == 0 {
-            lookup.cloned()
-        } else {
-            MangaKey::Id(id)
-        };
-        loader.load(async move {
-            let result = match action {
-                EditAction::MarkAsRead => query::mark_chapter_as_read(&ids).await,
-                EditAction::MarkAsUnread => query::mark_chapter_as_unread(&ids).await,
-                EditAction::Download => {
-                    // Newest id first, so the oldest chapter downloads first.
-                    ids.sort_by(|a, b| b.cmp(a));
-                    query::download_chapters(&ids).await
+        async move {
+            let write = async move {
+                match action {
+                    EditAction::MarkAsRead => query::mark_chapter_as_read(&ids).await,
+                    EditAction::MarkAsUnread => query::mark_chapter_as_unread(&ids).await,
+                    EditAction::Download => {
+                        // Newest id first, so the oldest chapter downloads first.
+                        ids.sort_by(|a, b| b.cmp(a));
+                        query::download_chapters(&ids).await
+                    }
+                    EditAction::RemoveDownload => query::remove_downloaded_chapters(&ids).await,
                 }
-                EditAction::RemoveDownload => query::remove_downloaded_chapters(&ids).await,
             };
-            if let Err(err) = result {
-                snackbar::show(format!("{err}"));
-            }
+            detach_report(write, "").await;
             is_edit.set(false);
             selected.write().clear();
-            apply(fetch_detail(&lookup, false).await);
-        });
-    };
-
-    let set_favorite = move |category_ids: Option<Vec<i64>>| {
-        let id = *manga_id.peek();
-        if id == 0 {
-            return;
+            detail.restart();
+            dioxus::Ok(())
         }
-        loader.load(async move {
-            let is_favorite = category_ids.is_some();
-            let result = match category_ids {
-                Some(ids) => query::add_to_library(id, ids).await,
-                None => query::delete_from_library(id).await,
-            };
-            match result {
-                Ok(()) => {
-                    if let Some(detail) = detail.write().as_mut() {
-                        detail.is_favorite = is_favorite;
-                    }
-                }
-                Err(err) => snackbar::show(format!("{err}")),
-            }
-        });
-    };
+    });
 
+    let mut set_favorite = use_action(move |category_ids: Option<Vec<i64>>| {
+        hide_write_spinner.set(false);
+        async move {
+            let id = *manga_id.peek();
+            if id != 0 {
+                let write = async move {
+                    match category_ids {
+                        Some(ids) => query::add_to_library(id, ids).await,
+                        None => query::delete_from_library(id).await,
+                    }
+                };
+                if detach_report(write, "").await.is_some() {
+                    detail.restart();
+                }
+            }
+            dioxus::Ok(())
+        }
+    });
+
+    let mut cancel_press = move || {
+        if let Some(task) = long_press.take() {
+            task.cancel();
+        }
+    };
     let mut press = move || {
+        // A press that ended off the row never released, so its timer is
+        // still pending.
+        cancel_press();
         if !*is_edit.peek() {
             let task = spawn(async move {
                 TimeoutFuture::new(1_000).await;
@@ -297,11 +305,6 @@ fn MangaPage(lookup: MangaKey) -> Element {
                 is_edit.set(true);
             });
             long_press.set(Some(task));
-        }
-    };
-    let mut cancel_press = move || {
-        if let Some(task) = long_press.take() {
-            task.cancel();
         }
     };
     let mut release = move |chapter: &Chapter| {
@@ -317,25 +320,14 @@ fn MangaPage(lookup: MangaKey) -> Element {
         }
     };
 
-    let detail_ref = detail.read();
+    let detail_guard = detail.read();
+    let detail_ref = detail_guard.as_ref().and_then(Option::as_ref);
     let title = detail_ref
         .as_ref()
         .map(|d| d.title.clone())
         .unwrap_or_default();
     let is_favorite = detail_ref.as_ref().is_some_and(|d| d.is_favorite);
     let selected_count = selected.read().len();
-    let bookmark: &'static [(&'static str, bool)] = &[(icons::S_BOOKMARK, true)];
-    let book_open: &'static [(&'static str, bool)] = &[(icons::S_BOOK_OPEN, false)];
-    let airplane: &'static [(&'static str, bool)] = &[(icons::S_PAPER_AIRPLANE, false)];
-    let eye: &'static [(&'static str, bool)] = &[(icons::S_EYE_PUPIL, false), (icons::S_EYE, true)];
-    let eye_off: &'static [(&'static str, bool)] =
-        &[(icons::S_EYE_OFF_1, false), (icons::S_EYE_OFF_2, true)];
-    let download: &'static [(&'static str, bool)] = &[(icons::S_CLOUD_DOWNLOAD, true)];
-    let trash: &'static [(&'static str, bool)] = &[(icons::S_TRASH, true)];
-    let external: &'static [(&'static str, bool)] = &[
-        (icons::S_EXTERNAL_LINK_1, false),
-        (icons::S_EXTERNAL_LINK_2, false),
-    ];
     let action_style = "display: flex; padding: 0.5rem; margin-left: 0.5rem; margin-top: 0.5rem; margin-bottom: 0.5rem; align-items: center;";
     let favorite_style = format!(
         "{action_style} background-color: var(--primary-color) !important; color: white !important;"
@@ -403,8 +395,8 @@ fn MangaPage(lookup: MangaKey) -> Element {
                             style: "padding: 0.25rem",
                             onclick: move |_| {
                                 if *manga_id.peek() != 0 {
-                                    detail.set(None);
-                                    load(true);
+                                    refresh_next.set(true);
+                                    detail.restart();
                                 }
                             },
                             icons::Outline { d: icons::REFRESH }
@@ -414,7 +406,7 @@ fn MangaPage(lookup: MangaKey) -> Element {
                             href: detail_ref.as_ref().map(|d| d.link.clone()).unwrap_or_default(),
                             target: "_blank",
                             style: "padding: 0.5rem",
-                            icons::Solid { paths: external }
+                            icons::Solid { paths: icons::S_EXTERNAL_LINK }
                         }
                     }
                 }
@@ -428,7 +420,7 @@ fn MangaPage(lookup: MangaKey) -> Element {
                         style: "margin-top: 0.5rem; margin-left: 0.5rem;",
                         div { style: "display: flex",
                             div {
-                                if let Some(detail) = &*detail_ref {
+                                if let Some(detail) = detail_ref {
                                     img {
                                         style: "border-radius: 0.375rem; width: 8rem; height: auto;",
                                         src: "{detail.cover_url}",
@@ -475,8 +467,10 @@ fn MangaPage(lookup: MangaKey) -> Element {
                             button {
                                 class: "action-button",
                                 style: favorite_style,
-                                onclick: move |_| set_favorite(None),
-                                icons::Solid { paths: bookmark, class: "icon-sm" }
+                                onclick: move |_| {
+                                    set_favorite.call(None);
+                                },
+                                icons::Solid { paths: icons::S_BOOKMARK, class: "icon-sm" }
                                 span { style: "margin-left: 0.5rem", "In Library" }
                             }
                         } else {
@@ -484,7 +478,7 @@ fn MangaPage(lookup: MangaKey) -> Element {
                                 class: "action-button",
                                 style: action_style,
                                 onclick: move |_| select_state.set(SelectState::Category),
-                                icons::Solid { paths: bookmark, class: "icon-sm" }
+                                icons::Solid { paths: icons::S_BOOKMARK, class: "icon-sm" }
                                 span { style: "margin-left: 0.5rem", "Add to Library" }
                             }
                         }
@@ -495,7 +489,7 @@ fn MangaPage(lookup: MangaKey) -> Element {
                                 onclick: move |_| {
                                     navigator().push(Route::chapter(chapter_id, page));
                                 },
-                                icons::Solid { paths: book_open, class: "icon-sm" }
+                                icons::Solid { paths: icons::S_BOOK_OPEN, class: "icon-sm" }
                                 span { style: "margin-left: 0.5rem", "Read" }
                             }
                         }
@@ -504,7 +498,7 @@ fn MangaPage(lookup: MangaKey) -> Element {
                                 class: "action-button",
                                 style: action_style,
                                 onclick: move |_| select_state.set(SelectState::Tracker),
-                                icons::Solid { paths: airplane, class: "icon-sm" }
+                                icons::Solid { paths: icons::S_PAPER_AIRPLANE, class: "icon-sm" }
                                 span { style: "margin-left: 0.5rem",
                                     if num_tracked > 0 { "{num_tracked} Tracked" } else { "Track" }
                                 }
@@ -574,10 +568,10 @@ fn MangaPage(lookup: MangaKey) -> Element {
                         SelectTrackMangaModal {
                             manga_id: manga_id(),
                             title: title.clone(),
-                            on_tracked: move |_| load(false),
+                            on_tracked: move |_| detail.restart(),
                             on_close: move |_| {
                                 select_state.set(SelectState::None);
-                                load(false);
+                                detail.restart();
                             },
                         }
                     },
@@ -585,7 +579,7 @@ fn MangaPage(lookup: MangaKey) -> Element {
                         SelectCategoryModal {
                             on_select: move |ids| {
                                 select_state.set(SelectState::None);
-                                set_favorite(Some(ids));
+                                set_favorite.call(Some(ids));
                             },
                             on_close: move |_| select_state.set(SelectState::None),
                         }
@@ -597,32 +591,45 @@ fn MangaPage(lookup: MangaKey) -> Element {
                         button {
                             id: "mark-as-read",
                             style: "margin: auto",
-                            onclick: move |_| edit(EditAction::MarkAsRead),
-                            icons::Solid { paths: eye, class: "icon-sm" }
+                            onclick: move |_| {
+                                edit.call(EditAction::MarkAsRead);
+                            },
+                            icons::Solid { paths: icons::S_EYE, class: "icon-sm" }
                         }
                         button {
                             id: "mark-as-unread",
                             style: "margin: auto",
-                            onclick: move |_| edit(EditAction::MarkAsUnread),
-                            icons::Solid { paths: eye_off, class: "icon-sm" }
+                            onclick: move |_| {
+                                edit.call(EditAction::MarkAsUnread);
+                            },
+                            icons::Solid { paths: icons::S_EYE_OFF, class: "icon-sm" }
                         }
                         button {
                             id: "download",
                             style: "margin: auto",
-                            onclick: move |_| edit(EditAction::Download),
-                            icons::Solid { paths: download, class: "icon-sm" }
+                            onclick: move |_| {
+                                edit.call(EditAction::Download);
+                            },
+                            icons::Solid { paths: icons::S_CLOUD_DOWNLOAD, class: "icon-sm" }
                         }
                         button {
                             id: "remove-download",
                             style: "margin: auto",
-                            onclick: move |_| edit(EditAction::RemoveDownload),
-                            icons::Solid { paths: trash, class: "icon-sm" }
+                            onclick: move |_| {
+                                edit.call(EditAction::RemoveDownload);
+                            },
+                            icons::Solid { paths: icons::S_TRASH, class: "icon-sm" }
                         }
                     }
                 }
             }
-            if loader.is_loading() {
-                Spinner { fullscreen: true, on_cancel: move |_| loader.cancel() }
+            if (edit.pending() || set_favorite.pending()) && !hide_write_spinner() {
+                Spinner {
+                    fullscreen: true,
+                    on_cancel: move |_| hide_write_spinner.set(true),
+                }
+            } else if is_pending(&detail) {
+                Spinner { fullscreen: true, on_cancel: move |_| detail.cancel() }
             }
         }
     }
@@ -637,14 +644,14 @@ fn ChapterRow(
     on_release: EventHandler<Chapter>,
     on_move: EventHandler,
 ) -> Element {
-    // A touch that moved is a scroll, not a tap.
-    let mut touch_moved = use_signal(|| false);
+    // A touch that moved is a scroll, not a tap. Not rendered, so a plain
+    // value: setting it while scrolling must not re-render the row.
+    let mut touch_moved = use_hook(|| CopyValue::new(false));
     let release = {
         let chapter = chapter.clone();
         move || on_release.call(chapter.clone())
     };
     let touch_release = release.clone();
-    let check: &'static [(&'static str, bool)] = &[(icons::S_CHECK_CIRCLE, true)];
     let complete = chapter.read_progress.map(|p| p.is_complete);
 
     rsx! {
@@ -672,7 +679,10 @@ fn ChapterRow(
             if editing {
                 input {
                     r#type: "checkbox",
-                    style: "height: 0.75rem; width: 0.75rem; margin-left: 0.5rem; margin-right: 0.5rem; margin-top: auto; margin-bottom: auto;",
+                    // The row toggles the selection; a click or key press on
+                    // the box itself would toggle it natively too.
+                    style: "height: 0.75rem; width: 0.75rem; margin-left: 0.5rem; margin-right: 0.5rem; margin-top: auto; margin-bottom: auto; pointer-events: none;",
+                    tabindex: "-1",
                     checked: selected,
                 }
             }
@@ -706,7 +716,7 @@ fn ChapterRow(
             }
             if chapter.downloaded {
                 div { style: "align-self: center; padding: 0.25rem;",
-                    icons::Solid { paths: check }
+                    icons::Solid { paths: icons::S_CHECK_CIRCLE }
                 }
             }
         }

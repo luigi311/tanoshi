@@ -5,7 +5,7 @@ use crate::app::AppState;
 use crate::common::snackbar;
 use crate::query;
 use crate::route::Route;
-use crate::utils::{local_storage, use_loader};
+use crate::utils::local_storage;
 
 pub const CONTENT_STYLE: &str =
     "display: flex; flex-direction: column; max-width: 1024px; margin: auto; padding: 0.5rem;";
@@ -24,15 +24,14 @@ pub fn Logo() -> Element {
 #[component]
 pub fn Login() -> Element {
     let app = use_context::<AppState>();
-    let loader = use_loader();
     let mut username = use_signal(String::new);
     let mut password = use_signal(String::new);
-    let activated = app.server_status.read().as_ref().map(|s| s.activated);
+    let activated = app.server_status().map(|s| s.activated);
 
     let login = move |e: MouseEvent| {
         e.prevent_default();
         let (username, password) = (username(), password());
-        loader.load(async move {
+        async move {
             match query::user_login(username, password).await {
                 Ok(token) => {
                     local_storage().set("token", &token).unwrap_throw();
@@ -41,12 +40,12 @@ pub fn Login() -> Element {
                 }
                 Err(e) => snackbar::show(format!("Login failed: {e}")),
             }
-        });
+        }
     };
     let register = move |e: MouseEvent| {
         e.prevent_default();
         let (name, pass) = (username(), password());
-        loader.load(async move {
+        async move {
             match query::user_register(name, pass, true).await {
                 Ok(_) => {
                     username.set(String::new());
@@ -55,7 +54,7 @@ pub fn Login() -> Element {
                 }
                 Err(e) => snackbar::show(format!("Register failed: {e:?}")),
             }
-        });
+        }
     };
 
     rsx! {

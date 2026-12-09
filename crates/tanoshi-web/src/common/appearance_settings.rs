@@ -2,7 +2,7 @@ use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::common::OptionButtons;
-use crate::utils::{apply_theme, local_storage};
+use crate::utils::{apply_theme, load_json, local_storage, save_json};
 
 #[derive(PartialEq, Copy, Clone, Serialize, Deserialize, Default)]
 pub enum Theme {
@@ -30,19 +30,11 @@ pub struct AppearanceSettings {
 
 impl AppearanceSettings {
     pub fn load() -> Self {
-        local_storage()
-            .get_item("settings:appearance")
-            .ok()
-            .flatten()
-            .and_then(|settings| serde_json::from_str(&settings).ok())
-            .unwrap_or_default()
+        load_json("settings:appearance").unwrap_or_default()
     }
 
     pub fn save(&self) {
-        let _ = local_storage().set_item(
-            "settings:appearance",
-            &serde_json::to_string(self).unwrap_or_default(),
-        );
+        save_json("settings:appearance", self);
         let _ = local_storage().set_item("theme", &self.theme.to_string());
     }
 }

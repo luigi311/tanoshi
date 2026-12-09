@@ -1,9 +1,9 @@
 use dioxus::prelude::*;
 use dioxus::web::WebEventExt;
 
-use crate::common::{SettingsSheet, SheetHeader, Spinner, snackbar};
+use crate::common::{SettingsSheet, SheetHeader, Spinner};
 use crate::query;
-use crate::utils::use_loader;
+use crate::utils::{detach, is_pending, report};
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct TrackerStatus {
@@ -42,43 +42,34 @@ pub fn SelectTrackMangaModal(
     on_close: EventHandler,
 ) -> Element {
     let show = use_signal(|| true);
-    let loader = use_loader();
-    let mut trackers = use_signal(Vec::<TrackerStatus>::new);
+    let mut trackers = use_resource(move || async move {
+        let res = report(
+            query::fetch_manga_tracker_status(manga_id).await,
+            "failed to fetch manga tracker status",
+        )?;
+        let trackers: Vec<TrackerStatus> = res
+            .into_iter()
+            .map(|t| TrackerStatus {
+                tracker: t.tracker,
+                tracker_manga_id: t.tracker_manga_id,
+                tracker_manga_title: t.tracker_manga_title,
+                status: t.status,
+                score: t.score,
+                num_chapters_read: t.num_chapters_read,
+            })
+            .collect();
+        Some(trackers)
+    });
     // The tracker being linked, while searching for its manga.
     let mut linking = use_signal(|| None::<String>);
-
-    let fetch_trackers = move || {
-        loader.load(async move {
-            match query::fetch_manga_tracker_status(manga_id).await {
-                Ok(res) => trackers.set(
-                    res.into_iter()
-                        .map(|t| TrackerStatus {
-                            tracker: t.tracker,
-                            tracker_manga_id: t.tracker_manga_id,
-                            tracker_manga_title: t.tracker_manga_title,
-                            status: t.status,
-                            score: t.score,
-                            num_chapters_read: t.num_chapters_read,
-                        })
-                        .collect(),
-                ),
-                Err(e) => snackbar::show(format!("failed to fetch manga tracker status {e}")),
-            }
-        })
-    };
-    use_hook(fetch_trackers);
-
-    let mut was_shown = use_hook(|| CopyValue::new(true));
-    use_effect(move || {
-        if !show() && *was_shown.peek() {
-            was_shown.set(false);
-            on_close.call(());
-        }
-    });
+    let list = trackers.read().clone().flatten().unwrap_or_default();
 
     rsx! {
         div { style: "overflow: initial !important",
-            SettingsSheet { show, style: "max-height: 80vh; min-height: 5vh;".to_string(),
+            SettingsSheet {
+                show,
+                style: "max-height: 80vh; min-height: 5vh;".to_string(),
+                on_dismiss: move |_| on_close.call(()),
                 div {
                     if let Some(tracker) = linking() {
                         MangaSearch {
@@ -87,30 +78,38 @@ pub fn SelectTrackMangaModal(
                             title: title.clone(),
                             on_tracked: move |_| {
                                 linking.set(None);
-                                fetch_trackers();
+                                trackers.restart();
                                 on_tracked.call(());
                             },
                         }
                     } else {
                         ul { class: "list",
-                            for tracker in trackers.read().iter().cloned() {
+                            for tracker in list {
                                 TrackerEntry {
                                     key: "{tracker.tracker}",
                                     manga_id,
                                     tracker: tracker.clone(),
                                     on_add: move |name| linking.set(Some(name)),
-                                    on_change: move |_| fetch_trackers(),
+                                    on_change: move |_| trackers.restart(),
                                 }
                             }
                         }
                     }
-                    if loader.is_loading() {
+                    if is_pending(&trackers) {
                         Spinner { fullscreen: true }
                     }
                 }
             }
         }
     }
+}
+
+/// A change to a linked entry; unset fields stay as they are.
+#[derive(Default)]
+struct StatusChange {
+    status: Option<String>,
+    score: Option<i64>,
+    chapters: Option<i64>,
 }
 
 #[component]
@@ -120,34 +119,53 @@ fn TrackerEntry(
     on_add: EventHandler<String>,
     on_change: EventHandler,
 ) -> Element {
-    let loader = use_loader();
     let name = tracker.tracker.clone();
-    let update_status = {
+    let tracker_manga_id = tracker.tracker_manga_id.clone();
+    // Writes are detached: closing the modal or changing another field must
+    // not cancel them.
+    let mut update = use_action({
         let name = name.clone();
-        let tracker_manga_id = tracker.tracker_manga_id.clone();
-        move |status: Option<String>, score: Option<i64>, chapters: Option<i64>| {
-            let (Some(tracker_manga_id), name) = (tracker_manga_id.clone(), name.clone()) else {
-                return;
-            };
-            loader.load(async move {
-                if let Err(e) = query::update_tracker_status(
-                    name,
-                    tracker_manga_id,
-                    status,
-                    score,
-                    chapters,
-                    None,
-                    None,
-                )
-                .await
-                {
-                    snackbar::show(format!("failed to add manga to tracker {e}"));
+        move |change: StatusChange| {
+            let (name, tracker_manga_id) = (name.clone(), tracker_manga_id.clone());
+            detach(async move {
+                if let Some(tracker_manga_id) = tracker_manga_id {
+                    report(
+                        query::update_tracker_status(
+                            name,
+                            tracker_manga_id,
+                            change.status,
+                            change.score,
+                            change.chapters,
+                            None,
+                            None,
+                        )
+                        .await,
+                        "failed to add manga to tracker",
+                    );
                 }
-            });
+                dioxus::Ok(())
+            })
         }
-    };
-    let update_chapters = update_status.clone();
-    let update_score = update_status.clone();
+    });
+    let mut untrack = use_action({
+        let name = name.clone();
+        move || {
+            let name = name.clone();
+            async move {
+                let untracked = detach(async move {
+                    report(
+                        query::untrack_manga(manga_id, name).await,
+                        "failed to add manga to tracker",
+                    )
+                })
+                .await;
+                if untracked.is_some() {
+                    on_change.call(());
+                }
+                dioxus::Ok(())
+            }
+        }
+    });
     let status = tracker.status.clone().unwrap_or_default();
     let td_input_style = "background-color: var(--background-color-100) !important; width: 100% !important; padding: initial !important; text-align: center !important;";
 
@@ -163,17 +181,8 @@ fn TrackerEntry(
                 if tracker.tracker_manga_id.is_some() {
                     button {
                         style: "color: red",
-                        onclick: {
-                            let name = name.clone();
-                            move |_| {
-                                let name = name.clone();
-                                loader.load(async move {
-                                    match query::untrack_manga(manga_id, name).await {
-                                        Ok(_) => on_change.call(()),
-                                        Err(e) => snackbar::show(format!("failed to add manga to tracker {e}")),
-                                    }
-                                })
-                            }
+                        onclick: move |_| {
+                            untrack.call();
                         },
                         "Remove"
                     }
@@ -194,7 +203,7 @@ fn TrackerEntry(
                                 style: "background-color: var(--background-color-100) !important; width: 100% !important; padding: initial !important; text-align: center !important; border: 0px !important; color: var(--color) !important;",
                                 onchange: move |e| {
                                     debug!("status {}", e.value());
-                                    update_status(Some(e.value()), None, None);
+                                    update.call(StatusChange { status: Some(e.value()), ..Default::default() });
                                 },
                                 option { value: "", disabled: true, selected: tracker.status.is_none() }
                                 for (value, label) in [
@@ -216,7 +225,7 @@ fn TrackerEntry(
                                 value: tracker.num_chapters_read.map(|n| n.to_string()).unwrap_or_default(),
                                 onchange: move |e| {
                                     if let Ok(value) = e.value().parse::<i64>() {
-                                        update_chapters(None, None, Some(value));
+                                        update.call(StatusChange { chapters: Some(value), ..Default::default() });
                                     }
                                 },
                             }
@@ -229,7 +238,7 @@ fn TrackerEntry(
                                 value: tracker.score.map(|n| n.to_string()).unwrap_or_default(),
                                 onchange: move |e| {
                                     if let Ok(value) = e.value().parse::<i64>() {
-                                        update_score(None, Some(value), None);
+                                        update.call(StatusChange { score: Some(value), ..Default::default() });
                                     }
                                 },
                             }
@@ -237,53 +246,57 @@ fn TrackerEntry(
                     }
                 }
             }
+            if update.pending() || untrack.pending() {
+                Spinner { fullscreen: true }
+            }
         }
     }
 }
 
+/// Searches the tracker for the manga to link; a new search starts whenever
+/// the title is submitted.
 #[component]
 fn MangaSearch(manga_id: i64, tracker: String, title: String, on_tracked: EventHandler) -> Element {
-    let loader = use_loader();
     let mut query_title = use_signal(|| title.clone());
-    let mut results = use_signal(Vec::<TrackerManga>::new);
-    let mut selected = use_signal(|| None::<TrackerManga>);
-
-    // Search again whenever the title is submitted.
-    let tracker_name = tracker.clone();
-    use_effect(move || {
+    let results = use_resource(use_reactive!(|tracker| async move {
         let title = query_title();
-        let tracker = tracker_name.clone();
-        loader.load(async move {
-            match query::search_tracker_manga(tracker.clone(), title).await {
-                Ok(res) => results.set(
-                    res.into_iter()
-                        .map(|m| TrackerManga {
-                            tracker: tracker.clone(),
-                            tracker_manga_id: m.tracker_manga_id,
-                            title: m.title,
-                            cover_url: m.cover_url,
-                            synopsis: m.synopsis,
-                        })
-                        .collect(),
-                ),
-                Err(e) => snackbar::show(format!("failed to fetch tracker manga list {e}")),
-            }
-        });
+        let res = report(
+            query::search_tracker_manga(tracker.clone(), title).await,
+            "failed to fetch tracker manga list",
+        )?;
+        let results: Vec<TrackerManga> = res
+            .into_iter()
+            .map(|m| TrackerManga {
+                tracker: tracker.clone(),
+                tracker_manga_id: m.tracker_manga_id,
+                title: m.title,
+                cover_url: m.cover_url,
+                synopsis: m.synopsis,
+            })
+            .collect();
+        Some(results)
+    }));
+    let mut selected = use_signal(|| None::<TrackerManga>);
+    // Linking is detached so closing the modal does not cancel it.
+    let mut track = use_action(move |manga: TrackerManga| async move {
+        detach(async move {
+            report(
+                query::track_manga(manga_id, manga.tracker, manga.tracker_manga_id).await,
+                "failed to add manga to tracker",
+            )
+        })
+        .await;
+        on_tracked.call(());
+        dioxus::Ok(())
     });
 
     rsx! {
         SheetHeader { title: "Select Manga",
             button {
                 onclick: move |_| {
-                    let Some(manga) = selected() else {
-                        return;
-                    };
-                    loader.load(async move {
-                        if let Err(e) = query::track_manga(manga_id, manga.tracker, manga.tracker_manga_id).await {
-                            snackbar::show(format!("failed to add manga to tracker {e}"));
-                        }
-                        on_tracked.call(());
-                    });
+                    if let Some(manga) = selected() {
+                        track.call(manga);
+                    }
                 },
                 "Track"
             }
@@ -304,8 +317,11 @@ fn MangaSearch(manga_id: i64, tracker: String, title: String, on_tracked: EventH
                     }
                 },
             }
+            if is_pending(&results) || track.pending() {
+                Spinner { fullscreen: true }
+            }
             ul { class: "list", style: "height: 500px; overflow-y: auto;",
-                for manga in results.read().iter().cloned() {
+                for manga in results.read().clone().flatten().unwrap_or_default() {
                     div {
                         key: "{manga.tracker_manga_id}",
                         style: "display: flex; padding: 0.5rem; border-radius: 0.5rem;",

@@ -8,20 +8,20 @@ use crate::{
     app::{AppShell, Home},
     catalogue::{Catalogue, CatalogueLatest},
     catalogue_list::CatalogueList,
-    histories::Histories,
+    common::{AppearanceSettingsPanel, CreateUser, Profile},
+    feed::{Histories, Updates},
     library::{CategoryLibrary, Library},
     library_list::LibraryList,
     login::Login,
     manga::{Manga, MangaBySourcePath},
     reader::Reader,
     settings::{
-        SettingsAppearance, SettingsCategory, SettingsChapters, SettingsCreateUser,
-        SettingsDownloadQueue, SettingsHome, SettingsLayout, SettingsLibrary, SettingsMigrate,
-        SettingsReader, SettingsSource, SettingsSources, SettingsUser, SettingsUsers,
+        SettingsCategory, SettingsChapters, SettingsDownloadQueue, SettingsHome, SettingsLayout,
+        SettingsLibrary, SettingsMigrate, SettingsReader, SettingsSource, SettingsSources,
+        SettingsUsers,
     },
     tracker_login::TrackerLogin,
     tracker_redirect::TrackerRedirect,
-    updates::Updates,
 };
 
 #[derive(Routable, Clone, PartialEq, Debug)]
@@ -44,8 +44,8 @@ pub enum Route {
         Histories {},
         #[route("/catalogue")]
         CatalogueList {},
-        #[route("/catalogue/:source_id?:query&:keyword")]
-        Catalogue { source_id: i64, query: Option<String>, keyword: Option<String> },
+        #[route("/catalogue/:source_id?:..query")]
+        Catalogue { source_id: i64, query: CatalogueQuery },
         #[route("/catalogue/:source_id/latest", CatalogueLatest)]
         CatalogueLatest { source_id: i64 },
         #[route("/manga/:manga_id")]
@@ -59,7 +59,7 @@ pub enum Route {
         #[layout(SettingsLayout)]
             #[route("/settings", SettingsHome)]
             Settings {},
-            #[route("/settings/appearance")]
+            #[route("/settings/appearance", AppearanceSettingsPanel)]
             SettingsAppearance {},
             #[route("/settings/chapters")]
             SettingsChapters {},
@@ -75,9 +75,9 @@ pub enum Route {
             SettingsSource { source_id: i64 },
             #[route("/settings/users")]
             SettingsUsers {},
-            #[route("/settings/users/create")]
+            #[route("/settings/users/create", CreateUser)]
             SettingsCreateUser {},
-            #[route("/settings/user")]
+            #[route("/settings/user", Profile)]
             SettingsUser {},
             #[route("/settings/downloads-queue")]
             SettingsDownloadQueue {},
@@ -136,8 +136,7 @@ impl Route {
     pub fn catalogue(source_id: i64, query: Option<String>) -> Self {
         Route::Catalogue {
             source_id,
-            query,
-            keyword: None,
+            query: CatalogueQuery(query),
         }
     }
 
@@ -151,6 +150,34 @@ impl Route {
     pub fn tracker_login(tracker: &str) -> Self {
         Route::TrackerLogin {
             tracker: tracker.to_string(),
+        }
+    }
+}
+
+/// A catalogue search, `?query=<search>` in the URL.
+///
+/// The router percent-decodes the whole query string before splitting it on
+/// `&` and `=`, and does not encode those when writing a URL, so a search
+/// like `Love & Lies` would come back as `Love `. The catalogue has no other
+/// query parameters, so everything after `query=` (or `keyword=`, which older
+/// links used) is the search, and it is fully encoded when written.
+#[derive(Clone, PartialEq, Debug, Default)]
+pub struct CatalogueQuery(pub Option<String>);
+
+impl From<&str> for CatalogueQuery {
+    fn from(query: &str) -> Self {
+        let search = query
+            .strip_prefix("query=")
+            .or_else(|| query.strip_prefix("keyword="));
+        Self(search.filter(|s| !s.is_empty()).map(str::to_string))
+    }
+}
+
+impl Display for CatalogueQuery {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            Some(search) => write!(f, "query={}", urlencoding::encode(search)),
+            None => Ok(()),
         }
     }
 }

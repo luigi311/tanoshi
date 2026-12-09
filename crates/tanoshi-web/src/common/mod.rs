@@ -43,6 +43,3 @@ mod select_track_manga;
 pub use select_track_manga::SelectTrackMangaModal;
 
 pub mod icons;
-
-mod chapter_feed;
-pub use chapter_feed::{ChapterFeed, FeedEntry, LoadMore};

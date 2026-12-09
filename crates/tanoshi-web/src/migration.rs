@@ -1,7 +1,6 @@
 use serde::{Deserialize, Serialize};
-use wasm_bindgen::UnwrapThrowExt;
 
-use crate::utils::local_storage;
+use crate::utils::{load_json, local_storage, save_json};
 
 pub const MIGRATION_KEY: &str = "migration:state";
 
@@ -17,15 +16,11 @@ pub struct MigrationState {
 }
 
 pub fn set(state: &MigrationState) {
-    let json = serde_json::to_string(state).unwrap_throw();
-    local_storage().set(MIGRATION_KEY, &json).unwrap_throw();
+    save_json(MIGRATION_KEY, state);
 }
 
 pub fn get() -> Option<MigrationState> {
-    local_storage()
-        .get(MIGRATION_KEY)
-        .unwrap_throw()
-        .and_then(|s| serde_json::from_str(&s).ok())
+    load_json(MIGRATION_KEY)
 }
 
 pub fn clear() {

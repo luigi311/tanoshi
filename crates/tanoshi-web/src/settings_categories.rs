@@ -5,9 +5,10 @@ use dioxus::web::WebEventExt;
 use futures::future::LocalBoxFuture;
 use wasm_bindgen::JsCast;
 
-use crate::common::{Category, icons, snackbar};
+use crate::common::{Category, icons};
 use crate::query;
 use crate::settings::CategoryEditing;
+use crate::utils::{detach_report, report};
 
 const INPUT_STYLE: &str = "width: 100%; background-color: initial !important; margin: 0 !important; padding-bottom: 0 !important; padding-top: 0 !important;";
 
@@ -15,37 +16,33 @@ const INPUT_STYLE: &str = "width: 100%; background-color: initial !important; ma
 pub fn SettingsCategory() -> Element {
     let mut editing = use_context::<CategoryEditing>().0;
     let mut categories = use_resource(|| async {
-        match query::fetch_categories().await {
-            Ok(res) => res
-                .into_iter()
-                .filter(|c| c.id.is_some())
-                .map(|c| Category {
-                    id: c.id,
-                    name: c.name,
-                    count: c.count,
-                })
-                .collect(),
-            Err(e) => {
-                snackbar::show(format!("failed to fetch categories {e}"));
-                Vec::new()
-            }
-        }
+        report(
+            query::fetch_categories().await,
+            "failed to fetch categories",
+        )
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| c.id.is_some())
+        .map(|c| Category {
+            id: c.id,
+            name: c.name,
+            count: c.count,
+        })
+        .collect::<Vec<_>>()
     });
     let mut new_category = use_signal(String::new);
 
-    // Runs a change, then leaves edit mode and refetches.
+    // Runs a change, then leaves edit mode and refetches. The change itself
+    // is detached, so leaving the page does not abort it.
     let change = move |job: LocalBoxFuture<'static, Result<(), Box<dyn Error>>>,
                        leave_edit: bool| {
         spawn(async move {
-            match job.await {
-                Ok(()) => {
-                    if leave_edit {
-                        editing.set(false);
-                        new_category.set(String::new());
-                    }
-                    categories.restart();
+            if detach_report(job, "").await.is_some() {
+                if leave_edit {
+                    editing.set(false);
+                    new_category.set(String::new());
                 }
-                Err(err) => snackbar::show(format!("{err}")),
+                categories.restart();
             }
         });
     };
@@ -58,8 +55,6 @@ pub fn SettingsCategory() -> Element {
             );
         }
     };
-    let trash: &'static [(&'static str, bool)] = &[(icons::S_TRASH, true)];
-    let add: &'static [(&'static str, bool)] = &[(icons::S_VIEW_GRID_ADD, false)];
     let is_edit = editing();
 
     rsx! {
@@ -107,7 +102,7 @@ pub fn SettingsCategory() -> Element {
                                         change(Box::pin(async move { query::delete_category(id).await }), false);
                                     }
                                 },
-                                icons::Solid { paths: trash, class: "icon-sm" }
+                                icons::Solid { paths: icons::S_TRASH, class: "icon-sm" }
                             }
                         }
                     }
@@ -130,7 +125,7 @@ pub fn SettingsCategory() -> Element {
                         button {
                             style: "margin-right: 0.5rem",
                             onclick: move |_| create(),
-                            icons::Solid { paths: add, class: "icon-sm" }
+                            icons::Solid { paths: icons::S_VIEW_GRID_ADD, class: "icon-sm" }
                         }
                     }
                 }

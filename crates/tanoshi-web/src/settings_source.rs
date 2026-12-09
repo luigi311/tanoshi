@@ -1,36 +1,27 @@
 use dioxus::prelude::*;
 
-use crate::common::{Input, InputListSheet, snackbar};
+use crate::common::{Input, InputListSheet};
 use crate::query;
 use crate::route::Route;
-use crate::utils::use_loader;
+use crate::utils::{detach_report, report};
 
 #[derive(Clone, PartialEq)]
 struct SourceInfo {
     name: String,
     version: String,
     icon: String,
+    preferences: Vec<Input>,
 }
 
 #[component]
 pub fn SettingsSource(source_id: i64) -> Element {
-    let loader = use_loader();
-    let mut source = use_signal(|| None::<SourceInfo>);
-    let mut preferences = use_signal(Vec::<Input>::new);
-    let show = use_signal(|| true);
-    use_hook(move || {
-        loader.load(async move {
-            match query::fetch_source(source_id).await {
-                Ok(s) => {
-                    source.set(Some(SourceInfo {
-                        name: s.name,
-                        version: s.version,
-                        icon: s.icon,
-                    }));
-                    preferences.set(s.preferences);
-                }
-                Err(err) => snackbar::show(format!("{err}")),
-            }
+    let source = use_resource(move || async move {
+        let s = report(query::fetch_source(source_id).await, "")?;
+        Some(SourceInfo {
+            name: s.name,
+            version: s.version,
+            icon: s.icon,
+            preferences: s.preferences,
         })
     });
 
@@ -38,41 +29,42 @@ pub fn SettingsSource(source_id: i64) -> Element {
         div {
             class: "content",
             style: "display: flex; flex-direction: column; align-items: center;",
-            if let Some(source) = source() {
-                div { style: "display: flex; flex-direction: column; align-items: center;",
-                    img { style: "width: 3rem; height: 3rem;", src: "{source.icon}" }
-                    span { "{source.name}" }
-                    span { "{source.version}" }
-                }
+            if let Some(Some(source)) = source.read().clone() {
+                SourceDetail { source_id, source }
             }
-            InputListSheet {
-                inputs: preferences,
-                show,
-                use_modal: false,
-                on_apply: move |_| {
-                    let preferences = preferences();
-                    loader.load(async move {
-                        if let Err(err) = query::set_preferences(source_id, preferences).await {
-                            snackbar::show(format!("{err}"));
-                        }
-                    });
+        }
+    }
+}
+
+/// The loaded source; its preferences are edited locally until applied.
+#[component]
+fn SourceDetail(source_id: i64, source: SourceInfo) -> Element {
+    let preferences = use_signal(|| source.preferences.clone());
+    let show = use_signal(|| true);
+
+    rsx! {
+        div { style: "display: flex; flex-direction: column; align-items: center;",
+            img { style: "width: 3rem; height: 3rem;", src: "{source.icon}" }
+            span { "{source.name}" }
+            span { "{source.version}" }
+        }
+        InputListSheet {
+            inputs: preferences,
+            show,
+            use_modal: false,
+            on_apply: move |_| async move {
+                detach_report(query::set_preferences(source_id, preferences()), "").await;
+            },
+        }
+        if source_id > 1 {
+            button {
+                class: "uninstall-btn",
+                onclick: move |_| async move {
+                    if detach_report(query::uninstall_source(source_id), "").await.is_some() {
+                        navigator().push(Route::SettingsSources {});
+                    }
                 },
-            }
-            if source_id > 1 {
-                button {
-                    class: "uninstall-btn",
-                    onclick: move |_| {
-                        loader.load(async move {
-                            match query::uninstall_source(source_id).await {
-                                Ok(_) => {
-                                    navigator().push(Route::SettingsSources {});
-                                }
-                                Err(err) => snackbar::show(format!("{err}")),
-                            }
-                        })
-                    },
-                    span { "Uninstall" }
-                }
+                span { "Uninstall" }
             }
         }
     }

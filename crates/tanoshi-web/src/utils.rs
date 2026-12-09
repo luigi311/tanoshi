@@ -1,7 +1,6 @@
 use std::future::Future;
-use std::pin::Pin;
 
-use dioxus::core::{Runtime, RuntimeGuard, ScopeId, Task, current_scope_id};
+use dioxus::core::{Runtime, RuntimeGuard, spawn_forever};
 use dioxus::prelude::*;
 use wasm_bindgen::prelude::*;
 use web_sys::{Document, History, HtmlElement, Storage, Window};
@@ -21,64 +20,53 @@ thread_local! {
     static IS_TAURI: std::cell::RefCell<bool> = const { std::cell::RefCell::new(false) };
 }
 
-/// Runs one async job at a time for the component that created it, like a
-/// request slot: starting a new job cancels the previous one (which also aborts
-/// its HTTP request, see `query::post_json`), and the job is cancelled when
-/// that component unmounts, even if the job was started from a child.
-#[derive(Clone, Copy, PartialEq)]
-pub struct Loader {
-    scope: ScopeId,
-    loading: Signal<bool>,
-    task: CopyValue<Option<Task>>,
-    generation: CopyValue<u64>,
+/// Runs `fut` to completion even if the component that started it goes away,
+/// and returns a future for its output. Writes that have to reach the server
+/// go through this: awaiting the result can be cancelled (a newer
+/// `use_action` call, the component unmounting) without cancelling the
+/// request itself, which would abort it (see `query::post_json`).
+pub fn detach<T: 'static>(fut: impl Future<Output = T> + 'static) -> impl Future<Output = T> {
+    let (tx, rx) = futures::channel::oneshot::channel();
+    spawn_forever(async move {
+        let _ = tx.send(fut.await);
+    });
+    async move {
+        match rx.await {
+            Ok(value) => value,
+            // Only when the runtime shuts down.
+            Err(_) => std::future::pending().await,
+        }
+    }
 }
 
-pub fn use_loader() -> Loader {
-    use_hook(|| Loader {
-        scope: current_scope_id(),
-        loading: Signal::new(false),
-        task: CopyValue::new(None),
-        generation: CopyValue::new(0),
-    })
+/// Runs the write `fut` with [`detach`], showing a failure in the snackbar
+/// even when the page that started it has gone, and returns its value
+/// otherwise.
+pub fn detach_report<T: 'static, E: std::fmt::Display + 'static>(
+    fut: impl Future<Output = Result<T, E>> + 'static,
+    context: &'static str,
+) -> impl Future<Output = Option<T>> {
+    detach(async move { report(fut.await, context) })
 }
 
-impl Loader {
-    pub fn load(self, fut: impl Future<Output = ()> + 'static) {
-        // Box before spawning so the bookkeeping below is compiled once rather
-        // than once per call site.
-        self.load_boxed(Box::pin(fut))
-    }
+/// Whether `resource` is running, subscribing to it (`Resource::pending`
+/// only peeks).
+pub fn is_pending<T>(resource: &Resource<T>) -> bool {
+    *resource.state().read() == UseResourceState::Pending
+}
 
-    fn load_boxed(mut self, fut: Pin<Box<dyn Future<Output = ()>>>) {
-        if let Some(task) = self.task.take() {
-            task.cancel();
+/// Shows a failed request in the snackbar and returns its value otherwise.
+pub fn report<T, E: std::fmt::Display>(result: Result<T, E>, context: &str) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(err) if context.is_empty() => {
+            crate::common::snackbar::show(err.to_string());
+            None
         }
-        let generation = *self.generation.peek() + 1;
-        self.generation.set(generation);
-        if !*self.loading.peek() {
-            self.loading.set(true);
+        Err(err) => {
+            crate::common::snackbar::show(format!("{context}: {err}"));
+            None
         }
-        let task = Runtime::current().spawn(self.scope, async move {
-            fut.await;
-            if *self.generation.peek() == generation {
-                self.task.set(None);
-                self.loading.set(false);
-            }
-        });
-        self.task.set(Some(task));
-    }
-
-    pub fn cancel(mut self) {
-        if let Some(task) = self.task.take() {
-            task.cancel();
-        }
-        if *self.loading.peek() {
-            self.loading.set(false);
-        }
-    }
-
-    pub fn is_loading(&self) -> bool {
-        (self.loading)()
     }
 }
 
@@ -149,6 +137,28 @@ pub fn request_animation_frame(f: impl FnOnce() + 'static) {
         f();
     });
     let _ = window().request_animation_frame(cb.unchecked_ref());
+}
+
+/// The JSON value saved under `key` in local storage, if it parses.
+pub fn load_json<T: serde::de::DeserializeOwned>(key: &str) -> Option<T> {
+    let value = local_storage().get_item(key).ok().flatten()?;
+    serde_json::from_str(&value).ok()
+}
+
+pub fn save_json<T: serde::Serialize>(key: &str, value: &T) {
+    if let Ok(value) = serde_json::to_string(value) {
+        let _ = local_storage().set_item(key, &value);
+    }
+}
+
+/// The key for settings saved globally under `key`, or for one manga when
+/// `manga_id` is set.
+pub fn manga_key(key: &str, manga_id: i64) -> String {
+    if manga_id > 0 {
+        format!("{key}:{manga_id}")
+    } else {
+        key.to_string()
+    }
 }
 
 /// Back to the previous page, or to the library when the app was opened here.

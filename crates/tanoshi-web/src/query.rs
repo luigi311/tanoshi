@@ -1,11 +1,9 @@
-use futures::future::{select, Either};
+use futures::future::{Either, select};
 use gloo_timers::future::TimeoutFuture;
 use graphql_client::GraphQLQuery;
 use std::{collections::HashMap, error::Error};
-use wasm_bindgen::{prelude::*, JsCast};
+use wasm_bindgen::{JsCast, prelude::*};
 use wasm_bindgen_futures::JsFuture;
-
-type NaiveDateTime = String;
 
 use crate::{
     common::{Cover, DownloadQueue, DownloadQueueUpdate, Input},
@@ -68,8 +66,8 @@ fn js_error(value: JsValue) -> Box<dyn Error> {
         .into()
 }
 
-/// Aborts the in-flight fetch when dropped, so cancelling a query future (e.g.
-/// AsyncLoader replacing a load on navigation) also cancels the HTTP request.
+/// Aborts the in-flight fetch when dropped, so cancelling a query future (a
+/// resource restarting, a component unmounting) also cancels the HTTP request.
 /// Aborting after the body has been read is a no-op.
 struct AbortOnDrop(web_sys::AbortController);
 
@@ -107,12 +105,11 @@ async fn post_json(body: String) -> Result<(u16, String), Box<dyn Error>> {
     init.set_body(&JsValue::from_str(&body));
     init.set_signal(Some(&abort.0.signal()));
 
-    let response: web_sys::Response = JsFuture::from(
-        crate::utils::window().fetch_with_str_and_init(&graphql_host(), &init),
-    )
-    .await
-    .map_err(js_error)?
-    .unchecked_into();
+    let response: web_sys::Response =
+        JsFuture::from(crate::utils::window().fetch_with_str_and_init(&graphql_host(), &init))
+            .await
+            .map_err(js_error)?
+            .unchecked_into();
     let status = response.status();
 
     let text = JsFuture::from(response.text().map_err(js_error)?)
@@ -126,47 +123,48 @@ async fn post_json(body: String) -> Result<(u16, String), Box<dyn Error>> {
 
 pub type InputList = Vec<Input>;
 
+/// Sends a mutation whose result is not needed.
+async fn send<Q: GraphQLQuery>(var: Q::Variables) -> Result<(), Box<dyn Error>> {
+    post_graphql::<Q>(var).await.map(drop)
+}
+
+fn id_list(ids: &[i64]) -> Option<Vec<Option<i64>>> {
+    Some(ids.iter().copied().map(Some).collect())
+}
+
 pub async fn fetch_manga_from_source(
     source_id: i64,
     page: i64,
     query: Option<String>,
     filters: Option<InputList>,
 ) -> Result<browse_source::ResponseData, Box<dyn Error>> {
-    let var = browse_source::Variables {
+    post_graphql::<BrowseSource>(browse_source::Variables {
         source_id: Some(source_id),
         page: Some(page),
         query,
         filters,
-    };
-    let data: browse_source::ResponseData = post_graphql::<BrowseSource>(var).await?;
-    Ok(data)
+    })
+    .await
 }
 
 pub async fn get_latest_manga(
     source_id: i64,
     page: i64,
 ) -> Result<get_latest_manga::ResponseData, Box<dyn Error>> {
-    let var = get_latest_manga::Variables { source_id, page };
-    let data: get_latest_manga::ResponseData = post_graphql::<GetLatestManga>(var).await?;
-
-    Ok(data)
+    post_graphql::<GetLatestManga>(get_latest_manga::Variables { source_id, page }).await
 }
 
 pub async fn get_popular_manga(
     source_id: i64,
     page: i64,
 ) -> Result<get_popular_manga::ResponseData, Box<dyn Error>> {
-    let var = get_popular_manga::Variables { source_id, page };
-    let data: get_popular_manga::ResponseData = post_graphql::<GetPopularManga>(var).await?;
-    Ok(data)
+    post_graphql::<GetPopularManga>(get_popular_manga::Variables { source_id, page }).await
 }
 
 pub async fn fetch_source_filters(
     source_id: i64,
 ) -> Result<fetch_source_filters::ResponseData, Box<dyn Error>> {
-    let var = fetch_source_filters::Variables { source_id };
-    let data: fetch_source_filters::ResponseData = post_graphql::<FetchSourceFilters>(var).await?;
-    Ok(data)
+    post_graphql::<FetchSourceFilters>(fetch_source_filters::Variables { source_id }).await
 }
 
 pub async fn fetch_manga_from_favorite(
@@ -199,99 +197,91 @@ pub async fn fetch_manga_by_source_path(
     source_id: i64,
     path: String,
 ) -> Result<fetch_manga_by_source_path::FetchMangaBySourcePathMangaBySourcePath, Box<dyn Error>> {
-    let var = fetch_manga_by_source_path::Variables {
-        source_id: Some(source_id),
-        path: Some(path),
-    };
-    let data = post_graphql::<FetchMangaBySourcePath>(var).await?;
-
-    Ok(data.manga_by_source_path)
+    Ok(
+        post_graphql::<FetchMangaBySourcePath>(fetch_manga_by_source_path::Variables {
+            source_id: Some(source_id),
+            path: Some(path),
+        })
+        .await?
+        .manga_by_source_path,
+    )
 }
 
 pub async fn fetch_manga_detail(
     id: i64,
     refresh: bool,
 ) -> Result<fetch_manga_detail::FetchMangaDetailManga, Box<dyn Error>> {
-    let var = fetch_manga_detail::Variables {
-        id: Some(id),
-        refresh: Some(refresh),
-    };
-    let data = post_graphql::<FetchMangaDetail>(var).await?;
-
-    Ok(data.manga)
+    Ok(
+        post_graphql::<FetchMangaDetail>(fetch_manga_detail::Variables {
+            id: Some(id),
+            refresh: Some(refresh),
+        })
+        .await?
+        .manga,
+    )
 }
 
 pub async fn fetch_chapter(
     chapter_id: i64,
 ) -> Result<fetch_chapter::FetchChapterChapter, Box<dyn Error>> {
-    let var = fetch_chapter::Variables {
+    Ok(post_graphql::<FetchChapter>(fetch_chapter::Variables {
         chapter_id: Some(chapter_id),
-    };
-    let data = post_graphql::<FetchChapter>(var).await?;
-
-    Ok(data.chapter)
+    })
+    .await?
+    .chapter)
 }
 
 pub async fn add_to_library(manga_id: i64, category_ids: Vec<i64>) -> Result<(), Box<dyn Error>> {
-    let var = add_to_library::Variables {
+    send::<AddToLibrary>(add_to_library::Variables {
         manga_id: Some(manga_id),
-        category_ids: Some(category_ids.iter().map(|id| Some(*id)).collect()),
-    };
-    let _ = post_graphql::<AddToLibrary>(var).await?;
-
-    Ok(())
+        category_ids: id_list(&category_ids),
+    })
+    .await
 }
 
 pub async fn delete_from_library(manga_id: i64) -> Result<(), Box<dyn Error>> {
-    let var = delete_from_library::Variables {
+    send::<DeleteFromLibrary>(delete_from_library::Variables {
         manga_id: Some(manga_id),
-    };
-    let _ = post_graphql::<DeleteFromLibrary>(var).await?;
-
-    Ok(())
+    })
+    .await
 }
 
 pub async fn fetch_category_detail(
     id: i64,
 ) -> Result<fetch_category_detail::FetchCategoryDetailGetCategory, Box<dyn Error>> {
-    let var = fetch_category_detail::Variables { id: Some(id) };
-    let data = post_graphql::<FetchCategoryDetail>(var).await?;
-
-    Ok(data.get_category)
+    Ok(
+        post_graphql::<FetchCategoryDetail>(fetch_category_detail::Variables { id: Some(id) })
+            .await?
+            .get_category,
+    )
 }
 
-pub async fn fetch_categories(
-) -> Result<Vec<fetch_categories::FetchCategoriesGetCategories>, Box<dyn Error>> {
-    let var = fetch_categories::Variables {};
-    let data = post_graphql::<FetchCategories>(var).await?;
-
-    Ok(data.get_categories)
+pub async fn fetch_categories()
+-> Result<Vec<fetch_categories::FetchCategoriesGetCategories>, Box<dyn Error>> {
+    Ok(
+        post_graphql::<FetchCategories>(fetch_categories::Variables {})
+            .await?
+            .get_categories,
+    )
 }
 
 pub async fn create_category(name: &str) -> Result<(), Box<dyn Error>> {
-    let var = create_category::Variables {
+    send::<CreateCategory>(create_category::Variables {
         name: Some(name.to_string()),
-    };
-    let _ = post_graphql::<CreateCategory>(var).await?;
-
-    Ok(())
+    })
+    .await
 }
 
 pub async fn update_category(id: i64, name: &str) -> Result<(), Box<dyn Error>> {
-    let var = update_category::Variables {
+    send::<UpdateCategory>(update_category::Variables {
         id: Some(id),
         name: Some(name.to_string()),
-    };
-    let _ = post_graphql::<UpdateCategory>(var).await?;
-
-    Ok(())
+    })
+    .await
 }
 
 pub async fn delete_category(id: i64) -> Result<(), Box<dyn Error>> {
-    let var = delete_category::Variables { id: Some(id) };
-    let _ = post_graphql::<DeleteCategory>(var).await?;
-
-    Ok(())
+    send::<DeleteCategory>(delete_category::Variables { id: Some(id) }).await
 }
 
 pub async fn update_page_read_at(
@@ -299,47 +289,59 @@ pub async fn update_page_read_at(
     page: i64,
     is_complete: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let var = update_page_read_at::Variables {
+    send::<UpdatePageReadAt>(update_page_read_at::Variables {
         chapter_id: Some(chapter_id),
         page: Some(page),
         is_complete: Some(is_complete),
-    };
-    let _ = post_graphql::<UpdatePageReadAt>(var).await?;
-
-    Ok(())
+    })
+    .await
 }
 
 pub async fn fetch_recent_updates(
     cursor: Option<String>,
 ) -> Result<fetch_recent_updates::FetchRecentUpdatesRecentUpdates, Box<dyn Error>> {
-    let var = fetch_recent_updates::Variables {
-        first: Some(20),
-        cursor,
-    };
-    let data = post_graphql::<FetchRecentUpdates>(var).await?;
-    Ok(data.recent_updates)
+    Ok(
+        post_graphql::<FetchRecentUpdates>(fetch_recent_updates::Variables {
+            first: Some(20),
+            cursor,
+        })
+        .await?
+        .recent_updates,
+    )
 }
 
 pub async fn subscribe_recent_updates() -> Result<(), Box<dyn Error>> {
     use futures::StreamExt;
-    use graphql_ws_client::{graphql::StreamingOperation, Client};
-    use serde::Serialize;
+    use graphql_ws_client::{Client, graphql::StreamingOperation};
     use web_sys::{Notification, NotificationOptions};
 
-    #[derive(Serialize)]
-    struct Payload {
-        token: String,
-    }
-
-    let (ws, wsio) =
-        ws_stream_wasm::WsMeta::connect(graphql_ws_host(), Some(vec!["graphql-transport-ws"]))
-            .await?;
-    let connection = graphql_ws_client::ws_stream_wasm::Connection::new((ws, wsio)).await;
-    let (client, _): (Client, graphql_ws_client::ConnectionActor) = Client::build(connection).await?;
-
-    let op: StreamingOperation<SubscribeChapterUpdates> =
-        StreamingOperation::new(subscribe_chapter_updates::Variables {});
-    let mut stream = client.subscribe(op).await?;
+    let token = local_storage()
+        .get("token")
+        .map_err(|error| format!("Cannot read sign-in token: {error:?}"))?
+        .unwrap_or_default();
+    let connect = async {
+        let socket =
+            ws_stream_wasm::WsMeta::connect(graphql_ws_host(), Some(vec!["graphql-transport-ws"]))
+                .await?;
+        let connection = graphql_ws_client::ws_stream_wasm::Connection::new(socket).await;
+        // The server rejects connections without the sign-in token. The
+        // stream drives the connection, so the socket lives as long as it
+        // does, and keep alive pings end it when the connection silently
+        // drops.
+        Ok::<_, Box<dyn Error>>(
+            Client::build(connection)
+                .payload(serde_json::json!({ "token": token }))?
+                .keep_alive_interval(std::time::Duration::from_secs(15))
+                .subscribe(StreamingOperation::<SubscribeChapterUpdates>::new(
+                    subscribe_chapter_updates::Variables {},
+                ))
+                .await?,
+        )
+    };
+    let mut stream = match select(Box::pin(connect), Box::pin(TimeoutFuture::new(10_000))).await {
+        Either::Left((result, _)) => result?,
+        Either::Right(_) => return Err("connection timed out".into()),
+    };
 
     let mut updates = HashMap::<String, Vec<String>>::new();
     loop {
@@ -347,15 +349,26 @@ pub async fn subscribe_recent_updates() -> Result<(), Box<dyn Error>> {
         match selected {
             Either::Left((val, timeout)) => {
                 drop(timeout);
-                if let Some(Ok(item)) = val {
-                    if let Some(data) = item.data.map(|data| data.recent_updates_subscription) {
-                        updates
-                            .entry(data.manga_title.clone())
-                            .and_modify(|chapters| chapters.push(data.chapter_title.clone()))
-                            .or_insert(vec![data.chapter_title.clone()]);
-                    }
-                } else {
-                    break;
+                // Every way the stream ends is an error, so the caller logs
+                // why before reconnecting.
+                let item = match val {
+                    Some(Ok(item)) => item,
+                    Some(Err(error)) => return Err(error.into()),
+                    None => return Err("disconnected".into()),
+                };
+                if let Some(errors) = item.errors {
+                    return Err(errors
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                        .into());
+                }
+                if let Some(data) = item.data.map(|data| data.recent_updates_subscription) {
+                    updates
+                        .entry(data.manga_title.clone())
+                        .and_modify(|chapters| chapters.push(data.chapter_title.clone()))
+                        .or_insert(vec![data.chapter_title.clone()]);
                 }
             }
             Either::Right((_, _)) => {
@@ -369,91 +382,92 @@ pub async fn subscribe_recent_updates() -> Result<(), Box<dyn Error>> {
                         opts.set_body("no chapter updates");
                     }
 
-                    let _ = Notification::new_with_options(manga_title, &opts).unwrap_throw();
+                    // Throws where pages cannot construct notifications,
+                    // such as Chrome on Android.
+                    if let Err(error) = Notification::new_with_options(manga_title, &opts) {
+                        warn!("cannot show notification: {error:?}");
+                    }
                 }
                 updates.clear();
             }
         }
     }
-
-
-    debug!("subscribe_recent_updates");
-    Ok(())
 }
 
 pub async fn fetch_histories(
     cursor: Option<String>,
 ) -> Result<fetch_histories::FetchHistoriesRecentChapters, Box<dyn Error>> {
-    let var = fetch_histories::Variables {
+    Ok(post_graphql::<FetchHistories>(fetch_histories::Variables {
         first: Some(20),
         cursor,
-    };
-    let data = post_graphql::<FetchHistories>(var).await?;
-    Ok(data.recent_chapters)
+    })
+    .await?
+    .recent_chapters)
 }
 
-pub async fn fetch_sources(
-) -> Result<std::vec::Vec<fetch_sources::FetchSourcesInstalledSources>, Box<dyn Error>> {
-    let var = fetch_sources::Variables {};
-    let data = post_graphql::<FetchSources>(var).await?;
-    Ok(data.installed_sources)
+pub async fn fetch_sources()
+-> Result<std::vec::Vec<fetch_sources::FetchSourcesInstalledSources>, Box<dyn Error>> {
+    Ok(post_graphql::<FetchSources>(fetch_sources::Variables {})
+        .await?
+        .installed_sources)
 }
 
 pub async fn fetch_all_sources() -> Result<fetch_all_sources::ResponseData, Box<dyn Error>> {
-    let var = fetch_all_sources::Variables {};
-    let data = post_graphql::<FetchAllSources>(var).await?;
-    Ok(data)
+    post_graphql::<FetchAllSources>(fetch_all_sources::Variables {}).await
 }
 
 pub async fn fetch_source(
     source_id: i64,
 ) -> Result<fetch_source_detail::FetchSourceDetailSource, Box<dyn Error>> {
-    let var = fetch_source_detail::Variables {
-        source_id: Some(source_id),
-    };
-    let data = post_graphql::<FetchSourceDetail>(var).await?;
-    Ok(data.source)
+    Ok(
+        post_graphql::<FetchSourceDetail>(fetch_source_detail::Variables {
+            source_id: Some(source_id),
+        })
+        .await?
+        .source,
+    )
 }
 
 pub async fn set_preferences(source_id: i64, preferences: InputList) -> Result<(), Box<dyn Error>> {
-    let var = set_preferences::Variables {
+    send::<SetPreferences>(set_preferences::Variables {
         source_id,
         preferences,
-    };
-    let _ = post_graphql::<SetPreferences>(var).await?;
-    Ok(())
+    })
+    .await
 }
 
 pub async fn install_source(source_id: i64) -> Result<i64, Box<dyn Error>> {
-    let var = install_source::Variables {
+    Ok(post_graphql::<InstallSource>(install_source::Variables {
         source_id: Some(source_id),
-    };
-    let data = post_graphql::<InstallSource>(var).await?;
-    Ok(data.install_source)
+    })
+    .await?
+    .install_source)
 }
 
 pub async fn update_source(source_id: i64) -> Result<i64, Box<dyn Error>> {
-    let var = update_source::Variables {
+    Ok(post_graphql::<UpdateSource>(update_source::Variables {
         source_id: Some(source_id),
-    };
-    let data = post_graphql::<UpdateSource>(var).await?;
-    Ok(data.update_source)
+    })
+    .await?
+    .update_source)
 }
 
 pub async fn uninstall_source(source_id: i64) -> Result<i64, Box<dyn Error>> {
-    let var = uninstall_source::Variables {
-        source_id: Some(source_id),
-    };
-    let data = post_graphql::<UninstallSource>(var).await?;
-    Ok(data.uninstall_source)
+    Ok(
+        post_graphql::<UninstallSource>(uninstall_source::Variables {
+            source_id: Some(source_id),
+        })
+        .await?
+        .uninstall_source,
+    )
 }
 
 pub async fn user_login(username: String, password: String) -> Result<String, Box<dyn Error>> {
-    let var = user_login::Variables {
+    Ok(post_graphql::<UserLogin>(user_login::Variables {
         login: user_login::LoginInput { username, password },
-    };
-    let data = post_graphql::<UserLogin>(var).await?;
-    Ok(data.login)
+    })
+    .await?
+    .login)
 }
 
 pub async fn fetch_users() -> Result<
@@ -469,9 +483,7 @@ pub async fn fetch_users() -> Result<
 }
 
 pub async fn fetch_me() -> Result<fetch_me::FetchMeMe, Box<dyn Error>> {
-    let var = fetch_me::Variables {};
-    let data = post_graphql::<FetchMe>(var).await?;
-    Ok(data.me)
+    Ok(post_graphql::<FetchMe>(fetch_me::Variables {}).await?.me)
 }
 
 pub async fn user_register(
@@ -479,32 +491,28 @@ pub async fn user_register(
     password: String,
     is_admin: bool,
 ) -> Result<(), Box<dyn Error>> {
-    let var = user_register::Variables {
+    send::<UserRegister>(user_register::Variables {
         login: user_register::LoginInput { username, password },
         is_admin,
-    };
-    let _ = post_graphql::<UserRegister>(var).await?;
-    Ok(())
+    })
+    .await
 }
 
 pub async fn delete_user(user_id: i64) -> Result<(), Box<dyn Error>> {
-    let var = delete_user::Variables { user_id };
-    let _ = post_graphql::<DeleteUser>(var).await?;
-    Ok(())
+    send::<DeleteUser>(delete_user::Variables { user_id }).await
 }
 
 pub async fn change_password(
     old_password: String,
     new_password: String,
 ) -> Result<(), Box<dyn Error>> {
-    let var = change_user_password::Variables {
+    send::<ChangeUserPassword>(change_user_password::Variables {
         input: change_user_password::ChangePasswordInput {
             old_password,
             new_password,
         },
-    };
-    let _ = post_graphql::<ChangeUserPassword>(var).await?;
-    Ok(())
+    })
+    .await
 }
 
 pub async fn update_profile(
@@ -512,82 +520,72 @@ pub async fn update_profile(
     pushover_user_key: Option<String>,
     gotify_token: Option<String>,
 ) -> Result<(), Box<dyn Error>> {
-    let var = update_profile::Variables {
+    send::<UpdateProfile>(update_profile::Variables {
         input: update_profile::ProfileInput {
             telegram_chat_id,
             pushover_user_key,
             gotify_token,
         },
-    };
-    let _ = post_graphql::<UpdateProfile>(var).await?;
-    Ok(())
+    })
+    .await
 }
 
-pub async fn fetch_server_status(
-) -> Result<fetch_server_status::FetchServerStatusServerStatus, Box<dyn Error>> {
-    let var = fetch_server_status::Variables {};
-    let data = post_graphql::<FetchServerStatus>(var).await?;
-    Ok(data.server_status)
+pub async fn fetch_server_status()
+-> Result<fetch_server_status::FetchServerStatusServerStatus, Box<dyn Error>> {
+    Ok(
+        post_graphql::<FetchServerStatus>(fetch_server_status::Variables {})
+            .await?
+            .server_status,
+    )
 }
 
 pub async fn test_telegram(chat_id: i64) -> Result<(), Box<dyn Error>> {
-    let var = test_telegram::Variables {
+    send::<TestTelegram>(test_telegram::Variables {
         chat_id: Some(chat_id),
-    };
-    let _ = post_graphql::<TestTelegram>(var).await?;
-    Ok(())
+    })
+    .await
 }
 
 pub async fn test_pushover(user_key: &str) -> Result<(), Box<dyn Error>> {
-    let var = test_pushover::Variables {
+    send::<TestPushover>(test_pushover::Variables {
         user_key: Some(user_key.to_string()),
-    };
-    let _ = post_graphql::<TestPushover>(var).await?;
-    Ok(())
+    })
+    .await
 }
 
 pub async fn test_gotify(token: &str) -> Result<(), Box<dyn Error>> {
-    let var = test_gotify::Variables {
+    send::<TestGotify>(test_gotify::Variables {
         token: Some(token.to_string()),
-    };
-    let _ = post_graphql::<TestGotify>(var).await?;
-    Ok(())
+    })
+    .await
 }
 
 pub async fn mark_chapter_as_read(chapter_ids: &[i64]) -> Result<(), Box<dyn Error>> {
-    let var = mark_chapter_as_read::Variables {
-        chapter_ids: Some(chapter_ids.iter().map(|id| Some(*id)).collect()),
-    };
-
-    let _ = post_graphql::<MarkChapterAsRead>(var).await?;
-    Ok(())
+    send::<MarkChapterAsRead>(mark_chapter_as_read::Variables {
+        chapter_ids: id_list(chapter_ids),
+    })
+    .await
 }
 
 pub async fn mark_chapter_as_unread(chapter_ids: &[i64]) -> Result<(), Box<dyn Error>> {
-    let var = mark_chapter_as_unread::Variables {
-        chapter_ids: Some(chapter_ids.iter().map(|id| Some(*id)).collect()),
-    };
-
-    let _ = post_graphql::<MarkChapterAsUnread>(var).await?;
-    Ok(())
+    send::<MarkChapterAsUnread>(mark_chapter_as_unread::Variables {
+        chapter_ids: id_list(chapter_ids),
+    })
+    .await
 }
 
 pub async fn download_chapters(chapter_ids: &[i64]) -> Result<(), Box<dyn Error>> {
-    let var = download_chapters::Variables {
-        ids: Some(chapter_ids.iter().map(|id| Some(*id)).collect()),
-    };
-
-    let _ = post_graphql::<DownloadChapters>(var).await?;
-    Ok(())
+    send::<DownloadChapters>(download_chapters::Variables {
+        ids: id_list(chapter_ids),
+    })
+    .await
 }
 
 pub async fn remove_downloaded_chapters(chapter_ids: &[i64]) -> Result<(), Box<dyn Error>> {
-    let var = remove_downloaded_chapters::Variables {
-        ids: Some(chapter_ids.iter().map(|id| Some(*id)).collect()),
-    };
-
-    let _ = post_graphql::<RemoveDownloadedChapters>(var).await?;
-    Ok(())
+    send::<RemoveDownloadedChapters>(remove_downloaded_chapters::Variables {
+        ids: id_list(chapter_ids),
+    })
+    .await
 }
 
 /// Own the connection and its actor in the subscription future. Dropping it on
@@ -698,55 +696,43 @@ fn download_queue_debug_enabled() -> bool {
             == Some("true")
 }
 
-pub async fn fetch_downloaded_chapters(
-    cursor: Option<String>,
-) -> Result<fetch_downloaded_chapters::FetchDownloadedChaptersGetDownloadedChapters, Box<dyn Error>>
-{
-    let var = fetch_downloaded_chapters::Variables {
-        first: Some(20),
-        cursor,
-    };
-    let data = post_graphql::<FetchDownloadedChapters>(var).await?;
-    Ok(data.get_downloaded_chapters)
-}
-
 pub async fn move_chapter_in_queue(chapter_id: i64, up: bool) -> Result<(), Box<dyn Error>> {
-    let var = move_chapter_in_queue::Variables { id: chapter_id, up };
-    let _ = post_graphql::<MoveChapterInQueue>(var).await?;
-    Ok(())
+    send::<MoveChapterInQueue>(move_chapter_in_queue::Variables { id: chapter_id, up }).await
 }
 
 pub async fn remove_chapter_from_queue(ids: &[i64]) -> Result<(), Box<dyn Error>> {
-    let var = remove_chapter_from_queue::Variables {
-        ids: Some(ids.iter().map(|id| Some(*id)).collect()),
-    };
-    let _ = post_graphql::<RemoveChapterFromQueue>(var).await?;
-    Ok(())
+    send::<RemoveChapterFromQueue>(remove_chapter_from_queue::Variables { ids: id_list(ids) }).await
 }
 
 pub async fn pause_download() -> Result<bool, Box<dyn Error>> {
-    let var = pause_download::Variables {};
-    let data = post_graphql::<PauseDownload>(var).await?;
-    Ok(data.pause_download)
+    Ok(post_graphql::<PauseDownload>(pause_download::Variables {})
+        .await?
+        .pause_download)
 }
 
 pub async fn resume_download() -> Result<bool, Box<dyn Error>> {
-    let var = resume_download::Variables {};
-    let data = post_graphql::<ResumeDownload>(var).await?;
-    Ok(data.resume_download)
+    Ok(
+        post_graphql::<ResumeDownload>(resume_download::Variables {})
+            .await?
+            .resume_download,
+    )
 }
 
 pub async fn download_status() -> Result<bool, Box<dyn Error>> {
-    let var = download_status::Variables {};
-    let data = post_graphql::<DownloadStatus>(var).await?;
-    Ok(data.download_status)
+    Ok(
+        post_graphql::<DownloadStatus>(download_status::Variables {})
+            .await?
+            .download_status,
+    )
 }
 
-pub async fn myanimelist_login_start(
-) -> Result<myanimelist_login_start::MyanimelistLoginStartMyanimelistLoginStart, Box<dyn Error>> {
-    let var = myanimelist_login_start::Variables {};
-    let data = post_graphql::<MyanimelistLoginStart>(var).await?;
-    Ok(data.myanimelist_login_start)
+pub async fn myanimelist_login_start()
+-> Result<myanimelist_login_start::MyanimelistLoginStartMyanimelistLoginStart, Box<dyn Error>> {
+    Ok(
+        post_graphql::<MyanimelistLoginStart>(myanimelist_login_start::Variables {})
+            .await?
+            .myanimelist_login_start,
+    )
 }
 
 pub async fn myanimelist_login_end(
@@ -755,43 +741,41 @@ pub async fn myanimelist_login_end(
     csrf_state: String,
     pkce_code_verifier: String,
 ) -> Result<(), Box<dyn Error>> {
-    let var = myanimelist_login_end::Variables {
+    send::<MyanimelistLoginEnd>(myanimelist_login_end::Variables {
         code,
         state,
         csrf_state,
         pkce_code_verifier,
-    };
-    let _ = post_graphql::<MyanimelistLoginEnd>(var).await?;
-    Ok(())
+    })
+    .await
 }
 
 pub async fn tracker_logout(tracker: String) -> Result<(), Box<dyn Error>> {
-    let var = tracker_logout::Variables { tracker };
-    let _ = post_graphql::<TrackerLogout>(var).await?;
-    Ok(())
+    send::<TrackerLogout>(tracker_logout::Variables { tracker }).await
 }
 
-pub async fn anilist_login_start(
-) -> Result<anilist_login_start::AnilistLoginStartAnilistLoginStart, Box<dyn Error>> {
-    let var = anilist_login_start::Variables {};
-    let data = post_graphql::<AnilistLoginStart>(var).await?;
-    Ok(data.anilist_login_start)
+pub async fn anilist_login_start()
+-> Result<anilist_login_start::AnilistLoginStartAnilistLoginStart, Box<dyn Error>> {
+    Ok(
+        post_graphql::<AnilistLoginStart>(anilist_login_start::Variables {})
+            .await?
+            .anilist_login_start,
+    )
 }
 
 pub async fn anilist_login_end(code: String) -> Result<(), Box<dyn Error>> {
-    let var = anilist_login_end::Variables { code };
-    let _ = post_graphql::<AnilistLoginEnd>(var).await?;
-    Ok(())
+    send::<AnilistLoginEnd>(anilist_login_end::Variables { code }).await
 }
 
 pub async fn search_tracker_manga(
     tracker: String,
     title: String,
 ) -> Result<Vec<search_tracker_manga::SearchTrackerMangaSearchTrackerManga>, Box<dyn Error>> {
-    let var = search_tracker_manga::Variables { tracker, title };
-    let data = post_graphql::<SearchTrackerManga>(var).await?;
-
-    Ok(data.search_tracker_manga)
+    Ok(
+        post_graphql::<SearchTrackerManga>(search_tracker_manga::Variables { tracker, title })
+            .await?
+            .search_tracker_manga,
+    )
 }
 
 pub async fn track_manga(
@@ -799,21 +783,16 @@ pub async fn track_manga(
     tracker: String,
     tracker_manga_id: String,
 ) -> Result<(), Box<dyn Error>> {
-    let var = track_manga::Variables {
+    send::<TrackManga>(track_manga::Variables {
         manga_id,
         tracker,
         tracker_manga_id,
-    };
-    let _ = post_graphql::<TrackManga>(var).await?;
-
-    Ok(())
+    })
+    .await
 }
 
 pub async fn untrack_manga(manga_id: i64, tracker: String) -> Result<(), Box<dyn Error>> {
-    let var = untrack_manga::Variables { manga_id, tracker };
-    let _ = post_graphql::<UntrackManga>(var).await?;
-
-    Ok(())
+    send::<UntrackManga>(untrack_manga::Variables { manga_id, tracker }).await
 }
 
 pub async fn fetch_manga_tracker_status(
@@ -822,10 +801,11 @@ pub async fn fetch_manga_tracker_status(
     Vec<fetch_manga_tracker_status::FetchMangaTrackerStatusMangaTrackerStatus>,
     Box<dyn Error>,
 > {
-    let var = fetch_manga_tracker_status::Variables { manga_id };
-    let data = post_graphql::<FetchMangaTrackerStatus>(var).await?;
-
-    Ok(data.manga_tracker_status)
+    Ok(
+        post_graphql::<FetchMangaTrackerStatus>(fetch_manga_tracker_status::Variables { manga_id })
+            .await?
+            .manga_tracker_status,
+    )
 }
 
 pub async fn update_tracker_status(
@@ -837,7 +817,7 @@ pub async fn update_tracker_status(
     start_date: Option<String>,
     finish_date: Option<String>,
 ) -> Result<(), Box<dyn Error>> {
-    let var = update_tracker_status::Variables {
+    send::<UpdateTrackerStatus>(update_tracker_status::Variables {
         tracker,
         tracker_manga_id,
         status: update_tracker_status::TrackerStatusInput {
@@ -847,17 +827,12 @@ pub async fn update_tracker_status(
             start_date,
             finish_date,
         },
-    };
-    let _ = post_graphql::<UpdateTrackerStatus>(var).await?;
-
-    Ok(())
+    })
+    .await
 }
 
 pub async fn refresh_chapters(manga_id: Option<i64>, wait: bool) -> Result<(), Box<dyn Error>> {
-    let var = refresh_chapters::Variables { manga_id, wait };
-    let _ = post_graphql::<RefreshChapters>(var).await?;
-
-    Ok(())
+    send::<RefreshChapters>(refresh_chapters::Variables { manga_id, wait }).await
 }
 
 /// Migrate a library manga to another source: the server moves the library
@@ -869,12 +844,11 @@ pub async fn migrate_manga(
     to_source_id: i64,
     to_path: String,
 ) -> Result<i64, Box<dyn Error>> {
-    let var = migrate_manga::Variables {
+    Ok(post_graphql::<MigrateManga>(migrate_manga::Variables {
         manga_id: from_manga_id,
         to_source_id,
         to_path,
-    };
-    let data = post_graphql::<MigrateManga>(var).await?;
-
-    Ok(data.migrate_manga)
+    })
+    .await?
+    .migrate_manga)
 }

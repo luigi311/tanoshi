@@ -81,11 +81,8 @@ pub fn InputListSheet(
                 button {
                     class: "uninstall-btn",
                     style: "margin-top: 0.5rem; margin-bottom: 0.5rem;",
-                    span {
-                        style: "color: var(--primary-color) !important",
-                        onclick: move |_| on_apply.call(()),
-                        "Apply"
-                    }
+                    onclick: move |_| on_apply.call(()),
+                    span { style: "color: var(--primary-color) !important", "Apply" }
                 }
             }
         }
@@ -246,10 +243,10 @@ fn InputField(
 
 #[component]
 fn CollapsibleHeader(name: String, index: usize, expanded: Signal<HashSet<usize>>) -> Element {
-    let chevron: &'static [(&'static str, bool)] = if expanded.read().contains(&index) {
-        &[(icons::S_CHEVRON_UP, true)]
+    let chevron = if expanded.read().contains(&index) {
+        icons::S_CHEVRON_UP
     } else {
-        &[(icons::S_CHEVRON_DOWN, true)]
+        icons::S_CHEVRON_DOWN
     };
     rsx! {
         div {
@@ -275,9 +272,9 @@ fn SortOption(
     onselect: EventHandler<Option<(i64, bool)>>,
 ) -> Element {
     let selected = selection.filter(|(i, _)| *i == index);
-    let arrow: &'static [(&'static str, bool)] = match selected {
-        Some((_, true)) => &[(icons::S_SORT_ASC, true)],
-        _ => &[(icons::S_SORT_DESC, true)],
+    let arrow = match selected {
+        Some((_, true)) => icons::S_SORT_ASC,
+        _ => icons::S_SORT_DESC,
     };
     rsx! {
         div { style: "margin: 0.5rem; display: flex; align-items: center;",
@@ -328,9 +325,13 @@ fn TriStateField(
 ) -> Element {
     let mut checkbox = use_signal(|| None::<HtmlInputElement>);
     let indeterminate = matches!(selected, None | Some(TriState::Ignored));
-    // `indeterminate` is only a DOM property, not an attribute.
-    use_effect(use_reactive!(|indeterminate| {
+    let checked = selected == Some(TriState::Included);
+    // `indeterminate` is only a DOM property, not an attribute. `checked` is
+    // set here too: clicking the box toggles it natively, and the attribute
+    // diff skips it when it stays false (excluded to ignored).
+    use_effect(use_reactive!(|indeterminate, checked| {
         if let Some(checkbox) = checkbox.read().as_ref() {
+            checkbox.set_checked(checked);
             checkbox.set_indeterminate(indeterminate);
         }
     }));
@@ -349,7 +350,7 @@ fn TriStateField(
                 class: "tri-state",
                 style: "margin-top: 0.25rem; margin-bottom: 0.25rem;",
                 r#type: "checkbox",
-                checked: selected == Some(TriState::Included),
+                checked,
                 onmounted: move |e| {
                     checkbox.set(e.data().as_web_event().dyn_into::<HtmlInputElement>().ok());
                 },

@@ -1,12 +1,11 @@
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
-use wasm_bindgen::UnwrapThrowExt;
 
 use crate::common::{Cover, CoverCard, Input, InputListSheet, Spinner, icons, snackbar};
 use crate::migration;
 use crate::query;
-use crate::route::Route;
-use crate::utils::{go_back, local_storage, replace_url, use_loader};
+use crate::route::{CatalogueQuery, Route};
+use crate::utils::{detach_report, go_back, load_json, replace_url, save_json};
 
 pub const STORAGE_KEY: &str = "catalogue";
 
@@ -43,38 +42,20 @@ impl Default for CatalogueState {
 }
 
 impl CatalogueState {
-    fn load() -> Option<Self> {
-        local_storage()
-            .get(STORAGE_KEY)
-            .unwrap_throw()
-            .and_then(|state| serde_json::from_str(&state).ok())
-    }
-
-    fn save(&self) {
-        let state = serde_json::to_string(self).unwrap_throw();
-        local_storage().set(STORAGE_KEY, &state).unwrap_throw();
-    }
-
+    /// A search keeps `latest`, so cancelling it goes back to Latest, but
+    /// its URL is the search's, matching what `fetch_page` fetches.
     fn url(&self) -> String {
-        if self.latest {
+        if self.latest && self.keyword.is_none() {
             return format!("/catalogue/{}/latest", self.source_id);
         }
-        match &self.keyword {
-            Some(query) => format!(
-                "/catalogue/{}?query={}",
-                self.source_id,
-                urlencoding::encode(query)
-            ),
-            None => format!("/catalogue/{}", self.source_id),
-        }
+        Route::catalogue(self.source_id, self.keyword.clone()).to_string()
     }
 }
 
 /// `/catalogue/:source_id`, popular manga or a search.
 #[component]
-pub fn Catalogue(source_id: i64, query: Option<String>, keyword: Option<String>) -> Element {
-    // `keyword` is the name older links used for `query`.
-    let query = query.or(keyword);
+pub fn Catalogue(source_id: i64, query: CatalogueQuery) -> Element {
+    let query = query.0;
     rsx! {
         CataloguePage { key: "{source_id}-{query:?}", source_id, latest: false, query }
     }
@@ -151,7 +132,6 @@ async fn fetch_page(state: &CatalogueState) -> Result<(String, Vec<Cover>), Stri
 
 #[component]
 fn CataloguePage(source_id: i64, latest: bool, query: Option<String>) -> Element {
-    let loader = use_loader();
     // Consumed once, so a later visit doesn't restore it. Cancel and a
     // finished migration clear it too.
     let mut migration_state = use_signal(|| {
@@ -162,7 +142,7 @@ fn CataloguePage(source_id: i64, latest: bool, query: Option<String>) -> Element
         ms
     });
     let mut state = use_signal(|| {
-        let mut state = CatalogueState::load().unwrap_or_default();
+        let mut state = load_json::<CatalogueState>(STORAGE_KEY).unwrap_or_default();
         // Don't flash another source's results, and don't let a cached grid
         // shadow the migration's prefilled search.
         if state.source_id != source_id || migration_state.peek().is_some() {
@@ -175,10 +155,21 @@ fn CataloguePage(source_id: i64, latest: bool, query: Option<String>) -> Element
                 ..Default::default()
             };
         }
+        let (cached_url, cached_latest) = (state.url(), state.latest);
         state.source_id = source_id;
         state.is_search = query.is_some();
         state.keyword = query.clone();
         state.latest = latest;
+        if state.url() != cached_url {
+            // Results cached for another search or mode of this source.
+            state.cover_list.clear();
+            state.page = 1;
+            state.is_filter = false;
+        } else if query.is_some() {
+            // The same search, back from a manga: its URL does not say
+            // whether it started from Latest, which Cancel returns to.
+            state.latest = cached_latest;
+        }
         state
     });
     let mut filters = use_signal(|| state.peek().filters.clone());
@@ -186,11 +177,12 @@ fn CataloguePage(source_id: i64, latest: bool, query: Option<String>) -> Element
     let mut search_text = use_signal(|| query.clone().unwrap_or_default());
     let mut pending_migration = use_signal(|| None::<Cover>);
 
-    let fetch_mangas = move || {
+    // Fetches the page `state` is on, replacing the results on the first page.
+    let mut fetch_mangas = use_action(move || {
         let mut snapshot = state.peek().clone();
         snapshot.filters = filters.peek().clone();
         replace_url(&snapshot.url());
-        loader.load(async move {
+        async move {
             match fetch_page(&snapshot).await {
                 Ok((source_name, covers)) => {
                     let mut state = state.write();
@@ -205,9 +197,10 @@ fn CataloguePage(source_id: i64, latest: bool, query: Option<String>) -> Element
             }
             let mut state = state.peek().clone();
             state.filters = filters.peek().clone();
-            state.save();
-        });
-    };
+            save_json(STORAGE_KEY, &state);
+            dioxus::Ok(())
+        }
+    });
     // Start a new search or browse from the first page.
     let mut restart = move |update: &dyn Fn(&mut CatalogueState)| {
         {
@@ -216,43 +209,37 @@ fn CataloguePage(source_id: i64, latest: bool, query: Option<String>) -> Element
             state.page = 1;
             update(&mut state);
         }
-        fetch_mangas();
+        fetch_mangas.call();
     };
     use_hook(move || {
         if state.peek().cover_list.is_empty() {
-            fetch_mangas();
+            fetch_mangas.call();
         } else {
             replace_url(&state.peek().url());
         }
     });
 
-    let fetch_filters = move || {
-        loader.load(async move {
-            match query::fetch_source_filters(source_id).await {
-                Ok(data) => filters.set(data.source.filters),
-                Err(e) => snackbar::show(format!("Fetch manga from source failed: {e}")),
-            }
-        })
-    };
+    let mut fetch_filters = use_action(move || async move {
+        match query::fetch_source_filters(source_id).await {
+            Ok(data) => filters.set(data.source.filters),
+            Err(e) => snackbar::show(format!("Fetch manga from source failed: {e}")),
+        }
+        dioxus::Ok(())
+    });
 
-    let migrate_to = move |to_cover: Cover| {
-        let Some(ms) = migration_state() else {
-            return;
-        };
-        loader.load(async move {
-            // By source path: browsed manga may not be in the database yet,
-            // so their id can be 0.
-            match query::migrate_manga(ms.from_manga_id, source_id, to_cover.path).await {
-                Ok(manga_id) => {
-                    snackbar::show("Migration complete".to_string());
-                    migration::clear();
-                    migration_state.set(None);
-                    navigator().push(Route::Manga { manga_id });
-                }
-                Err(e) => snackbar::show(format!("Migration failed: {e}")),
-            }
-        });
-    };
+    let mut migrate = use_action(move |from_manga_id: i64, to_cover: Cover| async move {
+        // By source path: browsed manga may not be in the database yet, so
+        // their id can be 0.
+        let write = query::migrate_manga(from_manga_id, source_id, to_cover.path);
+        if let Some(manga_id) = detach_report(write, "Migration failed").await {
+            snackbar::show("Migration complete".to_string());
+            migration::clear();
+            migration_state.set(None);
+            navigator().push(Route::Manga { manga_id });
+        }
+        dioxus::Ok(())
+    });
+    let loading = fetch_mangas.pending() || fetch_filters.pending() || migrate.pending();
 
     let is_search = state.read().is_search;
     let from_title = migration_state
@@ -313,7 +300,7 @@ fn CataloguePage(source_id: i64, latest: bool, query: Option<String>) -> Element
                             style: "margin-left: 0.5rem",
                             onclick: move |_| {
                                 if filters.peek().is_empty() {
-                                    fetch_filters();
+                                    fetch_filters.call();
                                 }
                                 show_filters.set(true);
                             },
@@ -355,13 +342,13 @@ fn CataloguePage(source_id: i64, latest: bool, query: Option<String>) -> Element
                     }
                 }
                 div { class: "load-more-btn",
-                    if loader.is_loading() {
+                    if loading {
                         Spinner {}
                     } else {
                         button {
                             onclick: move |_| {
                                 state.write().page += 1;
-                                fetch_mangas();
+                                fetch_mangas.call();
                             },
                             "Load More"
                         }
@@ -375,7 +362,9 @@ fn CataloguePage(source_id: i64, latest: bool, query: Option<String>) -> Element
                     on_cancel: move |_| pending_migration.set(None),
                     on_confirm: move |cover| {
                         pending_migration.set(None);
-                        migrate_to(cover);
+                        if let Some(ms) = migration_state() {
+                            migrate.call(ms.from_manga_id, cover);
+                        }
                     },
                 }
             }
@@ -386,6 +375,7 @@ fn CataloguePage(source_id: i64, latest: bool, query: Option<String>) -> Element
                     show_filters.set(false);
                     restart(&|state| {
                         state.keyword = None;
+                        state.latest = false;
                         state.is_filter = true;
                     });
                 },

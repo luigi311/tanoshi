@@ -16,41 +16,37 @@ struct CategoryChoice {
 pub fn SelectCategoryModal(on_select: EventHandler<Vec<i64>>, on_close: EventHandler) -> Element {
     let mut show = use_signal(|| false);
     let mut categories = use_signal(Vec::<CategoryChoice>::new);
-    use_hook(|| {
-        spawn(async move {
-            match query::fetch_categories().await {
-                Ok(res) if res.len() == 1 => on_select.call(vec![]),
-                Ok(res) => {
-                    categories.set(
-                        res.into_iter()
-                            .filter_map(|c| {
-                                Some(CategoryChoice {
-                                    id: c.id?,
-                                    name: c.name,
-                                    selected: false,
-                                })
+    use_future(move || async move {
+        match query::fetch_categories().await {
+            Ok(res) if res.len() == 1 => on_select.call(vec![]),
+            Ok(res) => {
+                categories.set(
+                    res.into_iter()
+                        .filter_map(|c| {
+                            Some(CategoryChoice {
+                                id: c.id?,
+                                name: c.name,
+                                selected: false,
                             })
-                            .collect(),
-                    );
-                    show.set(true);
-                }
-                Err(e) => snackbar::show(format!("failed to fetch categories {e}")),
+                        })
+                        .collect(),
+                );
+                show.set(true);
             }
-        })
-    });
-    // Dismissed with the backdrop.
-    let mut was_shown = use_hook(|| CopyValue::new(false));
-    use_effect(move || {
-        if show() {
-            was_shown.set(true);
-        } else if *was_shown.peek() {
-            on_close.call(());
+            Err(e) => {
+                snackbar::show(format!("failed to fetch categories {e}"));
+                // Never shown, so let the caller reset its state.
+                on_close.call(());
+            }
         }
     });
 
     rsx! {
         div { style: "overflow: initial !important",
-            SettingsSheet { show, style: "max-height: 80vh; min-height: 5vh;".to_string(),
+            SettingsSheet {
+                show,
+                style: "max-height: 80vh; min-height: 5vh;".to_string(),
+                on_dismiss: move |_| on_close.call(()),
                 SheetHeader { title: "Select Categories",
                     button {
                         onclick: move |_| {

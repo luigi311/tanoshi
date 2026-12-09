@@ -2,12 +2,12 @@ use dioxus::prelude::*;
 
 use crate::app::AppState;
 use crate::common::{
-    AppearanceSettingsPanel, ChapterSettings, ChapterSettingsSheet, CreateUser, LibrarySettings,
-    LibrarySettingsSheet, Profile, ReaderSettings, ReaderSettingsSheet, Spinner, icons, snackbar,
+    ChapterSettings, ChapterSettingsSheet, LibrarySettings, LibrarySettingsSheet, ReaderSettings,
+    ReaderSettingsSheet, Spinner, icons,
 };
 use crate::query;
 use crate::route::Route;
-use crate::utils::{go_back, is_tauri, use_loader};
+use crate::utils::{detach_report, go_back, is_pending, is_tauri, report};
 
 pub use crate::settings_categories::SettingsCategory;
 pub use crate::settings_download_queue::SettingsDownloadQueue;
@@ -42,6 +42,13 @@ pub fn SettingsLayout() -> Element {
     let route = use_route::<Route>();
     let mut editing = use_context_provider(|| CategoryEditing(Signal::new(false))).0;
     let is_home = route == Route::Settings {};
+    // This layout outlives the category page, so leaving it ends editing.
+    let on_category = route == Route::SettingsCategory {};
+    use_effect(use_reactive!(|on_category| {
+        if !on_category && *editing.peek() {
+            editing.set(false);
+        }
+    }));
 
     rsx! {
         div { class: if is_home { "main" }, style: "padding: 0.5rem",
@@ -97,23 +104,17 @@ struct Me {
 pub fn SettingsHome() -> Element {
     let app = use_context::<AppState>();
     let me = use_resource(|| async {
-        query::fetch_me()
-            .await
-            .map(|me| Me {
-                id: me.id,
-                username: me.username,
-                is_admin: me.is_admin,
-            })
-            .map_err(|err| snackbar::show(format!("{err}")))
-            .ok()
+        report(query::fetch_me().await, "").map(|me| Me {
+            id: me.id,
+            username: me.username,
+            is_admin: me.is_admin,
+        })
     });
     let me = me.read().clone().flatten();
     let is_admin = me.as_ref().is_some_and(|me| me.is_admin);
     let version = app
-        .server_status
-        .read()
-        .as_ref()
-        .map(|status| status.version.clone())
+        .server_status()
+        .map(|status| status.version)
         .unwrap_or_default();
 
     rsx! {
@@ -159,11 +160,6 @@ pub fn SettingsHome() -> Element {
 }
 
 #[component]
-pub fn SettingsAppearance() -> Element {
-    rsx! { AppearanceSettingsPanel {} }
-}
-
-#[component]
 pub fn SettingsChapters() -> Element {
     let settings = use_signal(|| ChapterSettings::load(0));
     let show = use_signal(|| true);
@@ -184,16 +180,6 @@ pub fn SettingsReader() -> Element {
     rsx! { ReaderSettingsSheet { settings, show, use_modal: false } }
 }
 
-#[component]
-pub fn SettingsUser() -> Element {
-    rsx! { Profile {} }
-}
-
-#[component]
-pub fn SettingsCreateUser() -> Element {
-    rsx! { CreateUser {} }
-}
-
 #[derive(Clone, PartialEq)]
 struct Source {
     id: i64,
@@ -211,71 +197,57 @@ struct Sources {
 }
 
 async fn fetch_all_sources() -> Option<Sources> {
-    match query::fetch_all_sources().await {
-        Ok(result) => Some(Sources {
-            installed: result
-                .installed_sources
-                .into_iter()
-                .map(|s| Source {
-                    id: s.id,
-                    name: s.name,
-                    version: s.version,
-                    icon: s.icon,
-                    has_update: s.has_update,
-                    installed: true,
-                })
-                .collect(),
-            available: result
-                .available_sources
-                .into_iter()
-                .map(|s| Source {
-                    id: s.id,
-                    name: s.name,
-                    version: s.version,
-                    icon: s.icon,
-                    has_update: false,
-                    installed: false,
-                })
-                .collect(),
-        }),
-        Err(err) => {
-            snackbar::show(format!("{err}"));
-            None
-        }
-    }
+    let result = report(query::fetch_all_sources().await, "")?;
+    Some(Sources {
+        installed: result
+            .installed_sources
+            .into_iter()
+            .map(|s| Source {
+                id: s.id,
+                name: s.name,
+                version: s.version,
+                icon: s.icon,
+                has_update: s.has_update,
+                installed: true,
+            })
+            .collect(),
+        available: result
+            .available_sources
+            .into_iter()
+            .map(|s| Source {
+                id: s.id,
+                name: s.name,
+                version: s.version,
+                icon: s.icon,
+                has_update: false,
+                installed: false,
+            })
+            .collect(),
+    })
 }
 
 #[component]
 pub fn SettingsSources() -> Element {
-    let loader = use_loader();
-    let mut sources = use_signal(Sources::default);
-    use_hook(move || {
-        loader.load(async move {
-            if let Some(result) = fetch_all_sources().await {
-                sources.set(result);
-            }
-        })
+    let mut sources = use_resource(fetch_all_sources);
+    let mut install = use_action(move |id: i64, update: bool| async move {
+        let installed = if update {
+            detach_report(query::update_source(id), "").await
+        } else {
+            detach_report(query::install_source(id), "").await
+        };
+        if installed.is_some() {
+            sources.restart();
+        }
+        dioxus::Ok(())
     });
-    let install = move |id: i64, update: bool| {
-        loader.load(async move {
-            let result = if update {
-                query::update_source(id).await
-            } else {
-                query::install_source(id).await
-            };
-            if let Err(err) = result {
-                snackbar::show(format!("{err}"));
-                return;
-            }
-            if let Some(result) = fetch_all_sources().await {
-                sources.set(result);
-            }
-        })
+    let (installed, available) = match &*sources.read() {
+        Some(Some(sources)) => (sources.installed.clone(), sources.available.clone()),
+        _ => Default::default(),
     };
 
     rsx! {
         div { class: "content",
-            for (title, list) in [("Installed", sources.read().installed.clone()), ("Available", sources.read().available.clone())] {
+            for (title, list) in [("Installed", installed), ("Available", available)] {
                 div {
                     h1 { "{title}" }
                     ul { class: "list group",
@@ -283,14 +255,16 @@ pub fn SettingsSources() -> Element {
                             SourceRow {
                                 key: "{source.id}",
                                 source,
-                                oninstall: move |(id, update)| install(id, update),
+                                oninstall: move |(id, update)| {
+                                    install.call(id, update);
+                                },
                             }
                         }
                     }
                 }
             }
         }
-        if loader.is_loading() {
+        if is_pending(&sources) || install.pending() {
             Spinner { fullscreen: true }
         }
     }
@@ -340,36 +314,34 @@ struct User {
 
 #[component]
 pub fn SettingsUsers() -> Element {
-    let loader = use_loader();
-    let mut me_id = use_signal(|| None::<i64>);
-    let mut users = use_signal(Vec::<User>::new);
+    let mut users = use_resource(|| async {
+        let (me, list) = report(query::fetch_users().await, "")?;
+        let users: Vec<User> = list
+            .into_iter()
+            .map(|u| User {
+                id: u.id,
+                username: u.username,
+                is_admin: u.is_admin,
+            })
+            .collect();
+        Some((me.id, users))
+    });
     let mut confirm_delete = use_signal(|| None::<i64>);
-
-    let fetch_users = move || async move {
-        match query::fetch_users().await {
-            Ok((me, list)) => {
-                me_id.set(Some(me.id));
-                users.set(
-                    list.into_iter()
-                        .map(|u| User {
-                            id: u.id,
-                            username: u.username,
-                            is_admin: u.is_admin,
-                        })
-                        .collect(),
-                );
-            }
-            Err(err) => snackbar::show(format!("{err}")),
+    let mut delete = use_action(move |id: i64| async move {
+        if detach_report(query::delete_user(id), "").await.is_some() {
+            users.restart();
         }
+        confirm_delete.set(None);
+        dioxus::Ok(())
+    });
+    let (me_id, list) = match &*users.read() {
+        Some(Some((me_id, list))) => (Some(*me_id), list.clone()),
+        _ => (None, Vec::new()),
     };
-    use_hook(move || loader.load(fetch_users()));
-    let cog: &'static [(&'static str, bool)] = &[(icons::S_COG, true)];
-    let user_icon: &'static [(&'static str, bool)] = &[(icons::S_USER, true)];
-    let trash: &'static [(&'static str, bool)] = &[(icons::S_TRASH, true)];
 
     rsx! {
         ul { class: "list group",
-            for user in users.read().iter().cloned() {
+            for user in list {
                 li {
                     key: "{user.id}",
                     class: "list-item",
@@ -378,9 +350,9 @@ pub fn SettingsUsers() -> Element {
                         span { style: "margin: 0.5rem", "{user.username}" }
                         div { style: "display: flex; align-items: center; margin-right: 0.5rem;",
                             if user.is_admin {
-                                icons::Solid { paths: cog, class: "icon-sm" }
+                                icons::Solid { paths: icons::S_COG, class: "icon-sm" }
                             } else {
-                                icons::Solid { paths: user_icon, class: "icon-sm" }
+                                icons::Solid { paths: icons::S_USER, class: "icon-sm" }
                             }
                         }
                     }
@@ -388,30 +360,24 @@ pub fn SettingsUsers() -> Element {
                         div { style: "display: flex; align-items: center;",
                             button {
                                 onclick: move |_| {
-                                    loader.load(async move {
-                                        match query::delete_user(user.id).await {
-                                            Ok(()) => fetch_users().await,
-                                            Err(err) => snackbar::show(format!("{err}")),
-                                        }
-                                        confirm_delete.set(None);
-                                    })
+                                    delete.call(user.id);
                                 },
                                 "Confirm"
                             }
                             span { "/" }
                             button { onclick: move |_| confirm_delete.set(None), "Cancel" }
                         }
-                    } else if me_id() != Some(user.id) {
+                    } else if me_id != Some(user.id) {
                         button {
                             id: "remove-user",
                             onclick: move |_| confirm_delete.set(Some(user.id)),
-                            icons::Solid { paths: trash, class: "icon-sm" }
+                            icons::Solid { paths: icons::S_TRASH, class: "icon-sm" }
                         }
                     }
                 }
             }
         }
-        if loader.is_loading() {
+        if is_pending(&users) || delete.pending() {
             Spinner { fullscreen: true }
         }
     }

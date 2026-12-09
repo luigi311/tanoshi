@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::DownloadQueue;
 
@@ -13,11 +13,13 @@ pub struct DownloadQueueUpdate {
 }
 
 /// The download queue as plain data, ordered by priority, then date added, then
-/// chapter id. The UI renders rows keyed by chapter id, so applying a progress
-/// update only changes that row.
+/// chapter id. Rows are found by chapter id through an index, so applying a
+/// snapshot of the whole queue stays linear and a progress update is O(1).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DownloadQueueState {
     rows: Vec<DownloadQueue>,
+    /// Position of each row in `rows`, by chapter id.
+    index: HashMap<i64, usize>,
     version: Option<i64>,
 }
 
@@ -28,6 +30,20 @@ fn order(entry: &DownloadQueue) -> (i64, i64, i64) {
 impl DownloadQueueState {
     pub fn rows(&self) -> &[DownloadQueue] {
         &self.rows
+    }
+
+    /// Where the row for `chapter_id` is in [`Self::rows`].
+    pub fn position(&self, chapter_id: i64) -> Option<usize> {
+        self.index.get(&chapter_id).copied()
+    }
+
+    fn reindex(&mut self) {
+        self.index = self
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(i, row)| (row.chapter_id, i))
+            .collect();
     }
 
     /// Keep displayed rows during reconnect, but require a new initial snapshot.
@@ -59,18 +75,22 @@ impl DownloadQueueState {
             let retained: HashSet<_> = update.updates.iter().map(|e| e.chapter_id).collect();
             self.rows
                 .retain(|row| !removed.contains(&row.chapter_id) && retained.contains(&row.chapter_id));
+            self.reindex();
         } else if !removed.is_empty() {
             self.rows.retain(|row| !removed.contains(&row.chapter_id));
+            self.reindex();
         }
 
         let mut ordering_changed = false;
         for entry in update.updates {
-            match self.rows.iter_mut().find(|row| row.chapter_id == entry.chapter_id) {
-                Some(row) => {
+            match self.index.get(&entry.chapter_id) {
+                Some(&i) => {
+                    let row = &mut self.rows[i];
                     ordering_changed |= order(row) != order(&entry);
                     *row = entry;
                 }
                 None => {
+                    self.index.insert(entry.chapter_id, self.rows.len());
                     self.rows.push(entry);
                     ordering_changed = true;
                 }
@@ -78,6 +98,7 @@ impl DownloadQueueState {
         }
         if ordering_changed {
             self.rows.sort_by_key(order);
+            self.reindex();
         }
         self.version = Some(update.version);
         true
@@ -145,6 +166,8 @@ mod tests {
         )));
         assert!(state.apply(update(false, 0, 5, vec![entry(1, 1), entry(2, 0)], vec![3])));
         assert_eq!(ids(&state), [2, 1]);
+        assert_eq!(state.position(1), Some(1));
+        assert_eq!(state.position(3), None);
         // Already applied: ignored.
         assert!(state.apply(update(false, 0, 5, vec![entry(3, -1)], vec![])));
         assert_eq!(state.rows().len(), 2);

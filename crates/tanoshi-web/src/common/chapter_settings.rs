@@ -2,7 +2,7 @@ use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::common::{OptionButtons, SettingsSheet, SheetHeader};
-use crate::utils::local_storage;
+use crate::utils::{load_json, manga_key, save_json};
 
 const KEY: &str = "settings:chapter";
 
@@ -50,35 +50,16 @@ pub struct ChapterSettings {
     pub filter: Filter,
 }
 
-fn key(manga_id: i64) -> String {
-    if manga_id > 0 {
-        format!("{KEY}:{manga_id}")
-    } else {
-        KEY.to_string()
-    }
-}
-
 impl ChapterSettings {
-    fn read(key: &str) -> Option<Self> {
-        local_storage()
-            .get_item(key)
-            .ok()
-            .flatten()
-            .map(|settings| serde_json::from_str(&settings).unwrap_or_default())
-    }
-
     /// The manga's settings, or the global ones when it has none.
     pub fn load(manga_id: i64) -> Self {
-        Self::read(&key(manga_id))
-            .or_else(|| Self::read(KEY))
+        load_json(&manga_key(KEY, manga_id))
+            .or_else(|| load_json(KEY))
             .unwrap_or_default()
     }
 
     pub fn save(&self, manga_id: i64) {
-        let _ = local_storage().set_item(
-            &key(manga_id),
-            &serde_json::to_string(self).unwrap_or_default(),
-        );
+        save_json(&manga_key(KEY, manga_id), self);
     }
 }
 

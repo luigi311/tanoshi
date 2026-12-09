@@ -2,8 +2,9 @@ use std::collections::{BTreeMap, HashSet};
 
 use dioxus::prelude::*;
 
-use crate::common::{Cover, Spinner, snackbar};
+use crate::common::{Cover, Spinner};
 use crate::route::Route;
+use crate::utils::report;
 use crate::{migration, query};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -21,26 +22,23 @@ struct Library {
 }
 
 async fn fetch_library() -> Library {
-    let sources = match query::fetch_sources().await {
-        Ok(res) => res
-            .into_iter()
-            .map(|s| Source {
-                id: s.id,
-                name: s.name,
-                icon: s.icon,
-            })
-            .collect(),
-        Err(e) => {
-            snackbar::show(format!("Failed to fetch sources: {e}"));
-            Vec::new()
-        }
-    };
+    let sources = report(query::fetch_sources().await, "Failed to fetch sources")
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| Source {
+            id: s.id,
+            name: s.name,
+            icon: s.icon,
+        })
+        .collect();
     // library(categoryId: null) only returns uncategorized manga, so every
     // category has to be fetched too.
     let mut category_ids = vec![None];
-    match query::fetch_categories().await {
-        Ok(categories) => category_ids.extend(categories.iter().filter_map(|c| c.id).map(Some)),
-        Err(e) => snackbar::show(format!("Failed to fetch categories: {e}")),
+    if let Some(categories) = report(
+        query::fetch_categories().await,
+        "Failed to fetch categories",
+    ) {
+        category_ids.extend(categories.iter().filter_map(|c| c.id).map(Some));
     }
     let results = futures::future::join_all(
         category_ids
@@ -51,15 +49,10 @@ async fn fetch_library() -> Library {
     let mut grouped: BTreeMap<i64, Vec<Cover>> = BTreeMap::new();
     let mut seen = HashSet::new();
     for result in results {
-        match result {
-            Ok(covers) => {
-                for cover in covers {
-                    if seen.insert(cover.id) {
-                        grouped.entry(cover.source_id).or_default().push(cover);
-                    }
-                }
+        for cover in report(result, "Failed to fetch library").unwrap_or_default() {
+            if seen.insert(cover.id) {
+                grouped.entry(cover.source_id).or_default().push(cover);
             }
-            Err(e) => snackbar::show(format!("Failed to fetch library: {e}")),
         }
     }
     for covers in grouped.values_mut() {

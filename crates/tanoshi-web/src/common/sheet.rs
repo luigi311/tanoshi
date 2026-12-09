@@ -10,6 +10,9 @@ pub fn SettingsSheet(
     /// Extra inline style for the panel.
     #[props(default)]
     style: Option<String>,
+    /// Called when the backdrop is clicked, after `show` is cleared.
+    #[props(default)]
+    on_dismiss: Option<EventHandler>,
     children: Element,
 ) -> Element {
     // Hidden until first opened, so the slide-out animation does not play
@@ -40,7 +43,12 @@ pub fn SettingsSheet(
             if use_modal && shown {
                 div {
                     class: "reader-settings-background",
-                    onclick: move |_| show.set(false),
+                    onclick: move |_| {
+                        show.set(false);
+                        if let Some(on_dismiss) = on_dismiss {
+                            on_dismiss.call(());
+                        }
+                    },
                 }
             }
             div {

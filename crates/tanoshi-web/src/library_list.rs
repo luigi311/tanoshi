@@ -1,9 +1,9 @@
 use dioxus::prelude::*;
 
-use crate::common::{Spinner, icons, snackbar};
+use crate::common::{Spinner, icons};
 use crate::query;
 use crate::route::Route;
-use crate::utils::is_tauri;
+use crate::utils::{is_tauri, report};
 
 #[derive(Clone, PartialEq)]
 struct CategoryItem {
@@ -15,25 +15,23 @@ struct CategoryItem {
 #[component]
 pub fn LibraryList() -> Element {
     let categories = use_resource(|| async {
-        match query::fetch_categories().await {
-            Ok(res) if res.len() == 1 => {
-                navigator().replace(Route::library(None));
-                None
-            }
-            Ok(res) => Some(
-                res.into_iter()
-                    .map(|c| CategoryItem {
-                        id: c.id,
-                        name: c.name,
-                        count: c.count,
-                    })
-                    .collect::<Vec<_>>(),
-            ),
-            Err(e) => {
-                snackbar::show(format!("failed to fetch categories {e}"));
-                None
-            }
+        let res = report(
+            query::fetch_categories().await,
+            "failed to fetch categories",
+        )?;
+        if res.len() == 1 {
+            navigator().replace(Route::library(None));
+            return None;
         }
+        Some(
+            res.into_iter()
+                .map(|c| CategoryItem {
+                    id: c.id,
+                    name: c.name,
+                    count: c.count,
+                })
+                .collect::<Vec<_>>(),
+        )
     });
 
     rsx! {

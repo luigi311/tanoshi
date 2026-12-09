@@ -19,8 +19,9 @@ use crate::common::{
 };
 use crate::query;
 use crate::utils::{
-    Loader, SetNeq, body, document, format_number_title, go_back, proxied_image_url, replace_url,
-    request_animation_frame, use_loader, use_window_listener, use_window_listener_with, window,
+    SetNeq, body, document, format_number_title, go_back, is_pending, proxied_image_url,
+    replace_url, report, request_animation_frame, use_window_listener, use_window_listener_with,
+    window,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -45,10 +46,15 @@ enum ContinuousLoaded {
     Scrolled,
 }
 
-#[derive(Clone, PartialEq)]
-struct PageEntry {
+/// A page of the chapter. The pages are a store, so each page component
+/// subscribes to its own status alone, and loading one image rerenders only
+/// that page.
+#[derive(Clone, PartialEq, Store)]
+struct Page {
     url: Rc<str>,
-    status: Signal<PageStatus>,
+    status: PageStatus,
+    /// The image's natural size once loaded, for double page spreads.
+    dimensions: Option<(u32, u32)>,
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -80,12 +86,15 @@ struct ZoomAnchor {
 #[derive(Clone, Copy)]
 struct ReaderState {
     scope: ScopeId,
-    loader: Loader,
+    /// The chapter to load and how it was reached; the reader's chapter
+    /// resource reloads whenever it is set.
+    target: Signal<(i64, Nav)>,
     chapter_id: Signal<i64>,
     manga_id: Signal<i64>,
     info: Signal<ChapterInfo>,
-    pages: Signal<Vec<PageEntry>>,
-    page_dimensions: CopyValue<Vec<Option<(u32, u32)>>>,
+    /// Read its length with `len()`, which only tracks pages being replaced;
+    /// `read()` would also rerun on every page's status change.
+    pages: Store<Vec<Page>>,
     current_page: Signal<usize>,
     /// First and last page in the viewport, in continuous mode.
     visible_pages: Signal<Option<(usize, usize)>>,
@@ -102,6 +111,13 @@ struct ReaderState {
     completion_sent: CopyValue<bool>,
     /// The debounced progress update.
     progress_task: CopyValue<Option<Task>>,
+    /// Set when a chapter opens, so the progress effect's record of the
+    /// opened page knows it is not a page turn and does not complete it.
+    opened: CopyValue<bool>,
+    /// Whether the chapter was read when it opened. Completing it again
+    /// would only set trackers back to it, since the server keeps a chapter
+    /// complete once it is.
+    already_read: CopyValue<bool>,
 }
 
 fn viewport_h() -> f64 {
@@ -151,74 +167,110 @@ impl ReaderState {
     }
 
     fn load_chapter(mut self, chapter_id: i64, nav: Nav) {
-        let current_page = *self.current_page.peek();
         self.cancel_progress();
         self.completion_sent.set(false);
         self.chapter_id.set_neq(chapter_id);
         self.pages.set(Vec::new());
-        self.page_dimensions.set(Vec::new());
         self.visible_pages.set_neq(None);
         self.pages_loaded.set(ContinuousLoaded::Initial);
-        let scope = self.scope;
-        self.loader.load(async move {
-            let result = match query::fetch_chapter(chapter_id).await {
-                Ok(result) => result,
-                Err(err) => {
-                    snackbar::show(format!("{err}"));
-                    return;
-                }
-            };
-            let settings = ReaderSettings::load(result.manga.id);
-            self.settings.set(settings);
-            self.manga_id.set_neq(result.manga.id);
-            self.info.set(ChapterInfo {
-                manga_title: result.manga.title,
-                chapter_title: format_number_title(result.number, &result.title),
-                prev: result.prev,
-                next: result.next,
-            });
-            let source_id = result.source.id;
-            let len = result.pages.len();
-            self.page_dimensions.set(vec![None; len]);
-            self.pages.set(
-                result
-                    .pages
-                    .iter()
-                    .map(|page| PageEntry {
-                        url: proxied_image_url(page, source_id).into(),
-                        status: Signal::new_in_scope(PageStatus::Initial, scope),
-                    })
-                    .collect(),
-            );
-            let double = settings.reader_mode == ReaderMode::Paged
-                && settings.display_mode.get() == DisplayMode::Double;
-            let page = match nav {
-                // Spreads start on even pages.
-                Nav::None if double => current_page - current_page % 2,
-                Nav::None => current_page,
-                Nav::Prev if double && len.is_multiple_of(2) => len.saturating_sub(2),
-                Nav::Prev => len.saturating_sub(1),
-                Nav::Next => 0,
-            };
-            self.current_page.set_neq(page);
-            self.pages_loaded.set(ContinuousLoaded::Initial);
-            replace_url(&format!("/chapter/{chapter_id}#{}", page + 1));
+        self.target.set((chapter_id, nav));
+    }
+
+    /// Fetches `chapter_id` and shows it, run by the chapter resource. Only
+    /// peeks at signals, since reads in a resource would restart it.
+    async fn fetch_chapter(mut self, chapter_id: i64, nav: Nav) {
+        let current_page = *self.current_page.peek();
+        let Some(result) = report(query::fetch_chapter(chapter_id).await, "") else {
+            return;
+        };
+        let settings = ReaderSettings::load(result.manga.id);
+        self.settings.set(settings);
+        self.manga_id.set_neq(result.manga.id);
+        self.info.set(ChapterInfo {
+            manga_title: result.manga.title,
+            chapter_title: format_number_title(result.number, &result.title),
+            prev: result.prev,
+            next: result.next,
         });
+        let source_id = result.source.id;
+        let len = result.pages.len();
+        // A `#page` past the end opens the last page.
+        let current_page = current_page.min(len.saturating_sub(1));
+        self.pages.set(
+            result
+                .pages
+                .iter()
+                .map(|page| Page {
+                    url: proxied_image_url(page, source_id).into(),
+                    status: PageStatus::Initial,
+                    dimensions: None,
+                })
+                .collect(),
+        );
+        let double = settings.reader_mode == ReaderMode::Paged
+            && settings.display_mode.get() == DisplayMode::Double;
+        let page = match nav {
+            // Spreads start on even pages.
+            Nav::None if double => current_page - current_page % 2,
+            Nav::None => current_page,
+            Nav::Prev if double && len.is_multiple_of(2) => len.saturating_sub(2),
+            Nav::Prev => len.saturating_sub(1),
+            Nav::Next => 0,
+        };
+        self.already_read
+            .set(result.read_progress.is_some_and(|p| p.is_complete));
+        // Set even when unchanged, so the progress effect records the
+        // opened page.
+        self.opened.set(true);
+        self.current_page.set(page);
+        self.pages_loaded.set(ContinuousLoaded::Initial);
+        replace_url(&format!("/chapter/{chapter_id}#{}", page + 1));
+    }
+
+    /// The status of page `index`, subscribing to it; `None` once the page
+    /// is gone.
+    fn page_status(self, index: usize) -> Option<PageStatus> {
+        self.pages
+            .get_unchecked(index)
+            .status()
+            .try_read()
+            .ok()
+            .map(|status| *status)
+    }
+
+    /// Page `index`'s image URL, `None` once the page is gone.
+    fn page_url(self, index: usize) -> Option<Rc<str>> {
+        self.pages
+            .get_unchecked(index)
+            .url()
+            .try_peek()
+            .ok()
+            .map(|url| url.clone())
+    }
+
+    fn set_page_status(self, index: usize, status: PageStatus) {
+        let mut current = self.pages.get_unchecked(index).status();
+        if current.try_peek().is_ok_and(|current| *current != status) {
+            current.set(status);
+        }
     }
 
     fn update_page_read(mut self, page: usize) {
+        let opened = self.opened.take();
         let pages_len = self.pages.peek().len();
         if pages_len == 0 {
             return;
         }
         let paged = !self.is_continuous();
-        // The last spread shows the last page too.
-        let page = if self.is_double() && page + 2 == pages_len {
+        // The last spread shows the last page too, once the reader has
+        // turned to it. A chapter that opens on its last page completes when
+        // the reader turns past it (`go_to_next_page`).
+        let page = if !opened && self.is_double() && page + 2 == pages_len {
             page + 1
         } else {
             page
         };
-        let is_complete = paged && page + 1 == pages_len;
+        let is_complete = paged && !opened && !*self.already_read.peek() && page + 1 == pages_len;
         let chapter_id = *self.chapter_id.peek();
         replace_url(&format!("/chapter/{chapter_id}#{}", page + 1));
         if *self.completion_sent.peek() {
@@ -229,11 +281,10 @@ impl ReaderState {
             TimeoutFuture::new(500).await;
             // Not cancelled by the next page turn once it is sent.
             spawn_forever(async move {
-                if let Err(err) =
-                    query::update_page_read_at(chapter_id, page as i64, is_complete).await
-                {
-                    snackbar::show(format!("{err}"));
-                }
+                report(
+                    query::update_page_read_at(chapter_id, page as i64, is_complete).await,
+                    "",
+                );
             });
         });
         self.progress_task.set(Some(task));
@@ -244,7 +295,7 @@ impl ReaderState {
             .pages
             .peek()
             .last()
-            .is_some_and(|page| *page.status.peek() == PageStatus::Loaded);
+            .is_some_and(|page| page.status == PageStatus::Loaded);
         let sentinel_in_view = document()
             .get_element_by_id("chapter-end-sentinel")
             .is_some_and(|sentinel| {
@@ -260,7 +311,7 @@ impl ReaderState {
         let Some(page) = self.pages.peek().len().checked_sub(1) else {
             return;
         };
-        if *self.completion_sent.peek() {
+        if *self.completion_sent.peek() || *self.already_read.peek() {
             return;
         }
         let chapter_id = *self.chapter_id.peek();
@@ -270,7 +321,8 @@ impl ReaderState {
         replace_url(&format!("/chapter/{chapter_id}#{}", page + 1));
         spawn_forever(async move {
             if let Err(err) = query::update_page_read_at(chapter_id, page as i64, true).await {
-                if *self.chapter_id.peek() == chapter_id {
+                // The reader may have closed while the request was in flight.
+                if self.chapter_id.try_peek().is_ok_and(|id| *id == chapter_id) {
                     self.completion_sent.set(false);
                 }
                 snackbar::show(format!("{err}"));
@@ -322,13 +374,21 @@ impl ReaderState {
         }
         self.viewport_update_pending.set(true);
         request_animation_frame(move || {
-            if self.viewport_update_pending.replace(false) {
+            // `try_write` fails once the reader has closed.
+            let pending = self
+                .viewport_update_pending
+                .try_write()
+                .is_ok_and(|mut pending| std::mem::take(&mut *pending));
+            if pending {
                 self.update_continuous_page();
             }
         });
     }
 
-    fn zoom_to(mut self, zoom: f64) {
+    /// Zooms by `delta`, down to 25%. The zoom is read in its own statement:
+    /// a `peek` guard still alive at `zoom.set` panics (already borrowed).
+    fn zoom_by(mut self, delta: f64) {
+        let zoom = (*self.zoom.peek() + delta).max(0.25);
         let anchor = self.is_continuous().then(|| {
             let page_index = *self.current_page.peek();
             let el = page_element(page_index)?;
@@ -346,6 +406,10 @@ impl ReaderState {
         self.zoom.set(zoom);
         // After the resized pages are laid out.
         request_animation_frame(move || {
+            // The reader may have closed since the zoom.
+            if self.is_zooming.try_peek().is_err() {
+                return;
+            }
             if let Some(anchor) = anchor.flatten()
                 && let Some(el) = page_element(anchor.page_index)
             {
@@ -360,10 +424,26 @@ impl ReaderState {
         });
     }
 
-    fn record_page_dimensions(mut self, index: usize, dimensions: Option<(u32, u32)>) {
-        if let Some(slot) = self.page_dimensions.write().get_mut(index) {
+    /// Nothing subscribes to the dimensions, so this rerenders nothing.
+    fn record_page_dimensions(self, index: usize, dimensions: Option<(u32, u32)>) {
+        if let Ok(mut slot) = self.pages.get_unchecked(index).dimensions().try_write() {
             *slot = dimensions;
         }
+    }
+
+    fn page_loaded(self, index: usize, element: CopyValue<Option<HtmlImageElement>>) {
+        let size = element
+            .peek()
+            .as_ref()
+            .map(|img| (img.natural_width(), img.natural_height()));
+        self.record_page_dimensions(index, size);
+        self.set_page_status(index, PageStatus::Loaded);
+    }
+
+    fn page_failed(self, index: usize) {
+        error!("error loading image for page {index}");
+        self.set_page_status(index, PageStatus::Error);
+        self.record_page_dimensions(index, None);
     }
 
     fn update_double_page_layout(mut self) {
@@ -371,13 +451,12 @@ impl ReaderState {
             return;
         }
         let current_page = *self.current_page.peek();
-        let dimensions = self.page_dimensions.peek();
         let pages = self.pages.peek();
-        let dims = |index: usize| dimensions.get(index).copied().flatten();
+        let dims = |index: usize| pages.get(index).and_then(|page| page.dimensions);
         let has_error = |index: usize| {
             pages
                 .get(index)
-                .is_some_and(|page| *page.status.peek() == PageStatus::Error)
+                .is_some_and(|page| page.status == PageStatus::Error)
         };
         let is_landscape = |index: usize| dims(index).is_some_and(|(w, h)| w > h);
         let current_is_landscape = is_landscape(current_page);
@@ -401,7 +480,7 @@ impl ReaderState {
             prev_page: current_page.checked_sub(prev_step),
             next_page: (next_page < pages.len()).then_some(next_page),
         };
-        drop((dimensions, pages));
+        drop(pages);
         self.double_layout.set_neq(layout);
     }
 
@@ -425,7 +504,15 @@ impl ReaderState {
     fn go_to_next_page(mut self) {
         if let Some(page) = self.next_page() {
             self.current_page.set_neq(page);
-        } else if let Some(next) = self.info.peek().next {
+            return;
+        }
+        // Turning past the end completes a chapter that opened on its last
+        // page or spread, which had no page turn to complete it.
+        if !self.is_continuous() {
+            self.complete_chapter();
+        }
+        let next = self.info.peek().next;
+        if let Some(next) = next {
             self.load_chapter(next, Nav::Next);
         }
     }
@@ -455,15 +542,13 @@ pub fn Reader(chapter_id: i64, page: i64) -> Element {
 
 #[component]
 fn ReaderPage(chapter_id: i64, page: usize) -> Element {
-    let loader = use_loader();
     let reader = use_context_provider(|| ReaderState {
         scope: current_scope_id(),
-        loader,
+        target: Signal::new((chapter_id, Nav::None)),
         chapter_id: Signal::new(chapter_id),
         manga_id: Signal::new(0),
         info: Signal::new(ChapterInfo::default()),
-        pages: Signal::new(Vec::new()),
-        page_dimensions: CopyValue::new(Vec::new()),
+        pages: Store::new(Vec::new()),
         current_page: Signal::new(page),
         visible_pages: Signal::new(None),
         settings: Signal::new(ReaderSettings::load(0)),
@@ -477,8 +562,13 @@ fn ReaderPage(chapter_id: i64, page: usize) -> Element {
         is_zooming: CopyValue::new(false),
         completion_sent: CopyValue::new(false),
         progress_task: CopyValue::new(None),
+        opened: CopyValue::new(false),
+        already_read: CopyValue::new(false),
     });
-    use_hook(move || reader.load_chapter(chapter_id, Nav::None));
+    let mut chapter = use_resource(move || {
+        let (chapter_id, nav) = (reader.target)();
+        reader.fetch_chapter(chapter_id, nav)
+    });
 
     let mut resized = use_signal(|| 0u32);
     use_window_listener("resize", move |_| resized += 1);
@@ -498,7 +588,7 @@ fn ReaderPage(chapter_id: i64, page: usize) -> Element {
         (reader.current_page)();
         (reader.display_mode)();
         reader.settings.read();
-        reader.pages.read();
+        reader.pages.len();
         reader.update_double_page_layout();
     });
     use_effect(move || {
@@ -543,8 +633,8 @@ fn ReaderPage(chapter_id: i64, page: usize) -> Element {
                 show: reader.show_settings,
                 manga_id: reader.manga_id,
             }
-            if loader.is_loading() {
-                Spinner { fullscreen: true, on_cancel: move |_| loader.cancel() }
+            if is_pending(&chapter) {
+                Spinner { fullscreen: true, on_cancel: move |_| chapter.cancel() }
             }
         }
     }
@@ -605,7 +695,7 @@ fn PageSlider() -> Element {
     let settings = *reader.settings.read();
     let info = reader.info.read();
     let (prev, next) = (info.prev, info.next);
-    let len = reader.pages.read().len();
+    let len = reader.pages.len();
     let current = (reader.current_page)();
     // Paged right to left reads the other way, so the arrows swap.
     let rtl_paged =
@@ -677,7 +767,7 @@ fn ActionBar() -> Element {
             button {
                 id: "zoom-in",
                 style: "margin-top: 0.5rem; margin-bottom: 0.25rem; text-align: center;",
-                onclick: move |_| reader.zoom_to(*reader.zoom.peek() + 0.25),
+                onclick: move |_| reader.zoom_by(0.25),
                 svg {
                     xmlns: "http://www.w3.org/2000/svg",
                     view_box: "0 0 20 20",
@@ -694,7 +784,7 @@ fn ActionBar() -> Element {
             button {
                 id: "zoom-out",
                 style: "margin-top: 0.25rem; margin-bottom: 0.5rem; text-align: center;",
-                onclick: move |_| reader.zoom_to((*reader.zoom.peek() - 0.25).max(0.25)),
+                onclick: move |_| reader.zoom_by(-0.25),
                 svg {
                     xmlns: "http://www.w3.org/2000/svg",
                     view_box: "0 0 20 20",
@@ -719,7 +809,7 @@ fn PageIndicator() -> Element {
             div { style: "border-radius: 10%; color: white; font-weight: bold; -webkit-text-fill-color: white; -webkit-text-stroke-width: 1px; -webkit-text-stroke-color: black;",
                 span { "{(reader.current_page)() + 1}" }
                 span { "/" }
-                span { "{reader.pages.read().len()}" }
+                span { "{reader.pages.len()}" }
             }
         }
     }
@@ -822,7 +912,7 @@ fn Continuous() -> Element {
     let info = reader.info.read();
     let (prev, next) = (info.prev, info.next);
     let chapter_id = (reader.chapter_id)();
-    let pages = reader.pages.read();
+    let len = reader.pages.len();
     rsx! {
         div { id: "page-list", style: "display: flex; flex-direction: column;",
             button {
@@ -835,13 +925,8 @@ fn Continuous() -> Element {
                 },
                 if prev.is_some() { "Prev Chapter" } else { "No Prev Chapter" }
             }
-            for (index, page) in pages.iter().enumerate() {
-                ContinuousPage {
-                    key: "{chapter_id}-{index}",
-                    index,
-                    url: page.url.clone(),
-                    status: page.status,
-                }
+            for index in 0..len {
+                ContinuousPage { key: "{chapter_id}-{index}", index }
             }
             div {
                 id: "chapter-end-sentinel",
@@ -891,20 +976,14 @@ fn Continuous() -> Element {
 
 /// The image's natural size, from the element kept by `onmounted`: in
 /// 0.8.0-alpha.4 the load event can't be downcast to a web_sys event.
-fn natural_size(element: CopyValue<Option<HtmlImageElement>>) -> Option<(u32, u32)> {
-    element
-        .peek()
-        .as_ref()
-        .map(|img| (img.natural_width(), img.natural_height()))
-}
-
 fn keep_element(mut element: CopyValue<Option<HtmlImageElement>>, e: Event<MountedData>) {
     element.set(e.data().as_web_event().dyn_into::<HtmlImageElement>().ok());
 }
 
 #[component]
-fn ContinuousPage(index: usize, url: Rc<str>, status: Signal<PageStatus>) -> Element {
+fn ContinuousPage(index: usize) -> Element {
     let mut reader = use_context::<ReaderState>();
+    let status = move || reader.page_status(index).unwrap_or(PageStatus::Initial);
     let element = use_hook(|| CopyValue::new(None::<HtmlImageElement>));
     // Only pages near the viewport load, but loaded ones stay.
     let in_window = use_memo(move || {
@@ -920,7 +999,7 @@ fn ContinuousPage(index: usize, url: Rc<str>, status: Signal<PageStatus>) -> Ele
                 button {
                     style: "margin: auto",
                     onclick: move |_| {
-                        status.set(PageStatus::Initial);
+                        reader.set_page_status(index, PageStatus::Initial);
                         reader.schedule_continuous_page_update();
                     },
                     "Retry"
@@ -938,6 +1017,9 @@ fn ContinuousPage(index: usize, url: Rc<str>, status: Signal<PageStatus>) -> Ele
     };
     let object_fit = if settings.fit == Fit::All { "contain" } else { "initial" };
 
+    let Some(url) = reader.page_url(index) else {
+        return rsx! {};
+    };
     rsx! {
         img {
             id: "{index}",
@@ -949,10 +1031,7 @@ fn ContinuousPage(index: usize, url: Rc<str>, status: Signal<PageStatus>) -> Ele
             src: if in_window() { "{url}" },
             onmounted: move |e| keep_element(element, e),
             onload: move |_| {
-                reader.record_page_dimensions(index, natural_size(element));
-                if *status.peek() != PageStatus::Loaded {
-                    status.set(PageStatus::Loaded);
-                }
+                reader.page_loaded(index, element);
                 if *reader.pages_loaded.peek() == ContinuousLoaded::Initial {
                     reader.pages_loaded.set(ContinuousLoaded::Loaded);
                     let page = *reader.current_page.peek();
@@ -964,9 +1043,7 @@ fn ContinuousPage(index: usize, url: Rc<str>, status: Signal<PageStatus>) -> Ele
                 reader.schedule_continuous_page_update();
             },
             onerror: move |_| {
-                error!("error loading image for page {index}");
-                status.set(PageStatus::Error);
-                reader.record_page_dimensions(index, None);
+                reader.page_failed(index);
                 reader.schedule_continuous_page_update();
             },
             onclick: move |_| reader.toggle_bar(),
@@ -979,28 +1056,24 @@ fn Single() -> Element {
     let reader = use_context::<ReaderState>();
     let zoom = (reader.zoom)();
     let chapter_id = (reader.chapter_id)();
-    let pages = reader.pages.read();
+    let len = reader.pages.len();
     rsx! {
         div {
             id: "page-list",
             style: "display: flex; align-items: center; margin: auto;",
             width: "{100.0 * zoom}vw",
             height: "{100.0 * zoom}vh",
-            for (index, page) in pages.iter().enumerate() {
-                SinglePage {
-                    key: "{chapter_id}-{index}",
-                    index,
-                    url: page.url.clone(),
-                    status: page.status,
-                }
+            for index in 0..len {
+                SinglePage { key: "{chapter_id}-{index}", index }
             }
         }
     }
 }
 
 #[component]
-fn SinglePage(index: usize, url: Rc<str>, status: Signal<PageStatus>) -> Element {
+fn SinglePage(index: usize) -> Element {
     let reader = use_context::<ReaderState>();
+    let status = move || reader.page_status(index).unwrap_or(PageStatus::Initial);
     let element = use_hook(|| CopyValue::new(None::<HtmlImageElement>));
     // A memo per page: SetCompare, the O(1) alternative, is broken in
     // 0.8.0-alpha.4 (new subscribers start out false, and dropping them
@@ -1020,7 +1093,7 @@ fn SinglePage(index: usize, url: Rc<str>, status: Signal<PageStatus>) -> Element
                 display: if is_current() { "flex" } else { "none" },
                 button {
                     style: "margin: auto; z-index: 20;",
-                    onclick: move |_| status.set(PageStatus::Initial),
+                    onclick: move |_| reader.set_page_status(index, PageStatus::Initial),
                     "Retry"
                 }
             }
@@ -1033,23 +1106,17 @@ fn SinglePage(index: usize, url: Rc<str>, status: Signal<PageStatus>) -> Element
     let object_fit = if fit == Fit::All { "contain" } else { "initial" };
     let width = if fit == Fit::Height { "initial".to_string() } else { format!("{}vw", 100.0 * zoom) };
     let height = if fit == Fit::Width { "initial".to_string() } else { format!("{}vh", 100.0 * zoom) };
+    let Some(url) = reader.page_url(index) else {
+        return rsx! {};
+    };
     rsx! {
         img {
             style: "margin-left: auto; margin-right: auto; max-width: {max_width}; object-fit: {object_fit}; width: {width}; height: {height};",
             display: if !is_current() { "none" },
             src: if in_window() { "{url}" },
             onmounted: move |e| keep_element(element, e),
-            onload: move |_| {
-                reader.record_page_dimensions(index, natural_size(element));
-                if *status.peek() != PageStatus::Loaded {
-                    status.set(PageStatus::Loaded);
-                }
-            },
-            onerror: move |_| {
-                error!("error loading image for page {index}");
-                status.set(PageStatus::Error);
-                reader.record_page_dimensions(index, None);
-            },
+            onload: move |_| reader.page_loaded(index, element),
+            onerror: move |_| reader.page_failed(index),
         }
     }
 }
@@ -1060,7 +1127,7 @@ fn Double() -> Element {
     let zoom = (reader.zoom)();
     let direction = reader.settings.read().direction;
     let chapter_id = (reader.chapter_id)();
-    let pages = reader.pages.read();
+    let len = reader.pages.len();
     rsx! {
         div {
             id: "page-list",
@@ -1071,21 +1138,17 @@ fn Double() -> Element {
                 Direction::LeftToRight => "row",
                 Direction::RightToLeft => "row-reverse",
             },
-            for (index, page) in pages.iter().enumerate() {
-                DoublePage {
-                    key: "{chapter_id}-{index}",
-                    index,
-                    url: page.url.clone(),
-                    status: page.status,
-                }
+            for index in 0..len {
+                DoublePage { key: "{chapter_id}-{index}", index }
             }
         }
     }
 }
 
 #[component]
-fn DoublePage(index: usize, url: Rc<str>, status: Signal<PageStatus>) -> Element {
+fn DoublePage(index: usize) -> Element {
     let reader = use_context::<ReaderState>();
+    let status = move || reader.page_status(index).unwrap_or(PageStatus::Initial);
     let element = use_hook(|| CopyValue::new(None::<HtmlImageElement>));
     let visible = use_memo(move || {
         let layout = (reader.double_layout)();
@@ -1117,7 +1180,7 @@ fn DoublePage(index: usize, url: Rc<str>, status: Signal<PageStatus>) -> Element
                 button {
                     style: "margin: auto; z-index: 20;",
                     onclick: move |_| {
-                        status.set(PageStatus::Initial);
+                        reader.set_page_status(index, PageStatus::Initial);
                         reader.update_double_page_layout();
                     },
                     "Retry"
@@ -1126,6 +1189,9 @@ fn DoublePage(index: usize, url: Rc<str>, status: Signal<PageStatus>) -> Element
         };
     }
 
+    let Some(url) = reader.page_url(index) else {
+        return rsx! {};
+    };
     rsx! {
         img {
             id: "{index}",
@@ -1134,16 +1200,11 @@ fn DoublePage(index: usize, url: Rc<str>, status: Signal<PageStatus>) -> Element
             src: if in_window() { "{url}" },
             onmounted: move |e| keep_element(element, e),
             onload: move |_| {
-                reader.record_page_dimensions(index, natural_size(element));
-                if *status.peek() != PageStatus::Loaded {
-                    status.set(PageStatus::Loaded);
-                }
+                reader.page_loaded(index, element);
                 reader.update_double_page_layout();
             },
             onerror: move |_| {
-                error!("error loading image for page {index}");
-                status.set(PageStatus::Error);
-                reader.record_page_dimensions(index, None);
+                reader.page_failed(index);
                 reader.update_double_page_layout();
             },
         }

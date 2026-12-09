@@ -5,13 +5,12 @@ mod app;
 mod catalogue;
 mod catalogue_list;
 mod common;
-mod histories;
+mod feed;
 mod library;
 mod library_list;
 mod login;
 mod manga;
 mod migration;
-#[allow(dead_code)]
 mod query;
 mod reader;
 mod route;
@@ -22,7 +21,6 @@ mod settings_migrate;
 mod settings_source;
 mod tracker_login;
 mod tracker_redirect;
-mod updates;
 mod utils;
 
 use dioxus::prelude::*;

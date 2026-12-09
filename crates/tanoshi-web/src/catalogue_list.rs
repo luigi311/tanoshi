@@ -5,9 +5,9 @@ use futures::{StreamExt, stream};
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::UnwrapThrowExt;
 
-use crate::common::{Cover, Spinner, icons, snackbar};
+use crate::common::{Cover, Spinner, icons};
 use crate::route::Route;
-use crate::utils::{is_tauri, local_storage, use_loader};
+use crate::utils::{is_tauri, load_json, local_storage, report, save_json};
 use crate::{catalogue, query};
 
 pub const STORAGE_KEY: &str = "catalogue_list";
@@ -36,21 +36,6 @@ struct SearchState {
     cover_list_map: BTreeMap<i64, SourceManga>,
 }
 
-impl SearchState {
-    fn load() -> Self {
-        local_storage()
-            .get(STORAGE_KEY)
-            .unwrap_throw()
-            .and_then(|state| serde_json::from_str(&state).ok())
-            .unwrap_or_default()
-    }
-
-    fn save(&self) {
-        let state = serde_json::to_string(self).unwrap_throw();
-        local_storage().set(STORAGE_KEY, &state).unwrap_throw();
-    }
-}
-
 #[component]
 pub fn CatalogueList() -> Element {
     use_hook(|| {
@@ -58,87 +43,79 @@ pub fn CatalogueList() -> Element {
             .delete(catalogue::STORAGE_KEY)
             .unwrap_throw()
     });
-    let loader = use_loader();
-    let mut state = use_signal(SearchState::load);
+    let mut state = use_signal(|| load_json::<SearchState>(STORAGE_KEY).unwrap_or_default());
     let mut sources = use_resource(|| async {
-        match query::fetch_sources().await {
-            Ok(result) => result
-                .into_iter()
-                .map(|s| Source {
-                    id: s.id,
-                    name: s.name,
-                    icon: s.icon,
-                })
-                .collect(),
-            Err(err) => {
-                snackbar::show(format!("{err}"));
-                Vec::new()
-            }
-        }
+        report(query::fetch_sources().await, "")
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| Source {
+                id: s.id,
+                name: s.name,
+                icon: s.icon,
+            })
+            .collect::<Vec<_>>()
     });
 
-    let mut search = move || {
-        let sources = sources.read().clone().unwrap_or_default();
+    // Searches every source with the keyword, a few at a time, showing each
+    // source's results as they come in.
+    let mut search = use_action(move || async move {
+        let sources = sources.peek().clone().unwrap_or_default();
         let keyword = state.peek().keyword.clone();
-        {
-            let mut state = state.write();
-            state.cover_list_map = sources
-                .iter()
-                .map(|s| {
-                    (
-                        s.id,
-                        SourceManga {
-                            name: s.name.clone(),
-                            covers: vec![],
-                        },
-                    )
-                })
-                .collect();
-        }
-        loader.load(async move {
-            let mut searches = stream::iter(sources)
-                .map(|source| {
-                    let keyword = keyword.clone();
-                    async move {
-                        let result =
-                            query::fetch_manga_from_source(source.id, 1, Some(keyword), None).await;
-                        (source, result)
-                    }
-                })
-                .buffer_unordered(MAX_CONCURRENT_SOURCE_SEARCHES);
-            while let Some((source, result)) = searches.next().await {
-                match result {
-                    Ok(data) => {
-                        let covers = data
-                            .browse_source
-                            .into_iter()
-                            .map(|item| {
-                                Cover::new(
-                                    item.id,
-                                    source.id,
-                                    item.path,
-                                    item.title,
-                                    item.cover_url,
-                                    item.is_favorite,
-                                    None,
-                                    0,
-                                )
-                            })
-                            .collect();
-                        state.write().cover_list_map.insert(
-                            source.id,
-                            SourceManga {
-                                name: source.name,
-                                covers,
-                            },
-                        );
-                    }
-                    Err(e) => error!("Fetch manga from source failed: {e}"),
+        state.write().cover_list_map = sources
+            .iter()
+            .map(|s| {
+                (
+                    s.id,
+                    SourceManga {
+                        name: s.name.clone(),
+                        covers: vec![],
+                    },
+                )
+            })
+            .collect();
+        let mut searches = stream::iter(sources)
+            .map(|source| {
+                let keyword = keyword.clone();
+                async move {
+                    let result =
+                        query::fetch_manga_from_source(source.id, 1, Some(keyword), None).await;
+                    (source, result)
                 }
-                state.peek().save();
+            })
+            .buffer_unordered(MAX_CONCURRENT_SOURCE_SEARCHES);
+        while let Some((source, result)) = searches.next().await {
+            match result {
+                Ok(data) => {
+                    let covers = data
+                        .browse_source
+                        .into_iter()
+                        .map(|item| {
+                            Cover::new(
+                                item.id,
+                                source.id,
+                                item.path,
+                                item.title,
+                                item.cover_url,
+                                item.is_favorite,
+                                None,
+                                0,
+                            )
+                        })
+                        .collect();
+                    state.write().cover_list_map.insert(
+                        source.id,
+                        SourceManga {
+                            name: source.name,
+                            covers,
+                        },
+                    );
+                }
+                Err(e) => error!("Fetch manga from source failed: {e}"),
             }
-        });
-    };
+            save_json(STORAGE_KEY, &*state.peek());
+        }
+        dioxus::Ok(())
+    });
 
     let is_search = state.read().is_search;
     rsx! {
@@ -155,14 +132,14 @@ pub fn CatalogueList() -> Element {
                         onkeydown: move |e| {
                             if e.key() == Key::Named(NamedKey::Enter) {
                                 e.prevent_default();
-                                search();
+                                search.call();
                             }
                         },
                     }
                     button {
                         id: "cancel",
                         onclick: move |_| {
-                            loader.cancel();
+                            search.cancel();
                             state.set(SearchState::default());
                             local_storage().delete(STORAGE_KEY).unwrap_throw();
                             sources.restart();
@@ -188,10 +165,10 @@ pub fn CatalogueList() -> Element {
                             source_id: *source_id,
                             name: source_manga.name.clone(),
                             covers: source_manga.covers.clone(),
-                            loading: loader.is_loading(),
+                            loading: search.pending(),
                             on_more: move |source_id| {
                                 let state = state.peek();
-                                state.save();
+                                save_json(STORAGE_KEY, &*state);
                                 navigator().push(Route::catalogue(source_id, Some(state.keyword.clone())));
                             },
                         }

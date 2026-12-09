@@ -2,10 +2,11 @@ use dioxus::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{Notification, NotificationPermission};
 
+use crate::app::AppState;
 use crate::common::snackbar;
 use crate::query;
 use crate::route::Route;
-use crate::utils::{local_storage, use_loader};
+use crate::utils::{detach, detach_report, local_storage, report};
 
 const FORM_STYLE: &str = "display: flex; flex-direction: column; max-width: 1024px; margin-left: auto; margin-right: auto; margin-bottom: 0.5rem; padding: 0.5rem; border-radius: 0.5rem; border: var(--list-group-border);";
 const TITLE_STYLE: &str = "margin-left: 0.25rem; margin-bottom: 0.5rem;";
@@ -23,44 +24,43 @@ struct Me {
 /// The signed in user's settings: password, notifications and trackers.
 #[component]
 pub fn Profile() -> Element {
-    let loader = use_loader();
-    let mut me = use_signal(Me::default);
-    let fetch_me = move || {
-        loader.load(async move {
-            match query::fetch_me().await {
-                Ok(result) => me.set(Me {
-                    telegram_chat_id: result.telegram_chat_id.map(|id| id.to_string()),
-                    pushover_user_key: result.pushover_user_key,
-                    gotify_token: result.gotify_token,
-                    myanimelist_status: result.myanimelist_status,
-                    anilist_status: result.anilist_status,
-                }),
-                Err(err) => snackbar::show(format!("{err}")),
-            }
+    let app = use_context::<AppState>();
+    let mut me = use_resource(|| async {
+        let result = report(query::fetch_me().await, "")?;
+        Some(Me {
+            telegram_chat_id: result.telegram_chat_id.map(|id| id.to_string()),
+            pushover_user_key: result.pushover_user_key,
+            gotify_token: result.gotify_token,
+            myanimelist_status: result.myanimelist_status,
+            anilist_status: result.anilist_status,
         })
-    };
-    use_hook(fetch_me);
+    });
+    let loaded = me.read().clone().flatten();
 
     rsx! {
         div {
             ChangePassword {}
-            NotificationSettings { me }
+            // Seeded once: refetching after a tracker logout keeps the
+            // notification fields as edited.
+            if let Some(loaded) = &loaded {
+                NotificationSettings { initial: loaded.clone() }
+            }
             TrackerSettings {
-                myanimelist: me.read().myanimelist_status,
-                anilist: me.read().anilist_status,
-                on_logout: move |tracker: &'static str| {
-                    loader.load(async move {
-                        match query::tracker_logout(tracker.to_string()).await {
-                            Ok(_) => fetch_me(),
-                            Err(err) => snackbar::show(format!("{err}")),
-                        }
-                    })
+                myanimelist: loaded.as_ref().is_some_and(|me| me.myanimelist_status),
+                anilist: loaded.as_ref().is_some_and(|me| me.anilist_status),
+                on_logout: move |tracker: &'static str| async move {
+                    if detach_report(query::tracker_logout(tracker.to_string()), "").await.is_some() {
+                        me.restart();
+                    }
                 },
             }
             div {
                 style: "max-width: 1024px; margin-left: auto; margin-right: auto;",
-                onclick: |_| {
+                onclick: move |_| {
                     let _ = local_storage().delete("token");
+                    // Signed out, which closes this account's recent updates
+                    // subscription; the next sign in opens its own.
+                    app.refresh_server_status();
                     navigator().push(Route::Login {});
                 },
                 button { class: "uninstall-btn", span { "Logout" } }
@@ -71,7 +71,6 @@ pub fn Profile() -> Element {
 
 #[component]
 fn ChangePassword() -> Element {
-    let loader = use_loader();
     let mut old_password = use_signal(String::new);
     let mut new_password = use_signal(String::new);
     let mut confirm_password = use_signal(String::new);
@@ -83,11 +82,12 @@ fn ChangePassword() -> Element {
             style: FORM_STYLE,
             onsubmit: move |e| {
                 e.prevent_default();
-                loader.load(async move {
-                    if let Err(e) = query::change_password(old_password(), new_password()).await {
+                let (old, new) = (old_password(), new_password());
+                detach(async move {
+                    if let Err(e) = query::change_password(old, new).await {
                         snackbar::show(format!("change password error: {e}"));
                     }
-                });
+                })
             },
             span { style: TITLE_STYLE, "Change Password" }
             input {
@@ -131,33 +131,34 @@ fn ChangePassword() -> Element {
 }
 
 #[component]
-fn NotificationSettings(me: Signal<Me>) -> Element {
-    let loader = use_loader();
+fn NotificationSettings(initial: Me) -> Element {
+    let mut me = use_signal(|| initial.clone());
 
     let test_browser_notification = move |_| {
-        loader.load(async move {
-            match Notification::permission() {
-                NotificationPermission::Denied => {
-                    snackbar::show("Notification perimission is not granted".to_string());
-                }
-                NotificationPermission::Granted => {
+        // Asked for within the click, as browsers require.
+        let request = match Notification::permission() {
+            NotificationPermission::Denied => {
+                snackbar::show("Notification perimission is not granted".to_string());
+                None
+            }
+            NotificationPermission::Granted => {
+                let _ = Notification::new("Notification enabled");
+                None
+            }
+            _ => Notification::request_permission().ok(),
+        };
+        async move {
+            if let Some(promise) = request
+                && let Ok(value) = JsFuture::from(promise).await
+            {
+                let permission = NotificationPermission::from_js_value(&value)
+                    .unwrap_or(NotificationPermission::Default);
+                debug!("notification: {permission:?}");
+                if permission == NotificationPermission::Granted {
                     let _ = Notification::new("Notification enabled");
                 }
-                _ => {
-                    let Ok(promise) = Notification::request_permission() else {
-                        return;
-                    };
-                    if let Ok(value) = JsFuture::from(promise).await {
-                        let permission = NotificationPermission::from_js_value(&value)
-                            .unwrap_or(NotificationPermission::Default);
-                        debug!("notification: {permission:?}");
-                        if permission == NotificationPermission::Granted {
-                            let _ = Notification::new("Notification enabled");
-                        }
-                    }
-                }
             }
-        })
+        }
     };
 
     let test_telegram = move |_| {
@@ -166,30 +167,26 @@ fn NotificationSettings(me: Signal<Me>) -> Element {
             .telegram_chat_id
             .as_ref()
             .map(|id| id.parse().unwrap_or_default());
-        if let Some(chat_id) = chat_id {
-            loader.load(async move {
-                if let Err(err) = query::test_telegram(chat_id).await {
-                    snackbar::show(format!("{err}"));
-                }
-            });
+        async move {
+            if let Some(chat_id) = chat_id {
+                report(query::test_telegram(chat_id).await, "");
+            }
         }
     };
     let test_pushover = move |_| {
-        if let Some(user_key) = me.read().pushover_user_key.clone() {
-            loader.load(async move {
-                if let Err(err) = query::test_pushover(&user_key).await {
-                    snackbar::show(format!("{err}"));
-                }
-            });
+        let user_key = me.read().pushover_user_key.clone();
+        async move {
+            if let Some(user_key) = user_key {
+                report(query::test_pushover(&user_key).await, "");
+            }
         }
     };
     let test_gotify = move |_| {
-        if let Some(token) = me.read().gotify_token.clone() {
-            loader.load(async move {
-                if let Err(err) = query::test_gotify(&token).await {
-                    snackbar::show(format!("{err}"));
-                }
-            });
+        let token = me.read().gotify_token.clone();
+        async move {
+            if let Some(token) = token {
+                report(query::test_gotify(&token).await, "");
+            }
         }
     };
 
@@ -202,19 +199,19 @@ fn NotificationSettings(me: Signal<Me>) -> Element {
             style: FORM_STYLE,
             onsubmit: move |e| {
                 e.prevent_default();
-                loader.load(async move {
-                    let (telegram_chat_id, pushover_user_key, gotify_token) = {
-                        let me = me.read();
-                        (
-                            me.telegram_chat_id.as_ref().and_then(|id| id.parse().ok()),
-                            me.pushover_user_key.clone(),
-                            me.gotify_token.clone(),
-                        )
-                    };
+                let (telegram_chat_id, pushover_user_key, gotify_token) = {
+                    let me = me.read();
+                    (
+                        me.telegram_chat_id.as_ref().and_then(|id| id.parse().ok()),
+                        me.pushover_user_key.clone(),
+                        me.gotify_token.clone(),
+                    )
+                };
+                detach(async move {
                     if let Err(e) = query::update_profile(telegram_chat_id, pushover_user_key, gotify_token).await {
                         snackbar::show(format!("update profile error: {e}"));
                     }
-                });
+                })
             },
             span { style: TITLE_STYLE, "Notification" }
             div { style: "display: flex; justify-content: flex-end; margin-right: 0.5rem; margin-top: 0.5rem;",

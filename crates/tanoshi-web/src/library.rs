@@ -4,11 +4,11 @@ use dioxus::prelude::*;
 
 use crate::common::{
     Cover, CoverCard, LibraryFilter, LibraryOrder, LibrarySettings, LibrarySettingsSheet,
-    LibrarySort, LibrarySortBy, Spinner, icons, snackbar,
+    LibrarySort, LibrarySortBy, Spinner, icons,
 };
 use crate::query;
 use crate::route::Route;
-use crate::utils::is_tauri;
+use crate::utils::{is_tauri, report};
 
 /// `/library`: the default category.
 #[component]
@@ -31,32 +31,30 @@ struct LibraryData {
 
 async fn fetch_library(category_id: Option<i64>) -> Option<LibraryData> {
     let (category_name, categories_available) = match category_id {
-        Some(id) => match query::fetch_category_detail(id).await {
-            Ok(res) => (res.name, true),
-            Err(e) => {
-                snackbar::show(format!("failed to fetch library {e}"));
-                return None;
-            }
-        },
-        None => match query::fetch_categories().await {
-            Ok(res) => ("Default".to_string(), res.len() > 1),
-            Err(e) => {
-                snackbar::show(format!("failed to fetch categories {e}"));
-                return None;
-            }
-        },
-    };
-    match query::fetch_manga_from_favorite(category_id).await {
-        Ok(covers) => Some(LibraryData {
-            category_name,
-            categories_available,
-            covers,
-        }),
-        Err(e) => {
-            snackbar::show(format!("failed to fetch library {e}"));
-            None
+        Some(id) => {
+            let res = report(
+                query::fetch_category_detail(id).await,
+                "failed to fetch library",
+            )?;
+            (res.name, true)
         }
-    }
+        None => {
+            let res = report(
+                query::fetch_categories().await,
+                "failed to fetch categories",
+            )?;
+            ("Default".to_string(), res.len() > 1)
+        }
+    };
+    let covers = report(
+        query::fetch_manga_from_favorite(category_id).await,
+        "failed to fetch library",
+    )?;
+    Some(LibraryData {
+        category_name,
+        categories_available,
+        covers,
+    })
 }
 
 fn compare(sort: LibrarySort, a: &Cover, b: &Cover) -> Ordering {
