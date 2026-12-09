@@ -69,6 +69,7 @@ pub fn ChapterSettingsSheet(
     show: Signal<bool>,
     #[props(default = true)] use_modal: bool,
     #[props(default)] manga_id: ReadSignal<i64>,
+    #[props(default)] on_change: Option<EventHandler<ChapterSettings>>,
 ) -> Element {
     use_effect(move || {
         let settings = settings();
@@ -78,6 +79,12 @@ pub fn ChapterSettingsSheet(
     });
 
     let s = settings();
+    let mut apply = move |next: ChapterSettings| {
+        settings.set(next);
+        if let Some(cb) = on_change {
+            cb.call(next);
+        }
+    };
     rsx! {
         SettingsSheet { show, use_modal,
             if use_modal {
@@ -95,19 +102,31 @@ pub fn ChapterSettingsSheet(
                 label: "Sort",
                 options: vec![("Number", Sort::Number), ("Recently Read", Sort::ReadAt)],
                 selected: s.sort.by,
-                onselect: move |by| settings.write().sort.by = by,
+                onselect: move |by| {
+                    let mut next = *settings.peek();
+                    next.sort.by = by;
+                    apply(next);
+                },
             }
             OptionButtons {
                 label: "Order",
                 options: vec![("Ascending", Order::Asc), ("Descending", Order::Desc)],
                 selected: s.sort.order,
-                onselect: move |order| settings.write().sort.order = order,
+                onselect: move |order| {
+                    let mut next = *settings.peek();
+                    next.sort.order = order;
+                    apply(next);
+                },
             }
             OptionButtons {
                 label: "Filter",
                 options: vec![("None", Filter::None), ("Read", Filter::Read), ("Unread", Filter::Unread)],
                 selected: s.filter,
-                onselect: move |filter| settings.write().filter = filter,
+                onselect: move |filter| {
+                    let mut next = *settings.peek();
+                    next.filter = filter;
+                    apply(next);
+                },
             }
         }
     }
