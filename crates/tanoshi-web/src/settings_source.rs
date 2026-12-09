@@ -48,7 +48,8 @@ fn SourcePage(source_id: i64) -> Element {
 /// The loaded source; its preferences are edited locally until applied.
 #[component]
 fn SourceDetail(source_id: i64, source: SourceInfo) -> Element {
-    let preferences = use_signal(|| source.preferences.clone());
+    let preferences = use_hook(|| CopyValue::new(source.preferences.clone()));
+    let version = use_signal(|| 0u64);
     let show = use_signal(|| true);
 
     rsx! {
@@ -59,10 +60,12 @@ fn SourceDetail(source_id: i64, source: SourceInfo) -> Element {
         }
         InputListSheet {
             inputs: preferences,
+            version,
             show,
             use_modal: false,
             on_apply: move |_| async move {
-                detach_report(query::set_preferences(source_id, preferences()), "").await;
+                let prefs = preferences.peek().clone();
+                detach_report(query::set_preferences(source_id, prefs), "").await;
             },
         }
         if source_id > 1 {

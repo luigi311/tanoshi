@@ -1,9 +1,9 @@
 use std::collections::HashSet;
 
 use chrono::NaiveDateTime;
-use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::fast_dom;
 use crate::route::{Route, SourcePath};
 use crate::utils::proxied_image_url;
 
@@ -59,31 +59,59 @@ impl Cover {
         }
     }
 
-    /// Drops repeats, which a source can return within a page or across
-    /// pages. Lists key covers by id and path, so they must be unique.
+    pub fn href(&self) -> String {
+        if self.id != 0 {
+            format!("/manga/{}", self.id)
+        } else {
+            self.route().to_string()
+        }
+    }
+
+    /// Drops repeats, which a source can return within a page or across pages.
     pub fn dedup(covers: &mut Vec<Cover>) {
-        let mut seen = HashSet::new();
+        let mut seen = HashSet::with_capacity(covers.len());
         covers.retain(|c| seen.insert((c.id, c.path.clone())));
+    }
+
+    /// Appends `incoming`, skipping any entry already in `covers` or duplicated
+    /// within `incoming`, without cloning paths of existing items.
+    pub fn extend_dedup(covers: &mut Vec<Cover>, incoming: Vec<Cover>) -> usize {
+        let start = covers.len();
+        let existing: HashSet<(i64, &str)> =
+            covers.iter().map(|c| (c.id, c.path.as_str())).collect();
+        let mut added_keys = HashSet::with_capacity(incoming.len());
+        let mut unique = Vec::with_capacity(incoming.len());
+        for c in incoming {
+            if !existing.contains(&(c.id, c.path.as_str()))
+                && added_keys.insert((c.id, c.path.clone()))
+            {
+                unique.push(c);
+            }
+        }
+        drop(existing);
+        covers.extend(unique);
+        covers.len() - start
     }
 }
 
-/// A manga cover in a grid, linking to the manga.
-#[component]
-pub fn CoverCard(cover: Cover) -> Element {
-    rsx! {
-        Link {
-            to: cover.route(),
-            class: if cover.is_favorite { "manga-cover animate__animated animate__faster animate__fadeIn favorite" } else { "manga-cover animate__animated animate__faster animate__fadeIn" },
-            // Decorative, as the link has the title.
-            img { src: "{cover.cover_url}", alt: "", loading: "lazy" }
-            if cover.unread_chapter_count > 0 {
-                div { class: "unread-badge",
-                    span { "{cover.unread_chapter_count}" }
-                }
-            }
-            div { class: "title",
-                span { "{cover.title}" }
-            }
+/// Builds DOM nodes for a slice of covers in a single JS batch call.
+pub fn build_cover_nodes(covers: &[Cover], is_button: bool) -> js_sys::Array {
+    let mut packed = String::with_capacity(covers.len() * 64);
+    let mut unreads = Vec::with_capacity(covers.len());
+    let mut favorites = Vec::with_capacity(covers.len());
+    for (i, c) in covers.iter().enumerate() {
+        if i > 0 {
+            packed.push('\0');
         }
+        if !is_button {
+            fast_dom::push_packed(&mut packed, &c.href());
+        }
+        packed.push('\0');
+        fast_dom::push_packed(&mut packed, &c.cover_url);
+        packed.push('\0');
+        fast_dom::push_packed(&mut packed, &c.title);
+        unreads.push(c.unread_chapter_count as i32);
+        favorites.push(u8::from(c.is_favorite));
     }
+    fast_dom::covers_create(&packed, &unreads, &favorites, is_button)
 }

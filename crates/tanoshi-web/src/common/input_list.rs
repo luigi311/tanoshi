@@ -3,9 +3,11 @@ use std::collections::HashSet;
 use dioxus::prelude::*;
 use dioxus::web::WebEventExt;
 use wasm_bindgen::JsCast;
-use web_sys::HtmlInputElement;
+use web_sys::{Element as WebElement, Event as WebEvent, HtmlInputElement};
 
 use crate::common::{Input, SettingsSheet, TriState, icons};
+use crate::fast_dom;
+use crate::utils::EventListenerGuard;
 
 /// The input at `path`, where each index after the first goes into a group.
 fn input_at<'a>(inputs: &'a mut [Input], path: &[usize]) -> Option<&'a mut Input> {
@@ -32,9 +34,17 @@ fn input_ref<'a>(inputs: &'a [Input], path: &[usize]) -> Option<&'a Input> {
     Some(input)
 }
 
-fn update(mut inputs: Signal<Vec<Input>>, path: &[usize], f: impl FnOnce(&mut Input)) {
+fn update(mut inputs: CopyValue<Vec<Input>>, path: &[usize], f: impl FnOnce(&mut Input)) {
     if let Some(input) = input_at(&mut inputs.write(), path) {
         f(input);
+    }
+}
+
+fn tristate_code(selected: Option<TriState>) -> u8 {
+    match selected {
+        None | Some(TriState::Ignored) => 0,
+        Some(TriState::Included) => 1,
+        Some(TriState::Excluded) => 2,
     }
 }
 
@@ -42,14 +52,15 @@ fn update(mut inputs: Signal<Vec<Input>>, path: &[usize], f: impl FnOnce(&mut In
 /// (inline, with an Apply button below).
 #[component]
 pub fn InputListSheet(
-    inputs: Signal<Vec<Input>>,
+    inputs: CopyValue<Vec<Input>>,
+    version: Signal<u64>,
     show: Signal<bool>,
     #[props(default = true)] use_modal: bool,
     on_apply: EventHandler,
 ) -> Element {
-    // Sort and group inputs start collapsed.
     let expanded = use_signal(HashSet::<usize>::new);
-    let count = inputs.read().len();
+    let ver = version();
+    let count = inputs.peek().len();
     let style = if use_modal {
         "padding-top: 0 !important; max-height: 80%; overflow: auto;"
     } else {
@@ -74,7 +85,7 @@ pub fn InputListSheet(
                     }
                 }
                 for index in 0..count {
-                    InputField { key: "{index}", inputs, path: vec![index], expanded }
+                    InputField { key: "{ver}-{index}", inputs, version, path: vec![index], expanded }
                 }
             }
             if !use_modal {
@@ -91,18 +102,25 @@ pub fn InputListSheet(
 
 #[component]
 fn InputField(
-    inputs: Signal<Vec<Input>>,
+    inputs: CopyValue<Vec<Input>>,
+    version: Signal<u64>,
     path: Vec<usize>,
     expanded: Signal<HashSet<usize>>,
 ) -> Element {
+    // Only rerender this single field when its own value changes.
+    let mut local_rev = use_signal(|| 0u32);
+    let _ = local_rev();
+    let _ = version();
     let set = {
         let path = path.clone();
-        use_callback(move |f: Box<dyn FnOnce(&mut Input)>| update(inputs, &path, f))
+        use_callback(move |f: Box<dyn FnOnce(&mut Input)>| {
+            update(inputs, &path, f);
+            local_rev += 1;
+        })
     };
-    let Some(input) = input_ref(&inputs.read(), &path).cloned() else {
+    let Some(input) = input_ref(&inputs.peek(), &path).cloned() else {
         return rsx! {};
     };
-    // Nested inputs collapse with their top level group.
     let top = path[0];
     let is_expanded = expanded.read().contains(&top);
 
@@ -177,24 +195,37 @@ fn InputField(
                 }
             }
         }
-        Input::Group { name, state } => rsx! {
-            div { style: "margin-top: 0.25rem; margin-bottom: 0.25rem;",
-                CollapsibleHeader { name, index: top, expanded }
-                div {
-                    class: "reader-settings-row",
-                    style: "padding: 0.5rem;",
-                    display: if !is_expanded { "none" },
-                    for index in 0..state.len() {
-                        InputField {
-                            key: "{index}",
+        Input::Group { name, state } => {
+            let all_tristate = state.iter().all(|item| matches!(item, Input::State { .. }));
+            rsx! {
+                div { style: "margin-top: 0.25rem; margin-bottom: 0.25rem;",
+                    CollapsibleHeader { name, index: top, expanded }
+                    if all_tristate {
+                        TriStateGroup {
                             inputs,
-                            path: path.iter().copied().chain([index]).collect::<Vec<_>>(),
-                            expanded,
+                            version,
+                            path: path.clone(),
+                            is_expanded,
+                        }
+                    } else {
+                        div {
+                            class: "reader-settings-row",
+                            style: "padding: 0.5rem;",
+                            display: if !is_expanded { "none" },
+                            for index in 0..state.len() {
+                                InputField {
+                                    key: "{index}",
+                                    inputs,
+                                    version,
+                                    path: path.iter().copied().chain([index]).collect::<Vec<_>>(),
+                                    expanded,
+                                }
+                            }
                         }
                     }
                 }
             }
-        },
+        }
         Input::Sort {
             name,
             values,
@@ -238,6 +269,105 @@ fn InputField(
                 },
             }
         },
+    }
+}
+
+/// Fast DOM container for a group of tri-state checkboxes (e.g. 100+ genres).
+/// Uses a native click listener so toggling a checkbox updates synchronously
+/// with zero VDOM diffing or synthetic event overhead.
+#[component]
+fn TriStateGroup(
+    mut inputs: CopyValue<Vec<Input>>,
+    version: Signal<u64>,
+    path: Vec<usize>,
+    is_expanded: bool,
+) -> Element {
+    let mut container = use_signal(|| None::<WebElement>);
+    let mut rows = use_hook(|| CopyValue::new(None::<js_sys::Array>));
+    let mut listener = use_hook(|| CopyValue::new(None::<EventListenerGuard>));
+    let path_mount = path.clone();
+    let path_click = path;
+
+    use_effect(move || {
+        let _ = version();
+        let Some(el) = container.read().clone() else {
+            return;
+        };
+        let guard = inputs.peek();
+        let Some(Input::Group { state, .. }) = input_ref(&guard, &path_mount) else {
+            return;
+        };
+        let packed = fast_dom::pack_strs(
+            state.len() * 16,
+            state.iter().filter_map(|item| match item {
+                Input::State { name, .. } => Some(name.as_str()),
+                _ => None,
+            }),
+        );
+        let codes: Vec<u8> = state
+            .iter()
+            .filter_map(|item| match item {
+                Input::State { selected, .. } => Some(tristate_code(*selected)),
+                _ => None,
+            })
+            .collect();
+        rows.set(Some(fast_dom::tristate_mount(&el, &packed, &codes)));
+    });
+
+    use_drop(move || {
+        listener.set(None);
+        rows.set(None);
+    });
+
+    rsx! {
+        div {
+            class: "reader-settings-row",
+            style: "padding: 0.5rem;",
+            display: if !is_expanded { "none" },
+            onmounted: move |e| {
+                let Ok(el) = e.data().as_web_event().dyn_into::<WebElement>() else {
+                    return;
+                };
+                let path_click = path_click.clone();
+                let guard = EventListenerGuard::new(
+                    el.clone().into(),
+                    "click",
+                    false,
+                    false,
+                    Box::new(move |ev: WebEvent| {
+                        let Some(target) = ev.target() else {
+                            return;
+                        };
+                        let idx = fast_dom::closest_idx(target.as_ref(), "div");
+                        if idx < 0 {
+                            return;
+                        }
+                        let idx = idx as usize;
+                        let next_code = {
+                            let mut guard = inputs.write();
+                            let Some(Input::Group { state, .. }) = input_at(&mut guard, &path_click) else {
+                                return;
+                            };
+                            let Some(Input::State { selected, .. }) = state.get_mut(idx) else {
+                                return;
+                            };
+                            let next = match *selected {
+                                Some(TriState::Ignored) | None => TriState::Included,
+                                Some(TriState::Included) => TriState::Excluded,
+                                Some(TriState::Excluded) => TriState::Ignored,
+                            };
+                            *selected = Some(next);
+                            tristate_code(*selected)
+                        };
+                        if let Some(r) = &*rows.peek() {
+                            fast_dom::tristate_set(r, idx as u32, next_code);
+                        }
+                    }),
+                );
+                listener.set(Some(guard));
+                container.set(Some(el));
+            },
+        }
     }
 }
 
@@ -285,8 +415,6 @@ fn SortOption(
                     name: "{group}",
                     id: "{label}",
                     checked: selected.is_some(),
-                    // `e.checked()` parses the value, which is "on" for a
-                    // radio, so read the element's checked state instead.
                     onchange: move |e| {
                         let checked = e
                             .try_as_web_event()
@@ -311,7 +439,6 @@ fn SortOption(
             }
             label {
                 r#for: "{label}",
-                // Clicking the selected option flips its order.
                 onclick: move |_| {
                     if let Some((i, asc)) = selected {
                         onselect.call(Some((i, !asc)));
@@ -323,7 +450,7 @@ fn SortOption(
     }
 }
 
-/// A checkbox cycling between ignored (indeterminate), included and excluded.
+/// A standalone tri-state checkbox (outside an all-tri-state group).
 #[component]
 fn TriStateField(
     name: String,
@@ -333,9 +460,6 @@ fn TriStateField(
     let mut checkbox = use_signal(|| None::<HtmlInputElement>);
     let indeterminate = matches!(selected, None | Some(TriState::Ignored));
     let checked = selected == Some(TriState::Included);
-    // `indeterminate` is only a DOM property, not an attribute. `checked` is
-    // set here too: clicking the box toggles it natively, and the attribute
-    // diff skips it when it stays false (excluded to ignored).
     use_effect(use_reactive!(|indeterminate, checked| {
         if let Some(checkbox) = checkbox.read().as_ref() {
             checkbox.set_checked(checked);

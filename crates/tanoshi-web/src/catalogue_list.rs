@@ -1,19 +1,68 @@
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use dioxus::prelude::*;
+use dioxus::web::WebEventExt;
 use futures::{StreamExt, channel::mpsc, stream::FuturesUnordered};
 use serde::{Deserialize, Serialize};
-use wasm_bindgen::UnwrapThrowExt;
+use wasm_bindgen::{JsCast, UnwrapThrowExt};
+use web_sys::Element as WebElement;
 
 use crate::common::{Cover, Spinner, icons};
+use crate::fast_dom;
 use crate::route::Route;
 use crate::utils::{
-    is_tauri, load_session_json, local_storage, report, save_session_json, session_storage,
+    SessionSaveError, is_tauri, load_session_json, local_storage, monotonic_now_ms, report,
+    save_session_json, session_storage, use_window_listener,
 };
 use crate::{catalogue, query};
 
 const STORAGE_KEY: &str = "catalogue_list";
 const MAX_CONCURRENT_SOURCE_SEARCHES: usize = 4;
+const CHECKPOINT_INTERVAL_MS: f64 = 500.0;
+
+thread_local! {
+    /// Incremented by [`clear_saved`] so a cleared search is never restored by
+    /// a pending `dirty_save` flush during unmount or `pagehide`.
+    static SAVE_EPOCH: Cell<u64> = const { Cell::new(0) };
+}
+
+fn current_save_epoch() -> u64 {
+    SAVE_EPOCH.with(Cell::get)
+}
+
+/// Persists `state` to `sessionStorage`. If the combined payload exceeds
+/// storage quota, drops the results taking the most space until the rest fits.
+/// Dropped sources are saved as unfinished, so a reload searches them again.
+fn save_search_state(state: &SearchState) {
+    if !matches!(
+        save_session_json(STORAGE_KEY, state),
+        Err(SessionSaveError::WriteFailed)
+    ) {
+        return;
+    }
+    let mut trimmed = state.clone();
+    // Storage quotas count UTF-16 code units.
+    let mut by_size: Vec<(usize, i64)> = trimmed
+        .cover_list_map
+        .iter()
+        .filter(|(_, sm)| !sm.covers.is_empty())
+        .map(|(&id, sm)| {
+            let json = serde_json::to_string(&sm.covers).unwrap_or_default();
+            (json.encode_utf16().count(), id)
+        })
+        .collect();
+    by_size.sort_unstable();
+    while let Some((_, id)) = by_size.pop() {
+        if let Some(sm) = trimmed.cover_list_map.get_mut(&id) {
+            sm.covers.clear();
+        }
+        trimmed.unfinished.insert(id);
+        if save_session_json(STORAGE_KEY, &trimmed).is_ok() {
+            break;
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 struct Source {
@@ -42,11 +91,31 @@ struct SearchState {
     failed: BTreeSet<i64>,
 }
 
-/// Forgets the saved search.
+/// Forgets the saved search and invalidates any pending teardown save.
 pub fn clear_saved() {
+    SAVE_EPOCH.with(|e| e.set(e.get().wrapping_add(1)));
     if let Some(storage) = session_storage() {
         let _ = storage.delete(STORAGE_KEY);
     }
+}
+
+fn render_search_strip(el: &WebElement, covers: &[Cover]) {
+    if covers.is_empty() {
+        el.set_inner_html("");
+        return;
+    }
+    let mut packed = String::with_capacity(covers.len() * 64);
+    for (i, c) in covers.iter().enumerate() {
+        if i > 0 {
+            packed.push('\0');
+        }
+        fast_dom::push_packed(&mut packed, &c.href());
+        packed.push('\0');
+        fast_dom::push_packed(&mut packed, &c.cover_url);
+        packed.push('\0');
+        fast_dom::push_packed(&mut packed, &c.title);
+    }
+    fast_dom::search_set_covers(el, &packed, covers.len() as u32);
 }
 
 #[component]
@@ -54,19 +123,37 @@ pub fn CatalogueList() -> Element {
     use_hook(|| {
         let storage = local_storage();
         storage.delete(catalogue::STORAGE_KEY).unwrap_throw();
-        // Older versions saved the search here.
         storage.delete(STORAGE_KEY).unwrap_throw();
     });
-    let mut state = use_signal(|| {
-        let mut state = load_session_json::<SearchState>(STORAGE_KEY).unwrap_or_default();
-        for source in state.cover_list_map.values_mut() {
+    // Plain CopyValue holds all source results; each source row has its own
+    // version signal so finishing one source only updates that single row.
+    let mut state = use_hook(|| {
+        let mut st = load_session_json::<SearchState>(STORAGE_KEY).unwrap_or_default();
+        for source in st.cover_list_map.values_mut() {
             Cover::dedup(&mut source.covers);
         }
-        state
+        CopyValue::new(st)
     });
-    // The search box, which only becomes the keyword when submitted.
+    let mut is_search = use_signal(|| state.peek().is_search);
+    let mut source_rows = use_signal(|| {
+        state
+            .peek()
+            .cover_list_map
+            .iter()
+            .map(|(&id, m)| (id, m.name.clone()))
+            .collect::<Vec<_>>()
+    });
+    let mut row_signals = use_hook(|| CopyValue::new(BTreeMap::<i64, Signal<u64>>::new()));
+    let mut strip_els =
+        use_hook(|| CopyValue::new(BTreeMap::<i64, (Option<WebElement>, Option<WebElement>)>::new()));
     let mut draft = use_signal(|| state.peek().keyword.clone());
-    // None when loading them failed, which Retry or a search reloads.
+    let mut dirty_save = use_hook(|| CopyValue::new(None::<u64>));
+    use_window_listener("pagehide", move |_| {
+        if dirty_save.take() == Some(current_save_epoch()) {
+            save_search_state(&state.peek());
+        }
+    });
+
     let mut sources = use_resource(|| async {
         report(query::fetch_sources().await, "").map(|sources| {
             sources
@@ -79,60 +166,78 @@ pub fn CatalogueList() -> Element {
                 .collect::<Vec<_>>()
         })
     });
-    // Searches wait for a successful load, not the old list while reloading.
     let loaded = move || {
         *sources.state().read() == UseResourceState::Ready
             && matches!(*sources.read(), Some(Some(_)))
     };
     let failed = move || *sources.state().read() == UseResourceState::Ready && !loaded();
-    // Whether the sources loaded and have this one.
-    let installed = move |id: i64| {
-        loaded()
-            && sources
-                .read()
-                .iter()
-                .flatten()
-                .flatten()
-                .any(|s| s.id == id)
+
+    let mut bump_source = move |source_id: i64| {
+        if let Some(&mut mut sig) = row_signals.write().get_mut(&source_id) {
+            sig += 1;
+        }
     };
 
-    // Tells the running search that a source is to be retried.
     let mut retries = use_hook(|| CopyValue::new(None::<mpsc::UnboundedSender<()>>));
-    // Searches every source for `keyword`, a few at a time, showing each
-    // source's results as they come in. Without a keyword, it resumes the
-    // sources left unfinished for the saved keyword, keeping the results so
-    // far.
     let mut search = use_action(move |keyword: Option<String>| async move {
         let sources = sources.peek().clone().flatten().unwrap_or_default();
         let keyword = if let Some(keyword) = keyword {
-            let mut state = state.write();
-            state.keyword = keyword.clone();
-            state.cover_list_map = sources
-                .iter()
-                .map(|s| {
-                    (
-                        s.id,
-                        SourceManga {
-                            name: s.name.clone(),
-                            covers: vec![],
-                        },
-                    )
-                })
-                .collect();
-            state.unfinished = sources.iter().map(|s| s.id).collect();
-            state.failed.clear();
+            let prev_failed: Vec<i64>;
+            {
+                let mut st = state.write();
+                prev_failed = st.failed.iter().copied().collect();
+                st.keyword = keyword.clone();
+                st.cover_list_map = sources
+                    .iter()
+                    .map(|s| {
+                        (
+                            s.id,
+                            SourceManga {
+                                name: s.name.clone(),
+                                covers: vec![],
+                            },
+                        )
+                    })
+                    .collect();
+                st.unfinished = sources.iter().map(|s| s.id).collect();
+                st.failed.clear();
+            }
+            let next_rows: Vec<(i64, String)> =
+                sources.iter().map(|s| (s.id, s.name.clone())).collect();
+            source_rows.set(next_rows);
+            // Clear existing strips and restore spinners without re-rendering every row.
+            for (strip, spin) in strip_els.peek().values() {
+                if let Some(strip) = strip {
+                    strip.set_inner_html("");
+                }
+                if let Some(h) = spin.as_ref().and_then(|s| s.dyn_ref::<web_sys::HtmlElement>()) {
+                    let _ = h.style().set_property("display", "");
+                }
+            }
+            // Re-render any row that was previously failed (to clear its Retry
+            // banner and resync spinner state) or does not yet have both DOM handles.
+            for &id in sources.iter().map(|s| &s.id) {
+                let has_both = strip_els
+                    .peek()
+                    .get(&id)
+                    .is_some_and(|(s, sp)| s.is_some() && sp.is_some());
+                if !has_both || prev_failed.contains(&id) {
+                    bump_source(id);
+                }
+            }
+            // Persist immediately so a reload during an active search can resume.
+            save_search_state(&state.peek());
             keyword
         } else {
             state.peek().keyword.clone()
         };
-        save_session_json(STORAGE_KEY, &*state.peek());
+        dirty_save.set(Some(current_save_epoch()));
+        let mut last_checkpoint_ms = monotonic_now_ms();
         let (retry_sender, mut retried) = mpsc::unbounded();
         retries.set(Some(retry_sender));
         let mut searches = FuturesUnordered::new();
         let mut in_flight = BTreeSet::new();
         loop {
-            // Picked from `unfinished` each time a search finishes or a
-            // source is retried, so a retry takes a free slot at once.
             for source in &sources {
                 if searches.len() < MAX_CONCURRENT_SOURCE_SEARCHES
                     && state.peek().unfinished.contains(&source.id)
@@ -154,58 +259,89 @@ pub fn CatalogueList() -> Element {
                 _ = retried.next() => continue,
             };
             in_flight.remove(&source.id);
-            match result {
-                Ok(data) => {
-                    let mut covers = data
-                        .browse_source
-                        .into_iter()
-                        .map(|item| {
-                            Cover::new(
-                                item.id,
-                                source.id,
-                                item.path,
-                                item.title,
-                                item.cover_url,
-                                item.is_favorite,
-                                None,
-                                0,
-                            )
-                        })
-                        .collect();
-                    Cover::dedup(&mut covers);
-                    state.write().cover_list_map.insert(
-                        source.id,
-                        SourceManga {
-                            name: source.name,
-                            covers,
-                        },
-                    );
+            let mut needs_rerender = false;
+            {
+                let mut st = state.write();
+                match result {
+                    Ok(data) => {
+                        let mut covers = data
+                            .browse_source
+                            .into_iter()
+                            .map(|item| {
+                                Cover::new(
+                                    item.id,
+                                    source.id,
+                                    item.path,
+                                    item.title,
+                                    item.cover_url,
+                                    item.is_favorite,
+                                    None,
+                                    0,
+                                )
+                            })
+                            .collect();
+                        Cover::dedup(&mut covers);
+                        // Render directly into the already-mounted strip container
+                        // and hide the spinner without a Dioxus VDOM rerender.
+                        if let Some((Some(strip), Some(spin))) = strip_els.peek().get(&source.id) {
+                            render_search_strip(strip, &covers);
+                            if let Some(h) = spin.dyn_ref::<web_sys::HtmlElement>() {
+                                let _ = h.style().set_property("display", "none");
+                            }
+                        } else {
+                            needs_rerender = true;
+                        }
+                        st.cover_list_map.insert(
+                            source.id,
+                            SourceManga {
+                                name: source.name,
+                                covers,
+                            },
+                        );
+                    }
+                    Err(e) => {
+                        error!("Fetch manga from source failed: {e}");
+                        st.failed.insert(source.id);
+                        // Explicitly hide the mounted spinner in case Dioxus skips
+                        // a redundant style write after imperative DOM updates.
+                        if let Some((_, Some(spin))) = strip_els.peek().get(&source.id)
+                            && let Some(h) = spin.dyn_ref::<web_sys::HtmlElement>()
+                        {
+                            let _ = h.style().set_property("display", "none");
+                        }
+                        needs_rerender = true;
+                    }
                 }
-                Err(e) => {
-                    error!("Fetch manga from source failed: {e}");
-                    state.write().failed.insert(source.id);
-                }
+                st.unfinished.remove(&source.id);
             }
-            state.write().unfinished.remove(&source.id);
-            save_session_json(STORAGE_KEY, &*state.peek());
+            let epoch = current_save_epoch();
+            let now = monotonic_now_ms();
+            if now - last_checkpoint_ms >= CHECKPOINT_INTERVAL_MS {
+                save_search_state(&state.peek());
+                dirty_save.set(None);
+                last_checkpoint_ms = now;
+            } else {
+                dirty_save.set(Some(epoch));
+            }
+            if needs_rerender {
+                bump_source(source.id);
+            }
+        }
+        if dirty_save.take() == Some(current_save_epoch()) {
+            save_search_state(&state.peek());
         }
         dioxus::Ok(())
     });
-    // A search submitted before the sources arrived runs once they do, for
-    // the keyword submitted, not later edits.
+
     let mut queued = use_signal(|| None::<String>);
-    // Leaving the page aborted the saved search, so it resumes once the
-    // sources arrive, unless a new search replaces it.
     let mut resume = use_hook(|| {
-        let state = state.peek();
-        CopyValue::new(state.is_search && !state.unfinished.is_empty())
+        let st = state.peek();
+        CopyValue::new(st.is_search && !st.unfinished.is_empty())
     });
     use_effect(move || {
         if !loaded() {
             return;
         }
-        // Rows saved for sources uninstalled since can't be searched or
-        // opened.
         if !state.peek().cover_list_map.is_empty() {
             let installed: BTreeSet<i64> = sources
                 .peek()
@@ -214,13 +350,25 @@ pub fn CatalogueList() -> Element {
                 .flatten()
                 .map(|s| s.id)
                 .collect();
-            {
-                let mut state = state.write();
-                state.unfinished.retain(|id| installed.contains(id));
-                state.failed.retain(|id| installed.contains(id));
-                state.cover_list_map.retain(|id, _| installed.contains(id));
+            let changed = {
+                let mut st = state.write();
+                let before = st.cover_list_map.len();
+                st.unfinished.retain(|id| installed.contains(id));
+                st.failed.retain(|id| installed.contains(id));
+                st.cover_list_map.retain(|id, _| installed.contains(id));
+                st.cover_list_map.len() != before
+            };
+            if changed {
+                source_rows.set(
+                    state
+                        .peek()
+                        .cover_list_map
+                        .iter()
+                        .map(|(&id, m)| (id, m.name.clone()))
+                        .collect(),
+                );
             }
-            save_session_json(STORAGE_KEY, &*state.peek());
+            save_search_state(&state.peek());
         }
         if let Some(keyword) = queued() {
             queued.set(None);
@@ -231,11 +379,30 @@ pub fn CatalogueList() -> Element {
         }
     });
 
-    let is_search = state.read().is_search;
+    use_drop(move || {
+        if dirty_save.take() == Some(current_save_epoch()) {
+            save_search_state(&state.peek());
+        }
+        row_signals.write().clear();
+        strip_els.write().clear();
+    });
+
+    let installed_ids: BTreeSet<i64> = if loaded() {
+        sources
+            .read()
+            .iter()
+            .flatten()
+            .flatten()
+            .map(|s| s.id)
+            .collect()
+    } else {
+        BTreeSet::new()
+    };
+
     rsx! {
         div { class: "main",
             div { class: if is_tauri() { "topbar tauri" } else { "topbar" },
-                if is_search {
+                if is_search() {
                     input {
                         style: "width: 100%",
                         placeholder: "Search",
@@ -246,7 +413,6 @@ pub fn CatalogueList() -> Element {
                         onkeydown: move |e| {
                             if e.key() == Key::Named(NamedKey::Enter) {
                                 e.prevent_default();
-                                // A blank query can't be kept in the URL More opens.
                                 let keyword = draft();
                                 if keyword.is_empty() {
                                     return;
@@ -268,7 +434,10 @@ pub fn CatalogueList() -> Element {
                             search.cancel();
                             queued.set(None);
                             draft.set(String::new());
+                            dirty_save.set(None);
                             state.set(SearchState::default());
+                            is_search.set(false);
+                            source_rows.set(Vec::new());
                             clear_saved();
                             sources.restart();
                         },
@@ -279,41 +448,42 @@ pub fn CatalogueList() -> Element {
                     span { class: "title", "Catalogue" }
                     button {
                         id: "search",
-                        onclick: move |_| state.write().is_search = true,
+                        onclick: move |_| {
+                            state.write().is_search = true;
+                            is_search.set(true);
+                        },
                         icons::Outline { d: icons::SEARCH }
                     }
                 }
             }
             div { class: "topbar-spacing" }
-            if is_search {
+            if is_search() {
                 div { class: "content", style: "margin: 0.5rem",
-                    // A queued search needs the sources, and so do saved rows,
-                    // to resume, retry or open More.
                     if failed()
-                        && (queued.read().is_some() || !state.read().cover_list_map.is_empty())
+                        && (queued.read().is_some() || !state.peek().cover_list_map.is_empty())
                     {
                         RetrySources { sources }
                     } else if queued.read().is_some() {
                         Spinner {}
                     }
-                    for (source_id, source_manga) in state.read().cover_list_map.iter() {
+                    for (source_id, name) in source_rows.read().iter() {
                         SourceResults {
                             key: "{source_id}",
                             source_id: *source_id,
-                            name: source_manga.name.clone(),
-                            covers: source_manga.covers.clone(),
-                            // Searching, or waiting for the sources to resume.
-                            loading: state.read().unfinished.contains(source_id)
-                                && (search.pending() || (*resume.peek() && !failed())),
-                            failed: state.read().failed.contains(source_id),
-                            installed: installed(*source_id),
+                            name: name.clone(),
+                            state,
+                            row_signals,
+                            strip_els,
+                            installed: installed_ids.contains(source_id),
+                            search_pending: search.pending() || (*resume.peek() && !failed()),
                             on_retry: move |source_id| {
                                 {
-                                    let mut state = state.write();
-                                    state.failed.remove(&source_id);
-                                    state.unfinished.insert(source_id);
+                                    let mut st = state.write();
+                                    st.failed.remove(&source_id);
+                                    st.unfinished.insert(source_id);
                                 }
-                                save_session_json(STORAGE_KEY, &*state.peek());
+                                save_search_state(&state.peek());
+                                bump_source(source_id);
                                 if !search.pending() {
                                     search.call(None);
                                 } else if let Some(retries) = &*retries.peek() {
@@ -321,9 +491,10 @@ pub fn CatalogueList() -> Element {
                                 }
                             },
                             on_more: move |source_id| {
-                                let state = state.peek();
-                                save_session_json(STORAGE_KEY, &*state);
-                                navigator().push(Route::catalogue(source_id, Some(state.keyword.clone())));
+                                let st = state.peek();
+                                dirty_save.set(None);
+                                save_search_state(&st);
+                                navigator().push(Route::catalogue(source_id, Some(st.keyword.clone())));
                             },
                         }
                     }
@@ -381,13 +552,48 @@ fn SourceItem(source: Source) -> Element {
 fn SourceResults(
     source_id: i64,
     name: String,
-    covers: Vec<Cover>,
-    loading: bool,
-    failed: bool,
+    state: CopyValue<SearchState>,
+    mut row_signals: CopyValue<BTreeMap<i64, Signal<u64>>>,
+    mut strip_els: CopyValue<BTreeMap<i64, (Option<WebElement>, Option<WebElement>)>>,
     installed: bool,
+    search_pending: bool,
     on_more: EventHandler<i64>,
     on_retry: EventHandler<i64>,
 ) -> Element {
+    let ver = use_signal(|| 0u64);
+    let mut strip_el = use_hook(|| CopyValue::new(None::<WebElement>));
+    use_hook(move || {
+        row_signals.write().insert(source_id, ver);
+    });
+    use_effect(move || {
+        if ver() == 0 {
+            return;
+        }
+        if let Some(el) = strip_el.peek().clone() {
+            if let Some(sm) = state.peek().cover_list_map.get(&source_id) {
+                render_search_strip(&el, &sm.covers);
+            } else {
+                el.set_inner_html("");
+            }
+        }
+    });
+    use_drop(move || {
+        let _ = row_signals.try_write().map(|mut m| m.remove(&source_id));
+        let _ = strip_els.try_write().map(|mut m| m.remove(&source_id));
+    });
+
+    let _v = ver();
+    let (is_loading, is_failed) = {
+        let st = state.peek();
+        let covers_empty = st
+            .cover_list_map
+            .get(&source_id)
+            .is_none_or(|m| m.covers.is_empty());
+        let loading = st.unfinished.contains(&source_id) && search_pending;
+        let failed = st.failed.contains(&source_id);
+        (loading && covers_empty, failed)
+    };
+
     rsx! {
         div {
             div { style: "display: flex; justify-content: space-between; margin: 0.25rem;",
@@ -400,9 +606,16 @@ fn SourceResults(
                 }
             }
             div { style: "overflow-x: scroll; overflow-y: hidden; white-space: nowrap; border-radius: 0.375rem;",
-                if loading && covers.is_empty() {
+                div {
+                    style: if is_loading { "" } else { "display: none;" },
+                    onmounted: move |e| {
+                        if let Ok(el) = e.data().as_web_event().dyn_into::<WebElement>() {
+                            strip_els.write().entry(source_id).or_default().1 = Some(el);
+                        }
+                    },
                     Spinner {}
-                } else if failed {
+                }
+                if is_failed {
                     div { style: "display: flex; align-items: center; gap: 0.5rem; margin: 0.25rem;",
                         span { "Search failed" }
                         button {
@@ -413,20 +626,20 @@ fn SourceResults(
                         }
                     }
                 }
-                for cover in covers.iter() {
-                    Link {
-                        key: "{cover.id}-{cover.path}",
-                        style: "margin: 0.25rem; position: relative;",
-                        to: cover.route(),
-                        img {
-                            style: "height: 12rem; border-radius: 0.375rem;",
-                            src: "{cover.cover_url}",
-                            alt: "",
+                div {
+                    style: "display: contents;",
+                    onmounted: move |e| {
+                        if let Ok(el) = e.data().as_web_event().dyn_into::<WebElement>() {
+                            if let Some(sm) = state.peek().cover_list_map.get(&source_id)
+                                && !sm.covers.is_empty()
+                            {
+                                render_search_strip(&el, &sm.covers);
+                            }
+                            strip_el.set(Some(el.clone()));
+                            strip_els.write().entry(source_id).or_default().0 = Some(el);
                         }
-                        div { style: "position: absolute; bottom: 0px; left: 0px; font-size: 0.875rem; background-image: linear-gradient(to top, #000000aa, transparent); width: 100%; color: #f7fafc; padding-bottom: 0.25rem; padding-top: 1.75rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border-bottom-right-radius: 0.375rem; border-bottom-left-radius: 0.375rem;",
-                            span { style: "margin: 0.125rem", "{cover.title}" }
-                        }
-                    }
+                    },
+                    onclick: move |e| fast_dom::handle_delegated_link_click(&e),
                 }
             }
         }

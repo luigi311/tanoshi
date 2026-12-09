@@ -2,7 +2,7 @@ mod bottombar;
 pub use bottombar::Bottombar;
 
 mod cover;
-pub use cover::{Cover, CoverCard};
+pub use cover::{Cover, build_cover_nodes};
 
 mod spinner;
 pub use spinner::Spinner;
