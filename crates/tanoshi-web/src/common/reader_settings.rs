@@ -109,6 +109,8 @@ pub fn ReaderSettingsSheet(
     /// The manga whose settings the Save button stores, 0 for the global ones.
     #[props(default)]
     manga_id: ReadSignal<i64>,
+    #[props(default)]
+    on_change: Option<EventHandler<ReaderSettings>>,
 ) -> Element {
     use_effect(move || {
         let settings = settings();
@@ -119,6 +121,12 @@ pub fn ReaderSettingsSheet(
 
     let s = settings();
     let continuous = s.reader_mode == ReaderMode::Continous;
+    let mut apply = move |next: ReaderSettings| {
+        settings.set(next);
+        if let Some(cb) = on_change {
+            cb.call(next);
+        }
+    };
     rsx! {
         SettingsSheet { show, use_modal,
             if use_modal {
@@ -145,13 +153,21 @@ pub fn ReaderSettingsSheet(
                 label: "Reader Mode",
                 options: vec![("Continous", ReaderMode::Continous), ("Paged", ReaderMode::Paged)],
                 selected: s.reader_mode,
-                onselect: move |mode| settings.write().reader_mode = mode,
+                onselect: move |mode| {
+                    let mut next = *settings.peek();
+                    next.reader_mode = mode;
+                    apply(next);
+                },
             }
             OptionButtons {
                 label: "Padding",
                 options: vec![("Enable", true), ("Disable", false)],
                 selected: s.padding,
-                onselect: move |padding| settings.write().padding = padding,
+                onselect: move |padding| {
+                    let mut next = *settings.peek();
+                    next.padding = padding;
+                    apply(next);
+                },
                 dimmed: !continuous,
             }
             OptionButtons {
@@ -162,7 +178,11 @@ pub fn ReaderSettingsSheet(
                     ("Auto", DisplayMode::Auto),
                 ],
                 selected: s.display_mode,
-                onselect: move |mode| settings.write().display_mode = mode,
+                onselect: move |mode| {
+                    let mut next = *settings.peek();
+                    next.display_mode = mode;
+                    apply(next);
+                },
                 dimmed: continuous,
             }
             OptionButtons {
@@ -172,20 +192,32 @@ pub fn ReaderSettingsSheet(
                     ("Right to Left", Direction::RightToLeft),
                 ],
                 selected: s.direction,
-                onselect: move |direction| settings.write().direction = direction,
+                onselect: move |direction| {
+                    let mut next = *settings.peek();
+                    next.direction = direction;
+                    apply(next);
+                },
                 dimmed: continuous,
             }
             OptionButtons {
                 label: "Background",
                 options: vec![("Black", Background::Black), ("White", Background::White)],
                 selected: s.background,
-                onselect: move |background| settings.write().background = background,
+                onselect: move |background| {
+                    let mut next = *settings.peek();
+                    next.background = background;
+                    apply(next);
+                },
             }
             OptionButtons {
                 label: "Fit",
                 options: vec![("Height", Fit::Height), ("Width", Fit::Width), ("All", Fit::All)],
                 selected: s.fit,
-                onselect: move |fit| settings.write().fit = fit,
+                onselect: move |fit| {
+                    let mut next = *settings.peek();
+                    next.fit = fit;
+                    apply(next);
+                },
             }
         }
     }
