@@ -1,4 +1,4 @@
-# ![icon](https://raw.githubusercontent.com/luigi311/tanoshi/main/crates/tanoshi-web/static/icons/tanoshi.png) Tanoshi
+# ![icon](https://raw.githubusercontent.com/luigi311/tanoshi/main/crates/tanoshi-web/public/icons/tanoshi.png) Tanoshi
 Selfhosted web manga reader.
 
 
@@ -24,7 +24,7 @@ Download from [release page](https://github.com/luigi311/tanoshi/releases) or [d
 If you don't plan to host Tanoshi and use from single device you can download desktop version. Download `.msi` for windows, `.deb` or `.AppImage` for linux, `.dmg` for mac.
 
 ## Documentation
-See [Configuration](CONFIGURATION.md) for extension concurrency and timeout settings.
+See [Configuration](CONFIGURATION.md) for extension concurrency and timeout settings, and [Development](DEVELOPMENT.md) for building and running Tanoshi from source.
 
 ### Screenshot
 Head over to [screenshots](https://luigi311.github.io/tanoshi/screenshots/) section on website to see screenshot.

@@ -19,7 +19,8 @@ level = "z"
 # Client side routing: serve index.html for unknown paths.
 index_on_404 = true
 
-# `dx serve` forwards API requests to a tanoshi server on its default port.
+# `dx serve` forwards API requests to a tanoshi server on port 3030 (see
+# DEVELOPMENT.md).
 [[web.proxy]]
 backend = "http://localhost:3030/graphql"
 
