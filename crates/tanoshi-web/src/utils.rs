@@ -82,6 +82,61 @@ impl<T: PartialEq + 'static> SetNeq<T> for Signal<T> {
     }
 }
 
+/// Non-generic DOM event listener guard that runs inside the Dioxus runtime
+/// and removes itself on drop. Keeping `handler` boxed avoids monomorphizing
+/// `Closure::new(Runtime::wrap_closure(...))` per call site.
+pub struct EventListenerGuard {
+    target: web_sys::EventTarget,
+    event: &'static str,
+    capture: bool,
+    closure: Closure<dyn FnMut(web_sys::Event)>,
+}
+
+impl EventListenerGuard {
+    pub fn new(
+        target: web_sys::EventTarget,
+        event: &'static str,
+        capture: bool,
+        passive: bool,
+        handler: Box<dyn FnMut(web_sys::Event)>,
+    ) -> Self {
+        let scope = Runtime::current().try_current_scope_id();
+        let handler = std::cell::RefCell::new(handler);
+        let closure: Closure<dyn FnMut(web_sys::Event)> =
+            Closure::new(Runtime::wrap_closure(move |event| {
+                if let Some(scope) = scope {
+                    Runtime::current().in_scope(scope, || (handler.borrow_mut())(event));
+                } else {
+                    (handler.borrow_mut())(event);
+                }
+            }));
+        let options = web_sys::AddEventListenerOptions::new();
+        options.set_capture(capture);
+        options.set_passive(passive);
+        let _ = target.add_event_listener_with_callback_and_add_event_listener_options(
+            event,
+            closure.as_ref().unchecked_ref(),
+            &options,
+        );
+        Self {
+            target,
+            event,
+            capture,
+            closure,
+        }
+    }
+}
+
+impl Drop for EventListenerGuard {
+    fn drop(&mut self) {
+        let _ = self.target.remove_event_listener_with_callback_and_bool(
+            self.event,
+            self.closure.as_ref().unchecked_ref(),
+            self.capture,
+        );
+    }
+}
+
 /// Adds a listener on `window` for as long as the calling component is
 /// mounted. The handler runs inside the Dioxus runtime, so it can use signals.
 pub fn use_window_listener(event: &'static str, handler: impl FnMut(web_sys::Event) + 'static) {
@@ -93,34 +148,15 @@ pub fn use_window_listener_with(
     passive: bool,
     handler: impl FnMut(web_sys::Event) + 'static,
 ) {
-    struct Listener {
-        event: &'static str,
-        closure: Closure<dyn FnMut(web_sys::Event)>,
-    }
-
-    impl Drop for Listener {
-        fn drop(&mut self) {
-            let _ = window().remove_event_listener_with_callback(
-                self.event,
-                self.closure.as_ref().unchecked_ref(),
-            );
-        }
-    }
-
     let listener = use_hook(move || {
-        let handler = std::cell::RefCell::new(handler);
-        let closure: Closure<dyn FnMut(web_sys::Event)> =
-            Closure::new(Runtime::wrap_closure(move |event| {
-                (handler.borrow_mut())(event)
-            }));
-        let options = web_sys::AddEventListenerOptions::new();
-        options.set_passive(passive);
-        let _ = window().add_event_listener_with_callback_and_add_event_listener_options(
+        let target: web_sys::EventTarget = window().into();
+        CopyValue::new(Some(EventListenerGuard::new(
+            target,
             event,
-            closure.as_ref().unchecked_ref(),
-            &options,
-        );
-        CopyValue::new(Some(Listener { event, closure }))
+            false,
+            passive,
+            Box::new(handler),
+        )))
     });
     use_drop(move || {
         let mut listener = listener;
@@ -156,10 +192,31 @@ pub fn load_session_json<T: serde::de::DeserializeOwned>(key: &str) -> Option<T>
     serde_json::from_str(&value).ok()
 }
 
-pub fn save_session_json<T: serde::Serialize>(key: &str, value: &T) {
-    if let (Some(storage), Ok(value)) = (session_storage(), serde_json::to_string(value)) {
-        let _ = storage.set_item(key, &value);
-    }
+pub enum SessionSaveError {
+    /// Nothing can be saved, however small.
+    Unavailable,
+    /// The write was refused, which a smaller value may avoid.
+    WriteFailed,
+}
+
+pub fn save_session_json<T: serde::Serialize>(
+    key: &str,
+    value: &T,
+) -> Result<(), SessionSaveError> {
+    let storage = session_storage().ok_or(SessionSaveError::Unavailable)?;
+    let value = serde_json::to_string(value).map_err(|_| SessionSaveError::Unavailable)?;
+    storage
+        .set_item(key, &value)
+        .map_err(|_| SessionSaveError::WriteFailed)
+}
+
+/// Monotonic timestamp in milliseconds from `performance.now()`, falling back
+/// to `Date.now()` if `performance` is unavailable.
+pub fn monotonic_now_ms() -> f64 {
+    window()
+        .performance()
+        .map(|p| p.now())
+        .unwrap_or_else(js_sys::Date::now)
 }
 
 /// The key for settings saved globally under `key`, or for one manga when
@@ -195,17 +252,70 @@ pub fn replace_url(url: &str) {
 }
 
 pub fn parse_date(value: &str) -> Option<chrono::NaiveDateTime> {
-    chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f").ok()
+    parse_iso_naive(value)
+        .or_else(|| chrono::NaiveDateTime::parse_from_str(value, "%Y-%m-%dT%H:%M:%S%.f").ok())
 }
 
-pub fn days_ago(at: chrono::NaiveDateTime) -> String {
+/// Fast path for ISO-8601 `YYYY-MM-DDTHH:MM:SS(.frac)` returned by the server,
+/// avoiding chrono's format-string parser on thousands of chapters/covers.
+fn parse_iso_naive(s: &str) -> Option<chrono::NaiveDateTime> {
+    let b = s.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let d4 = |i: usize| -> Option<i32> {
+        let mut v = 0i32;
+        for &c in &b[i..i + 4] {
+            if !c.is_ascii_digit() {
+                return None;
+            }
+            v = v * 10 + (c - b'0') as i32;
+        }
+        Some(v)
+    };
+    let d2 = |i: usize| -> Option<u32> {
+        let (a, c) = (b[i], b[i + 1]);
+        if !a.is_ascii_digit() || !c.is_ascii_digit() {
+            return None;
+        }
+        Some(((a - b'0') * 10 + (c - b'0')) as u32)
+    };
+    let year = d4(0)?;
+    let month = d2(5)?;
+    let day = d2(8)?;
+    let hour = d2(11)?;
+    let min = d2(14)?;
+    let sec = d2(17)?;
+    let nano = if b.len() == 19 {
+        0
+    } else if b[19] == b'.' && b.len() > 20 && b.len() <= 29 {
+        let mut n = 0u32;
+        let mut scale = 100_000_000u32;
+        for &c in &b[20..] {
+            if !c.is_ascii_digit() {
+                return None;
+            }
+            n += (c - b'0') as u32 * scale;
+            scale /= 10;
+        }
+        n
+    } else {
+        return None;
+    };
+    chrono::NaiveDate::from_ymd_opt(year, month, day)?.and_hms_nano_opt(hour, min, sec, nano)
+}
+
+pub fn today_utc_date() -> chrono::NaiveDate {
     let timestamp = js_sys::Date::now();
     let secs: i64 = (timestamp / 1000.0).floor() as i64;
     let nanos: u32 = (timestamp as u32 % 1000) * 1_000_000;
-    let today = chrono::DateTime::from_timestamp(secs, nanos)
-        .map(|dt| dt.naive_utc())
-        .unwrap_or_default();
-    let days = today.date().signed_duration_since(at.date()).num_days();
+    chrono::DateTime::from_timestamp(secs, nanos)
+        .map(|dt| dt.naive_utc().date())
+        .unwrap_or_default()
+}
+
+pub fn days_ago_from(today: chrono::NaiveDate, at: chrono::NaiveDateTime) -> String {
+    let days = today.signed_duration_since(at.date()).num_days();
 
     if days == 0 {
         "Today".to_string()
@@ -221,39 +331,32 @@ pub fn days_ago(at: chrono::NaiveDateTime) -> String {
 }
 
 pub fn proxied_image_url(image_url: &str, source_id: i64) -> String {
-    format!("{}/{image_url}?source_id={}", image_proxy_host(), source_id)
+    IMAGE_PROXY_HOST.with(|host| format!("{}/{image_url}?source_id={source_id}", host.borrow()))
 }
 
 pub fn initialize_urls() {
-    match js_sys::eval("window.__TAURI__") {
-        Ok(val) if !val.is_undefined() => {
-            IS_TAURI.with(|s| *s.borrow_mut() = true);
-        }
-        _ => {}
-    };
+    let win = window();
+    if js_sys::Reflect::get(&win, &JsValue::from_str("__TAURI__"))
+        .is_ok_and(|val| !val.is_undefined())
+    {
+        IS_TAURI.with(|s| *s.borrow_mut() = true);
+    }
 
-    let image_proxy_host = match js_sys::eval("window.__TANOSHI_PORT__") {
-        Ok(val) if !val.is_undefined() => {
-            format!(
-                "http://localhost:{}/image",
-                val.as_f64().unwrap_or_default() as i64
-            )
-        }
-        _ => "/image".to_string(),
+    let tanoshi_port = js_sys::Reflect::get(&win, &JsValue::from_str("__TANOSHI_PORT__"))
+        .ok()
+        .filter(|val| !val.is_undefined())
+        .map(|val| val.as_f64().unwrap_or_default() as i64);
+
+    let image_proxy_host = match tanoshi_port {
+        Some(port) => format!("http://localhost:{port}/image"),
+        None => "/image".to_string(),
     };
 
     IMAGE_PROXY_HOST.with(|s| *s.borrow_mut() = image_proxy_host);
 
-    let graphql_host = match js_sys::eval("window.__TANOSHI_PORT__") {
-        Ok(val) if !val.is_undefined() => {
-            format!(
-                "http://localhost:{}",
-                val.as_f64().unwrap_or_default() as i64
-            )
-        }
-        _ => window()
-            .document()
-            .unwrap_throw()
+    let graphql_host = match tanoshi_port {
+        Some(port) => format!("http://localhost:{port}"),
+        None => document()
             .location()
             .unwrap_throw()
             .origin()
@@ -266,42 +369,39 @@ pub fn initialize_urls() {
 }
 
 pub fn format_number_title(number: f64, title: &str) -> String {
-    let mut cleaned_title = title.to_string();
+    let mut cleaned = title;
 
     // remove a known chapter prefix from the title, e.g. "Chapter 12: Foo"
-    for prefix in ["Chapter "] {
-        if let Some(stripped) = cleaned_title.strip_prefix(prefix) {
-            cleaned_title = stripped.trim().to_string();
-            break;
-        }
+    if let Some(stripped) = cleaned.strip_prefix("Chapter ") {
+        cleaned = stripped.trim();
     }
 
     // remove the chapter number itself (e.g. "12 - Foo" or "12.0: Foo"), but
     // only when the whole leading numeric token equals the chapter number and
     // ends at a boundary, so chapter 1 does not eat the "10" in "10 Years"
-    let token_len = cleaned_title
+    let token_len = cleaned
         .find(|c: char| !c.is_ascii_digit() && c != '.')
-        .unwrap_or(cleaned_title.len());
-    let at_boundary = cleaned_title[token_len..]
+        .unwrap_or(cleaned.len());
+    let at_boundary = cleaned[token_len..]
         .chars()
         .next()
         .is_none_or(|c| c.is_whitespace() || c == ':' || c == '-');
-    if at_boundary && cleaned_title[..token_len].parse::<f64>().ok() == Some(number) {
-        cleaned_title = cleaned_title[token_len..].trim().to_string();
+    if at_boundary && cleaned[..token_len].parse::<f64>().ok() == Some(number) {
+        cleaned = cleaned[token_len..].trim();
     }
 
     // remove a leading separator, e.g. ": Foo" or "- Foo"
     for separator in [":", "-"] {
-        if let Some(stripped) = cleaned_title.strip_prefix(separator) {
-            cleaned_title = stripped.trim().to_string();
+        if let Some(stripped) = cleaned.strip_prefix(separator) {
+            cleaned = stripped.trim();
             break;
         }
     }
 
-    if cleaned_title.is_empty() {
+    if cleaned.is_empty() {
         format!("Ch {number}")
     } else {
-        format!("Ch {number}: {cleaned_title}")
+        format!("Ch {number}: {cleaned}")
     }
 }
 
@@ -309,12 +409,8 @@ pub fn is_tauri() -> bool {
     IS_TAURI.with(|v| *v.borrow())
 }
 
-pub fn image_proxy_host() -> String {
-    IMAGE_PROXY_HOST.with(|v| v.borrow().clone())
-}
-
-pub fn graphql_host() -> String {
-    GRAPHQL_HOST.with(|v| v.borrow().clone())
+pub fn with_graphql_host<R>(f: impl FnOnce(&str) -> R) -> R {
+    GRAPHQL_HOST.with(|v| f(&v.borrow()))
 }
 
 pub fn graphql_ws_host() -> String {

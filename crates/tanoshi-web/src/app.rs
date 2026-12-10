@@ -1,12 +1,12 @@
 use dioxus::prelude::*;
 use gloo_timers::future::TimeoutFuture;
-use wasm_bindgen::UnwrapThrowExt;
+use wasm_bindgen::{JsCast, UnwrapThrowExt};
 
 use crate::{
-    common::{Bottombar, LibrarySettings, ServerStatus, Snackbar},
+    common::{Bottombar, LibrarySettings, ServerStatus, Snackbar, snackbar},
     query,
     route::Route,
-    utils::{local_storage, report},
+    utils::{local_storage, report, use_window_listener},
 };
 
 /// App wide state, provided by [`AppShell`].
@@ -15,6 +15,9 @@ pub struct AppState {
     /// The latest status request, `Some(None)` when it failed.
     server_status: Resource<Option<ServerStatus>>,
     last_status: CopyValue<Option<ServerStatus>>,
+    /// Bumped on sign-in / sign-out so token-gated components update immediately
+    /// without waiting for the `server_status` request to complete.
+    auth_rev: Signal<u64>,
 }
 
 impl AppState {
@@ -30,7 +33,34 @@ impl AppState {
     }
 
     pub fn refresh_server_status(mut self) {
+        query::clear_prefetched();
+        let next = *self.auth_rev.peek() + 1;
+        self.auth_rev.set(next);
         self.server_status.restart();
+    }
+
+    /// The server accepted a sign-in, which confirms the session: shows the
+    /// pages right away instead of after the refresh.
+    pub fn signed_in(mut self) {
+        if let Some(mut status) = self.server_status() {
+            status.loggedin = true;
+            self.last_status.set(Some(status.clone()));
+            self.server_status.set(Some(Some(status)));
+        }
+        self.refresh_server_status();
+    }
+
+    /// Forgets the session, which unmounts the pages and the subscription
+    /// until the server confirms the token that is stored now.
+    fn recheck_session(mut self) {
+        self.last_status.set(None);
+        self.server_status.clear();
+        self.refresh_server_status();
+    }
+
+    /// The last check failed and no earlier one says whether there is a session.
+    fn check_failed(&self) -> bool {
+        matches!(*self.server_status.read(), Some(None)) && self.server_status().is_none()
     }
 }
 
@@ -59,41 +89,62 @@ pub fn AppShell() -> Element {
         }
         status
     });
+    let auth_rev = use_signal(|| 0u64);
     let app = use_context_provider(|| AppState {
         server_status,
         last_status,
+        auth_rev,
     });
 
-    // Only a successful status redirects: a failed refresh says nothing
-    // about whether the stored token is valid.
-    use_effect(move || {
-        let Some(Some(status)) = server_status.read().clone() else {
+    let on_login = route == Route::Login {};
+    // Follows the route too, as going back from the login page leads to a page
+    // that stays closed. A failed refresh says nothing about whether the stored
+    // token is valid, so the last known status still counts.
+    use_effect(use_reactive!(|on_login| {
+        let Some(status) = app.server_status() else {
             return;
         };
         trace!("server_status: {status:?}");
+        if status.activated && status.loggedin {
+            return;
+        }
         if !status.activated {
             info!("server inactivated, go to login");
             local_storage().delete("token").unwrap_throw();
-            navigator().push(Route::Login {});
-        } else if !status.loggedin {
-            navigator().push(Route::Login {});
+        }
+        query::clear_prefetched();
+        if !on_login {
+            snackbar::clear();
+            // Replaces the closed page, so going back does not return to it.
+            navigator().replace(Route::Login {});
+        }
+    }));
+
+    // Fires only for changes made by other tabs. No key means they cleared the
+    // whole storage.
+    use_window_listener("storage", move |e| {
+        if e.dyn_ref::<web_sys::StorageEvent>()
+            .is_some_and(|e| e.key().is_none_or(|key| key == "token"))
+        {
+            app.recheck_session();
         }
     });
 
-    let status = app.server_status();
-    // Read on each status refresh, which signing in and out both do.
-    let token = local_storage()
-        .get("token")
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    // A stored token may have expired, so pages wait for the server to confirm
+    // the session. Data that is safe to prefetch is on its way meanwhile.
+    let show_outlet = app.server_status().is_some_and(|status| {
+        (status.activated && status.loggedin) || on_login
+    });
     rsx! {
-        if let Some(status) = status {
+        if show_outlet {
             Outlet::<Route> {}
-            if status.activated && status.loggedin && !token.is_empty() {
-                RecentUpdatesSubscription { token }
+        } else if app.check_failed() {
+            div { class: "load-more-btn",
+                div { "Cannot check the server status" }
+                button { onclick: move |_| app.recheck_session(), "Retry" }
             }
         }
+        UpdatesSubGate {}
         if route.has_bottombar() {
             div { class: "bottombar-spacing" }
             Bottombar {}
@@ -102,10 +153,27 @@ pub fn AppShell() -> Element {
     }
 }
 
+#[component]
+fn UpdatesSubGate() -> Element {
+    let app = use_context::<AppState>();
+    let _rev = (app.auth_rev)();
+    let Some(status) = app.server_status() else {
+        return rsx! {};
+    };
+    let token = local_storage()
+        .get("token")
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    if status.activated && status.loggedin && !token.is_empty() {
+        rsx! { RecentUpdatesSubscription { token } }
+    } else {
+        rsx! {}
+    }
+}
+
 /// Keeps the recent updates subscription open, which shows notifications for
-/// new chapters, reconnecting every 30 seconds after it drops. The server
-/// ties the subscription to the account that opened it, so a new `token`
-/// reconnects.
+/// new chapters, reconnecting every 30 seconds after it drops.
 #[component]
 fn RecentUpdatesSubscription(token: String) -> Element {
     use_resource(use_reactive!(|token| async move {

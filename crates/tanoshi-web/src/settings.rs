@@ -1,10 +1,16 @@
+use std::fmt::Write as _;
+
 use dioxus::prelude::*;
+use dioxus::web::WebEventExt;
+use wasm_bindgen::JsCast;
+use web_sys::Element as WebElement;
 
 use crate::app::AppState;
 use crate::common::{
     ChapterSettings, ChapterSettingsSheet, LibrarySettings, LibrarySettingsSheet, ReaderSettings,
     ReaderSettingsSheet, Spinner, icons,
 };
+use crate::fast_dom;
 use crate::query;
 use crate::route::Route;
 use crate::utils::{detach_report, go_back, is_pending, is_tauri, report};
@@ -102,7 +108,6 @@ struct Me {
 
 #[component]
 pub fn SettingsHome() -> Element {
-    let app = use_context::<AppState>();
     let me = use_resource(|| async {
         report(query::fetch_me().await, "").map(|me| Me {
             id: me.id,
@@ -112,10 +117,6 @@ pub fn SettingsHome() -> Element {
     });
     let me = me.read().clone().flatten();
     let is_admin = me.as_ref().is_some_and(|me| me.is_admin);
-    let version = app
-        .server_status()
-        .map(|status| status.version)
-        .unwrap_or_default();
 
     rsx! {
         div { class: "content",
@@ -154,9 +155,19 @@ pub fn SettingsHome() -> Element {
                     a { class: "list-item", href, target: "_blank", "{label}" }
                 }
             }
-            span { style: "font-size: small", "v{version}" }
+            ServerVersion {}
         }
     }
+}
+
+#[component]
+fn ServerVersion() -> Element {
+    let app = use_context::<AppState>();
+    let version = app
+        .server_status()
+        .map(|status| status.version)
+        .unwrap_or_default();
+    rsx! { span { style: "font-size: small", "v{version}" } }
 }
 
 #[component]
@@ -240,32 +251,84 @@ pub fn SettingsSources() -> Element {
         }
         dioxus::Ok(())
     });
-    let (installed, available) = match &*sources.read() {
-        Some(Some(sources)) => (sources.installed.clone(), sources.available.clone()),
-        _ => Default::default(),
+    let mut installed_ul = use_signal(|| None::<WebElement>);
+    let mut available_ul = use_signal(|| None::<WebElement>);
+    let mut is_busy = use_hook(|| CopyValue::new(false));
+
+    use_effect(move || {
+        let Some(inst_ul) = installed_ul.read().clone() else {
+            return;
+        };
+        let Some(avail_ul) = available_ul.read().clone() else {
+            return;
+        };
+        let guard = sources.read();
+        let Some(data) = guard.as_ref().and_then(Option::as_ref) else {
+            if guard.is_some() {
+                inst_ul.set_inner_html("");
+                avail_ul.set_inner_html("");
+            }
+            return;
+        };
+        let busy = *is_busy.peek();
+        render_source_list(&inst_ul, &data.installed, true, busy);
+        render_source_list(&avail_ul, &data.available, false, busy);
+    });
+
+    use_effect(move || {
+        let busy = install.pending();
+        is_busy.set(busy);
+        if let Some(ul) = installed_ul.read().as_ref() {
+            fast_dom::sources_set_busy(ul, busy);
+        }
+        if let Some(ul) = available_ul.read().as_ref() {
+            fast_dom::sources_set_busy(ul, busy);
+        }
+    });
+
+    let handle_click = move |e: Event<MouseData>| {
+        let raw = e.data().as_web_event();
+        if let Some(target) = raw.target()
+            && let Some(sid_str) =
+                fast_dom::closest_attr(target.as_ref(), "button[data-sid]", "data-sid")
+            && let Ok(id) = sid_str.parse::<i64>()
+        {
+            let update =
+                fast_dom::closest_attr(target.as_ref(), "button[data-sid]", "data-upd")
+                    .as_deref()
+                    == Some("1");
+            if !install.pending() {
+                install.call(id, update);
+            }
+            return;
+        }
+        fast_dom::handle_delegated_link_click(&e);
     };
 
     rsx! {
         div { class: "content",
-            for (title, list) in [("Installed", installed), ("Available", available)] {
-                div {
-                    h1 { "{title}" }
-                    ul { class: "list group",
-                        for source in list {
-                            SourceRow {
-                                key: "{source.id}",
-                                source,
-                                busy: install.pending(),
-                                // One write at a time: a new call would
-                                // cancel the refresh after the running one.
-                                oninstall: move |(id, update)| {
-                                    if !install.pending() {
-                                        install.call(id, update);
-                                    }
-                                },
-                            }
+            div {
+                h1 { "Installed" }
+                ul {
+                    class: "list group",
+                    onmounted: move |e| {
+                        if let Ok(el) = e.data().as_web_event().dyn_into::<WebElement>() {
+                            installed_ul.set(Some(el));
                         }
-                    }
+                    },
+                    onclick: handle_click,
+                }
+            }
+            div {
+                h1 { "Available" }
+                ul {
+                    class: "list group",
+                    onmounted: move |e| {
+                        if let Ok(el) = e.data().as_web_event().dyn_into::<WebElement>() {
+                            available_ul.set(Some(el));
+                        }
+                    },
+                    onclick: handle_click,
                 }
             }
         }
@@ -275,39 +338,24 @@ pub fn SettingsSources() -> Element {
     }
 }
 
-#[component]
-fn SourceRow(source: Source, busy: bool, oninstall: EventHandler<(i64, bool)>) -> Element {
-    let id = source.id;
-    let detail = rsx! {
-        img {
-            style: "width: 2.5rem; height: 2.5rem; margin-right: 0.5rem;",
-            src: "{source.icon}",
+fn render_source_list(ul: &WebElement, list: &[Source], installed: bool, busy: bool) {
+    let mut packed = String::with_capacity(list.len() * 48);
+    let mut has_updates = Vec::with_capacity(list.len());
+    for (i, s) in list.iter().enumerate() {
+        if i > 0 {
+            packed.push('\0');
         }
-        div { style: "display: flex; flex-direction: column;",
-            span { "{source.name}" }
-            span { "{source.version}" }
-        }
-    };
-    rsx! {
-        li { class: "list-item",
-            if source.installed {
-                Link {
-                    style: "display: flex; width: 100%;",
-                    to: Route::SettingsSource { source_id: id },
-                    {detail}
-                }
-            } else {
-                div { style: "display: flex; width: 100%;", {detail} }
-            }
-            if source.installed && source.has_update {
-                button { disabled: busy, onclick: move |_| oninstall.call((id, true)), "Update" }
-            } else if !source.installed {
-                button { disabled: busy, onclick: move |_| oninstall.call((id, false)), "Install" }
-            } else {
-                div {}
-            }
-        }
+        // As text, since a JS number cannot hold every i64.
+        let _ = write!(&mut packed, "{}", s.id);
+        packed.push('\0');
+        fast_dom::push_packed(&mut packed, &s.name);
+        packed.push('\0');
+        fast_dom::push_packed(&mut packed, &s.version);
+        packed.push('\0');
+        fast_dom::push_packed(&mut packed, &s.icon);
+        has_updates.push(u8::from(s.has_update));
     }
+    fast_dom::sources_render(ul, &packed, &has_updates, installed, busy);
 }
 
 #[derive(Clone, PartialEq)]

@@ -31,6 +31,8 @@ test("image updates preserve unrelated reader pages", { timeout: 60000 }, async 
   assert.ok(fs.existsSync(path.join(dist, "index.html")), "build tanoshi-web before running this test");
   const pendingImages = new Map();
   let shortPanels = false;
+  let loggedIn = true;
+  let lastLoginVariables = null;
   const server = http.createServer((request, response) => {
     const pathname = new URL(request.url, "http://fixture").pathname;
     // Hold images so load/error events can be tested independently.
@@ -52,14 +54,28 @@ test("image updates preserve unrelated reader pages", { timeout: 60000 }, async 
       let body = "";
       request.on("data", (chunk) => { body += chunk; });
       request.on("end", () => {
-        const { operationName } = JSON.parse(body);
+        const { operationName, variables } = JSON.parse(body);
+        if (operationName === "UserLogin") lastLoginVariables = variables;
+        const signedIn = request.headers.authorization === "Bearer new-token";
         const results = {
-          FetchServerStatus: { serverStatus: { activated: true, loggedin: true, version: "test" } },
+          FetchServerStatus: { serverStatus: { activated: true, loggedin: loggedIn || signedIn, version: signedIn ? "signed-in" : "test" } },
+          UserLogin: { login: "new-token" },
           FetchChapter: { chapter: {
             title: "Reader fixture", number: 1, prev: null, next: null,
             source: { id: 1, url: "https://fixture.invalid" },
             manga: { id: 1, title: "Reader fixture" },
             pages: Array.from({ length: pageCount }, (_, index) => `page-${index}.png`),
+          } },
+          FetchMangaDetail: { manga: {
+            id: 1, title: "Reader fixture", author: ["Author"], genre: ["Action"],
+            coverUrl: "page-0.png", description: "Fixture", status: "Ongoing", isFavorite: true,
+            link: "https://fixture.invalid", source: { id: 1, name: "Source 1", icon: "" },
+            trackers: [], nextChapter: null,
+            chapters: [
+              { id: 101, title: "Opening", number: 1, scanlator: "Scan", uploaded: "2026-01-01T00:00:00",
+                readProgress: { at: "2026-01-02T00:00:00", lastPage: 2, isComplete: false },
+                downloadedPath: null, downloadStatus: null },
+            ],
           } },
           UpdatePageReadAt: { updatePageReadAt: 1 },
         };
@@ -97,6 +113,7 @@ test("image updates preserve unrelated reader pages", { timeout: 60000 }, async 
 
   let sequence = 0, buffer = "", stderr = "";
   const calls = new Map();
+  const sessionExceptions = new Map();
   const rejectCalls = (error) => {
     for (const call of calls.values()) call.reject(error);
     calls.clear();
@@ -114,6 +131,9 @@ test("image updates preserve unrelated reader pages", { timeout: 60000 }, async 
       if (call) {
         calls.delete(message.id);
         message.error ? call.reject(new Error(JSON.stringify(message.error))) : call.resolve(message.result);
+      } else if (message.method === "Runtime.exceptionThrown" && sessionExceptions.has(message.sessionId)) {
+        const d = message.params.exceptionDetails;
+        sessionExceptions.get(message.sessionId).push(d.exception?.description || d.text);
       }
     }
   });
@@ -127,6 +147,7 @@ test("image updates preserve unrelated reader pages", { timeout: 60000 }, async 
     await t.test(mode, async (t) => {
       pendingImages.clear();
       shortPanels = false;
+      loggedIn = true;
       const { browserContextId } = await call("Target.createBrowserContext");
       t.after(() => call("Target.disposeBrowserContext", { browserContextId }));
       const { targetId } = await call("Target.createTarget", { url: "about:blank", browserContextId });
@@ -207,6 +228,7 @@ test("image updates preserve unrelated reader pages", { timeout: 60000 }, async 
           // Retrying restores an unresolved current page while the next page still has an error.
           await evaluate('document.getElementById("0").querySelector("button").click()');
           await until('document.getElementById("0")?.tagName === "IMG"');
+          assert.ok(await evaluate('document.getElementById("0").getAttribute("src")'), "retrying a failed visible page must immediately set src");
           assert.deepEqual(await visiblePages(), ["0"]);
           await evaluate('document.getElementById("next").click()');
           await until('location.hash === "#2"');
@@ -248,6 +270,20 @@ test("image updates preserve unrelated reader pages", { timeout: 60000 }, async 
           await evaluate('document.getElementById("next").click()');
           await until('location.hash === "#3"');
           assert.deepEqual(await evaluate("changes"), { added: 0, removed: 0 });
+          if (mode === "double late previous landscape") {
+            // Page 2 is portrait and page 3 is still unloaded, so failing and retrying page 2
+            // leaves DoublePageLayout completely unchanged (show_second stays false).
+            const originalSrc = await evaluate('document.getElementById("2").getAttribute("src")');
+            assert.ok(originalSrc, "the page must have a src before it fails");
+            await evaluate('document.getElementById("2").dispatchEvent(new Event("error"))');
+            await until('document.getElementById("2")?.querySelector("button")');
+            assert.deepEqual(await visiblePages(), ["2"]);
+            await evaluate('document.getElementById("2").querySelector("button").click()');
+            await until('document.getElementById("2")?.tagName === "IMG"');
+            assert.equal(await evaluate('document.getElementById("2").getAttribute("src")'), originalSrc,
+              "retrying a failed double page when layout is unchanged must restore its src");
+            assert.deepEqual(await visiblePages(), ["2"], "the retried page must stay visible");
+          }
           return;
         }
         const spread = await evaluate(`({
@@ -340,4 +376,110 @@ test("image updates preserve unrelated reader pages", { timeout: 60000 }, async 
       assert.equal(await evaluate('document.querySelectorAll("#page-list img")[10].getAttribute("src")'), null);
     });
   }
+
+  await t.test("chapter click and touch open reader", async (t) => {
+    pendingImages.clear();
+    shortPanels = true;
+    const { browserContextId } = await call("Target.createBrowserContext");
+    t.after(() => call("Target.disposeBrowserContext", { browserContextId }));
+    const { targetId } = await call("Target.createTarget", { url: "about:blank", browserContextId });
+    const { sessionId } = await call("Target.attachToTarget", { targetId, flatten: true });
+    const rpc = (method, params) => call(method, params, sessionId);
+    const evaluate = async (expression) => {
+      const result = await rpc("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+      if (result.exceptionDetails) throw new Error(JSON.stringify(result.exceptionDetails));
+      return result.result.value;
+    };
+    const until = async (expression) => {
+      for (let attempt = 0; attempt < 100; attempt++) {
+        if (await evaluate(expression)) return;
+        await delay(50);
+      }
+      assert.fail(`Timed out waiting for ${expression}`);
+    };
+    await rpc("Page.enable");
+    // Paged mode shows one page at the size of the viewport, whatever its image's.
+    await rpc("Page.addScriptToEvaluateOnNewDocument", { source: `
+      localStorage.setItem("token", "test");
+      localStorage.setItem("settings:reader", JSON.stringify({
+        reader_mode: "Paged", display_mode: "Single", padding: false, direction: "LeftToRight", background: "White", fit: "All"
+      }));
+    ` });
+    const bookmarkOpened = async (gesture) => {
+      await until('location.pathname === "/chapter/101" && location.hash === "#3"');
+      await until(`document.querySelectorAll("#page-list img").length === ${pageCount}`);
+      await until('document.querySelectorAll("#page-list img")[2].naturalWidth > 0');
+      const displayed = await evaluate(`[...document.querySelectorAll("#page-list img")].filter(img => {
+        const rect = img.getBoundingClientRect();
+        return rect.height > 0 && rect.top < innerHeight && rect.bottom > 0;
+      }).map(img => new URL(img.src).pathname)`);
+      assert.deepEqual(displayed, ["/image/page-2.png"], `${gesture} must display the bookmarked page`);
+    };
+    await rpc("Page.navigate", { url: `${origin}/manga/1` });
+    await until('document.querySelector("#chapters li span")');
+    // Mouse click on chapter row opens reader at saved page.
+    await evaluate(`
+      const el = document.querySelector("#chapters li span");
+      el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true }));
+      el.dispatchEvent(new MouseEvent("mouseup", { bubbles: true, cancelable: true }));
+    `);
+    await bookmarkOpened("a click");
+    // Go back and verify touch tap (including text-node target) opens reader too.
+    await evaluate("history.back()");
+    await until('location.pathname === "/manga/1" && !!document.querySelector("#chapters li span")');
+    await evaluate(`
+      const text = document.querySelector("#chapters li span").firstChild;
+      text.dispatchEvent(new Event("touchstart", { bubbles: true, cancelable: true }));
+      text.dispatchEvent(new Event("touchend", { bubbles: true, cancelable: true }));
+    `);
+    await bookmarkOpened("a tap");
+  });
+
+  await t.test("logged out status redirects to login without panicking", async (t) => {
+    pendingImages.clear();
+    shortPanels = false;
+    loggedIn = false;
+    lastLoginVariables = null;
+    t.after(() => { loggedIn = true; });
+    const { browserContextId } = await call("Target.createBrowserContext");
+    t.after(() => call("Target.disposeBrowserContext", { browserContextId }));
+    const { targetId } = await call("Target.createTarget", { url: "about:blank", browserContextId });
+    const { sessionId } = await call("Target.attachToTarget", { targetId, flatten: true });
+    const rpc = (method, params) => call(method, params, sessionId);
+    const evaluate = async (expression) => {
+      const result = await rpc("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+      if (result.exceptionDetails) throw new Error(JSON.stringify(result.exceptionDetails));
+      return result.result.value;
+    };
+    const until = async (expression) => {
+      for (let attempt = 0; attempt < 100; attempt++) {
+        if (await evaluate(expression)) return;
+        await delay(50);
+      }
+      assert.fail(`Timed out waiting for ${expression}`);
+    };
+    const exceptions = [];
+    sessionExceptions.set(sessionId, exceptions);
+    t.after(() => sessionExceptions.delete(sessionId));
+    await rpc("Page.enable");
+    await rpc("Runtime.enable");
+    await rpc("Page.navigate", { url: `${origin}/library` });
+    await until('location.pathname === "/login" && !!document.querySelector("form input") && !!document.querySelector("form button")');
+    // Enter username and submit the login form to verify the app still handles events after redirect.
+    await evaluate(`
+      const input = document.querySelector("form input");
+      input.value = "alice";
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      document.querySelector("form button").click();
+    `);
+    const librariesOpen = 'location.pathname === "/libraries" && !!document.querySelector(".topbar .title") && !document.querySelector("form")';
+    await until(librariesOpen);
+    assert.equal(lastLoginVariables?.login?.username, "alice", "login form must submit the entered username");
+    // Only the status refreshed with the new token has this version, and applying it must keep the session.
+    await evaluate(`document.querySelector('.bottombar a[href="/settings"]').click()`);
+    await until('location.pathname === "/settings" && [...document.querySelectorAll(".content > span")].some(label => label.textContent === "vsigned-in")');
+    await evaluate("history.back()");
+    await until(librariesOpen);
+    assert.deepEqual(exceptions, [], "logged-out redirect must not trigger runtime panics");
+  });
 });

@@ -1,11 +1,15 @@
 use std::cmp::Ordering;
 
 use dioxus::prelude::*;
+use dioxus::web::WebEventExt;
+use wasm_bindgen::JsCast;
+use web_sys::Element as WebElement;
 
 use crate::common::{
-    Cover, CoverCard, LibraryFilter, LibraryOrder, LibrarySettings, LibrarySettingsSheet,
-    LibrarySort, LibrarySortBy, Spinner, icons,
+    Cover, LibraryFilter, LibraryOrder, LibrarySettings, LibrarySettingsSheet, LibrarySort,
+    LibrarySortBy, Spinner, build_cover_nodes, icons,
 };
+use crate::fast_dom;
 use crate::query;
 use crate::route::Route;
 use crate::utils::{is_tauri, report};
@@ -27,35 +31,38 @@ struct LibraryData {
     category_name: String,
     categories_available: bool,
     covers: Vec<Cover>,
+    /// Pre-lowercased titles for allocation-free search filtering.
+    titles_lower: Vec<String>,
 }
 
 async fn fetch_library(category_id: Option<i64>) -> Option<LibraryData> {
-    let (category_name, categories_available) = match category_id {
+    // Fetch category metadata and favorite covers in parallel.
+    let (cat_info, covers_res) = match category_id {
         Some(id) => {
-            let res = report(
-                query::fetch_category_detail(id).await,
-                "failed to fetch library",
-            )?;
-            (res.name, true)
+            let (cat, covers) = futures::join!(
+                query::fetch_category_detail(id),
+                query::fetch_manga_from_favorite(Some(id))
+            );
+            let res = report(cat, "failed to fetch library")?;
+            ((res.name, true), covers)
         }
         None => {
-            let res = report(
-                query::fetch_categories().await,
-                "failed to fetch categories",
-            )?;
-            ("Default".to_string(), res.len() > 1)
+            let (cats, covers) = futures::join!(
+                query::fetch_categories(),
+                query::fetch_manga_from_favorite(None)
+            );
+            let res = report(cats, "failed to fetch categories")?;
+            (("Default".to_string(), res.len() > 1), covers)
         }
     };
-    // A failed request is reported, and keeps the category navigation.
-    let covers = report(
-        query::fetch_manga_from_favorite(category_id).await,
-        "failed to fetch library",
-    )
-    .unwrap_or_default();
+    // A failed covers request is reported, and keeps the category navigation.
+    let covers = report(covers_res, "failed to fetch library").unwrap_or_default();
+    let titles_lower = covers.iter().map(|c| c.title.to_lowercase()).collect();
     Some(LibraryData {
-        category_name,
-        categories_available,
+        category_name: cat_info.0,
+        categories_available: cat_info.1,
         covers,
+        titles_lower,
     })
 }
 
@@ -75,33 +82,17 @@ fn compare(sort: LibrarySort, a: &Cover, b: &Cover) -> Ordering {
 
 #[component]
 fn LibraryPage(category_id: Option<i64>) -> Element {
-    let library = use_resource(move || fetch_library(category_id));
+    let mut library_gen = use_hook(|| CopyValue::new(0u64));
+    let library = use_resource(move || async move {
+        let result = fetch_library(category_id).await;
+        let next = *library_gen.peek() + 1;
+        library_gen.set(next);
+        result
+    });
     let settings = use_signal(LibrarySettings::load);
     let mut show_settings = use_signal(|| false);
     let mut is_search = use_signal(|| false);
     let mut keyword = use_signal(String::new);
-
-    let covers = use_memo(move || {
-        let library = library.read();
-        let Some(Some(library)) = &*library else {
-            return Vec::new();
-        };
-        let settings = settings.read();
-        let keyword = keyword.read().to_lowercase();
-        let mut covers: Vec<Cover> = library
-            .covers
-            .iter()
-            .filter(|cover| keyword.is_empty() || cover.title.to_lowercase().contains(&keyword))
-            .filter(|cover| match settings.filter {
-                LibraryFilter::None => true,
-                LibraryFilter::Read => cover.unread_chapter_count == 0,
-                LibraryFilter::Unread => cover.unread_chapter_count > 0,
-            })
-            .cloned()
-            .collect();
-        covers.sort_by(|a, b| compare(settings.sort, a, b));
-        covers
-    });
 
     let (category_name, categories_available) = match &*library.read() {
         Some(Some(data)) => (data.category_name.clone(), data.categories_available),
@@ -109,7 +100,6 @@ fn LibraryPage(category_id: Option<i64>) -> Element {
     };
 
     rsx! {
-        // No context menu, so long presses on mobile don't pop one up.
         div { oncontextmenu: move |e| e.prevent_default(),
             div { class: if is_tauri() { "topbar tauri" } else { "topbar" },
                 if !is_search() {
@@ -171,12 +161,97 @@ fn LibraryPage(category_id: Option<i64>) -> Element {
             }
             LibrarySettingsSheet { settings, show: show_settings }
             div { class: "main", style: "padding: 0.5rem",
-                div { class: "manga-grid",
-                    for cover in covers.read().iter() {
-                        CoverCard { key: "{cover.id}", cover: cover.clone() }
-                    }
-                }
+                LibraryGrid { library, library_gen, settings, keyword }
             }
+        }
+    }
+}
+
+#[derive(Default)]
+struct GridCache {
+    /// Cached DOM nodes for the current library dataset so filter, sort, and
+    /// search never recreate DOM nodes or re-decode images.
+    nodes: Option<js_sys::Array>,
+    /// Monotonic generation of the `library` resource used to detect dataset replacement.
+    dataset_gen: u64,
+}
+
+#[component]
+fn LibraryGrid(
+    library: Resource<Option<LibraryData>>,
+    library_gen: CopyValue<u64>,
+    settings: Signal<LibrarySettings>,
+    keyword: Signal<String>,
+) -> Element {
+    let mut grid_el = use_signal(|| None::<WebElement>);
+    let mut cache = use_hook(|| CopyValue::new(GridCache::default()));
+
+    use_effect(move || {
+        let Some(grid) = grid_el.read().clone() else {
+            return;
+        };
+        let lib_guard = library.read();
+        let Some(data) = lib_guard.as_ref().and_then(Option::as_ref) else {
+            if lib_guard.is_some() {
+                grid.set_inner_html("");
+                cache.set(GridCache::default());
+            }
+            return;
+        };
+        let settings = settings.read();
+        let kw = keyword.read().to_lowercase();
+
+        let cur_gen = *library_gen.peek();
+        let len = data.covers.len();
+        let nodes = {
+            let mut c = cache.write();
+            if c.nodes.is_none() || c.dataset_gen != cur_gen {
+                let created = build_cover_nodes(&data.covers, false);
+                c.nodes = Some(created.clone());
+                c.dataset_gen = cur_gen;
+                created
+            } else {
+                c.nodes.as_ref().unwrap().clone()
+            }
+        };
+
+        let mut indices = Vec::with_capacity(len);
+        for (i, cover) in data.covers.iter().enumerate() {
+            if !kw.is_empty() && !data.titles_lower[i].contains(&kw) {
+                continue;
+            }
+            let ok = match settings.filter {
+                LibraryFilter::None => true,
+                LibraryFilter::Read => cover.unread_chapter_count == 0,
+                LibraryFilter::Unread => cover.unread_chapter_count > 0,
+            };
+            if ok {
+                indices.push(i as u32);
+            }
+        }
+        indices.sort_by(|&ia, &ib| {
+            compare(
+                settings.sort,
+                &data.covers[ia as usize],
+                &data.covers[ib as usize],
+            )
+        });
+        fast_dom::covers_replace(&grid, &nodes, &indices);
+    });
+
+    use_drop(move || {
+        cache.set(GridCache::default());
+    });
+
+    rsx! {
+        div {
+            class: "manga-grid",
+            onmounted: move |e| {
+                if let Ok(el) = e.data().as_web_event().dyn_into::<WebElement>() {
+                    grid_el.set(Some(el));
+                }
+            },
+            onclick: move |e| fast_dom::handle_delegated_link_click(&e),
         }
     }
 }

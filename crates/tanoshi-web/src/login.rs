@@ -43,8 +43,8 @@ pub fn Login() -> Element {
             match result {
                 Ok(token) => {
                     local_storage().set("token", &token).unwrap_throw();
+                    app.signed_in();
                     navigator().push(Route::Root {});
-                    app.refresh_server_status();
                 }
                 Err(e) => snackbar::show(format!("Login failed: {e}")),
             }

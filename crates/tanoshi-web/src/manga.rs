@@ -1,19 +1,24 @@
 use std::cmp::Ordering;
-use std::collections::BTreeSet;
+use std::fmt::Write as _;
 
 use chrono::NaiveDateTime;
-use dioxus::core::Task;
+use dioxus::core::{Runtime, Task, current_scope_id};
 use dioxus::prelude::*;
+use dioxus::web::WebEventExt;
 use gloo_timers::future::TimeoutFuture;
+use wasm_bindgen::JsCast;
+use web_sys::{Element as WebElement, Event as WebEvent};
 
 use crate::common::{
     ChapterSettings, ChapterSettingsSheet, ChapterSort, Filter, Order, SelectCategoryModal,
     SelectTrackMangaModal, Sort, Spinner, icons, snackbar,
 };
+use crate::fast_dom;
 use crate::query;
 use crate::route::{Route, SourcePath};
 use crate::utils::{
-    detach_report, format_number_title, go_back, is_pending, parse_date, proxied_image_url, report,
+    EventListenerGuard, detach_report, format_number_title, go_back, is_pending, parse_date,
+    proxied_image_url, report,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -47,7 +52,6 @@ struct MangaDetail {
     link: String,
     status: Option<String>,
     is_favorite: bool,
-    /// The chapter to continue from, and its last read page.
     next_chapter: Option<(i64, i64)>,
     is_tracker_available: bool,
     num_tracked: usize,
@@ -61,21 +65,17 @@ enum SelectState {
     Tracker,
 }
 
-/// How a manga is looked up: by id, or by source and path for manga that
-/// came from browsing and may not be in the database yet.
 #[derive(Debug, Clone, PartialEq)]
 enum MangaKey {
     Id(i64),
     SourcePath(i64, String),
 }
 
-/// `/manga/:manga_id`
 #[component]
 pub fn Manga(manga_id: i64) -> Element {
     rsx! { MangaPage { key: "{manga_id}", lookup: MangaKey::Id(manga_id) } }
 }
 
-/// `/manga/:source_id/:path`
 #[component]
 pub fn MangaBySourcePath(source_id: i64, path: SourcePath) -> Element {
     rsx! {
@@ -94,7 +94,6 @@ fn read_progress(at: &str, last_page: i64, is_complete: bool) -> Option<ReadProg
     })
 }
 
-/// Both lookups return the same fields under different generated types.
 macro_rules! detail {
     ($id:expr, $source_id:expr, $result:ident) => {
         MangaDetail {
@@ -180,6 +179,53 @@ fn is_visible(filter: Filter, chapter: &Chapter) -> bool {
     }
 }
 
+fn sorted_order(chapters: &[Chapter], sort: ChapterSort) -> Vec<u32> {
+    let mut order: Vec<u32> = (0..chapters.len() as u32).collect();
+    order.sort_by(|&ia, &ib| compare(sort, &chapters[ia as usize], &chapters[ib as usize]));
+    order
+}
+
+fn filter_list_class(filter: Filter) -> &'static str {
+    match filter {
+        Filter::None => "list",
+        Filter::Read => "list filter-read",
+        Filter::Unread => "list filter-unread",
+    }
+}
+
+fn pack_chapters(chapters: &[Chapter]) -> (String, Vec<i32>, Vec<u8>) {
+    let mut packed = String::with_capacity(chapters.len() * 48);
+    let mut pages = Vec::with_capacity(chapters.len());
+    let mut flags = Vec::with_capacity(chapters.len());
+    for (i, c) in chapters.iter().enumerate() {
+        if i > 0 {
+            packed.push('\0');
+        }
+        fast_dom::push_packed(&mut packed, &format_number_title(c.number, &c.title));
+        packed.push('\0');
+        let _ = write!(&mut packed, "{}", c.uploaded.date());
+        packed.push('\0');
+        fast_dom::push_packed(&mut packed, &c.scanlator);
+        let page = c
+            .read_progress
+            .filter(|p| p.last_page >= 0)
+            .map(|p| p.last_page as i32)
+            .unwrap_or(-1);
+        pages.push(page);
+        let mut f = 0u8;
+        match c.read_progress.map(|p| p.is_complete) {
+            Some(true) => f |= 1,
+            Some(false) => f |= 2,
+            None => {}
+        }
+        if c.downloaded {
+            f |= 4;
+        }
+        flags.push(f);
+    }
+    (packed, pages, flags)
+}
+
 #[derive(Clone, Copy)]
 enum EditAction {
     MarkAsRead,
@@ -188,22 +234,121 @@ enum EditAction {
     RemoveDownload,
 }
 
+#[derive(Default)]
+struct ChapterDom {
+    nodes: Option<js_sys::Array>,
+    ids: Vec<i64>,
+    applied_detail_gen: u64,
+    applied_sort: Option<ChapterSort>,
+    applied_filter: Option<Filter>,
+    applied_editing: bool,
+}
+
+struct ChapterListListeners {
+    _guards: Vec<EventListenerGuard>,
+}
+
+impl ChapterListListeners {
+    fn attach(
+        target: WebElement,
+        on_press: impl FnMut() + 'static,
+        mut on_release: impl FnMut(usize) + 'static,
+        mut on_touch_start: impl FnMut() + 'static,
+        mut on_touch_move: impl FnMut() + 'static,
+        mut on_touch_end: impl FnMut(usize) + 'static,
+    ) -> Self {
+        let et: web_sys::EventTarget = target.into();
+        let mut on_press = on_press;
+        Self {
+            _guards: vec![
+            EventListenerGuard::new(
+                et.clone(),
+                "mousedown",
+                false,
+                false,
+                Box::new(move |e: WebEvent| {
+                    if let Some(t) = e.target()
+                        && fast_dom::closest_idx(t.as_ref(), "li") >= 0
+                    {
+                        e.prevent_default();
+                        on_press();
+                    }
+                }),
+            ),
+            EventListenerGuard::new(
+                et.clone(),
+                "mouseup",
+                false,
+                false,
+                Box::new(move |e: WebEvent| {
+                    if let Some(t) = e.target() {
+                        let idx = fast_dom::closest_idx(t.as_ref(), "li");
+                        if idx >= 0 {
+                            e.prevent_default();
+                            on_release(idx as usize);
+                        }
+                    }
+                }),
+            ),
+            EventListenerGuard::new(
+                et.clone(),
+                "touchstart",
+                false,
+                false,
+                Box::new(move |e: WebEvent| {
+                    if let Some(t) = e.target()
+                        && fast_dom::closest_idx(t.as_ref(), "li") >= 0
+                    {
+                        on_touch_start();
+                    }
+                }),
+            ),
+            EventListenerGuard::new(
+                et.clone(),
+                "touchend",
+                false,
+                false,
+                Box::new(move |e: WebEvent| {
+                    if let Some(t) = e.target() {
+                        let idx = fast_dom::closest_idx(t.as_ref(), "li");
+                        if idx >= 0 {
+                            e.prevent_default();
+                            on_touch_end(idx as usize);
+                        }
+                    }
+                }),
+            ),
+            EventListenerGuard::new(
+                et,
+                "touchmove",
+                false,
+                true,
+                Box::new(move |_e: WebEvent| on_touch_move()),
+            ),
+        ],
+        }
+    }
+}
+
 #[component]
 fn MangaPage(lookup: MangaKey) -> Element {
+    let scope = use_hook(current_scope_id);
     let mut chapter_settings = use_signal(ChapterSettings::default);
     let mut show_settings = use_signal(|| false);
     let mut is_edit = use_signal(|| false);
-    let mut selected = use_signal(BTreeSet::<i64>::new);
+    // Bitvec indexed by chapter position: O(1) toggle, zero per-item tree allocs.
+    let mut selected = use_hook(|| CopyValue::new(Vec::<bool>::new()));
+    let mut selected_count = use_signal(|| 0usize);
     let mut select_state = use_signal(|| SelectState::None);
-    // A pending long press; navigation happens on release if it's still
-    // pending, and edit mode starts if it fires.
     let mut long_press = use_hook(|| CopyValue::new(None::<Task>));
+    let mut touch_moved = use_hook(|| CopyValue::new(false));
+    let mut ul_el = use_signal(|| None::<WebElement>);
+    let mut dom = use_hook(|| CopyValue::new(ChapterDom::default()));
+    let mut listeners = use_hook(|| CopyValue::new(None::<ChapterListListeners>));
+    let mut detail_gen = use_hook(|| CopyValue::new(0u64));
 
     let lookup = use_hook(|| CopyValue::new(lookup.clone()));
-    // Set by the refresh button: that fetch also asks the source for new
-    // chapters.
     let mut refresh_next = use_hook(|| CopyValue::new(false));
-    // The id a source path lookup resolved to, so later fetches go by id.
     let mut resolved_id = use_hook(|| CopyValue::new(None::<i64>));
     let mut detail = use_resource(move || {
         let refresh = refresh_next.replace(false);
@@ -216,47 +361,123 @@ fn MangaPage(lookup: MangaKey) -> Element {
             if let Some(result) = &result {
                 resolved_id.set(Some(result.id));
                 chapter_settings.set(ChapterSettings::load(result.id));
+                let next = *detail_gen.peek() + 1;
+                detail_gen.set(next);
             }
             result
         }
     });
-    // 0 until a manga looked up by source path is resolved.
     let manga_id = use_memo(move || match (&*detail.read(), lookup.cloned()) {
         (Some(Some(detail)), _) => detail.id,
         (_, MangaKey::Id(id)) => id,
         (_, MangaKey::SourcePath(..)) => resolved_id.peek().unwrap_or(0),
     });
 
-    let chapters = use_memo(move || {
-        let detail = detail.read();
-        let Some(Some(detail)) = &*detail else {
-            return Vec::new();
+    // Build, update in place, or reorder the chapter list DOM when `detail` or
+    // `sort` changes. Filter toggles are CSS-only on `<ul>`.
+    use_effect(move || {
+        let settings = *chapter_settings.read();
+        let (sort, filter) = (settings.sort, settings.filter);
+        let Some(ul) = ul_el.read().clone() else {
+            return;
         };
-        let settings = chapter_settings.read();
-        let mut chapters: Vec<Chapter> = detail
-            .chapters
-            .iter()
-            .filter(|c| is_visible(settings.filter, c))
-            .cloned()
-            .collect();
-        chapters.sort_by(|a, b| compare(settings.sort, a, b));
-        chapters
+        let detail_guard = detail.read();
+        let Some(d) = detail_guard.as_ref().and_then(Option::as_ref) else {
+            if detail_guard.is_some() {
+                ul.set_inner_html("");
+                dom.set(ChapterDom::default());
+                selected.set(Vec::new());
+                selected_count.set(0);
+            }
+            return;
+        };
+        let cur_gen = *detail_gen.peek();
+        let chapters = &d.chapters;
+        let editing = *is_edit.peek();
+        let mut cd = dom.write();
+        if cd.applied_filter != Some(filter) {
+            ul.set_class_name(filter_list_class(filter));
+            cd.applied_filter = Some(filter);
+        }
+        let same_ids = cd.nodes.is_some()
+            && cd.ids.len() == chapters.len()
+            && cd.ids.iter().zip(chapters.iter()).all(|(a, b)| *a == b.id);
+        if same_ids {
+            let sort_changed = cd.applied_sort != Some(sort);
+            let data_changed = cd.applied_detail_gen != cur_gen;
+            if !sort_changed && !data_changed {
+                return;
+            }
+            let nodes = cd.nodes.as_ref().unwrap().clone();
+            if data_changed {
+                let (packed, pages, flags) = pack_chapters(chapters);
+                fast_dom::chapters_update(&nodes, &packed, &pages, &flags);
+                cd.applied_detail_gen = cur_gen;
+            }
+            if sort_changed || (data_changed && sort.by == Sort::ReadAt) {
+                let order = sorted_order(chapters, sort);
+                fast_dom::covers_replace(&ul, &nodes, &order);
+                cd.applied_sort = Some(sort);
+            }
+        } else {
+            let order = sorted_order(chapters, sort);
+            let (packed, pages, flags) = pack_chapters(chapters);
+            let nodes = fast_dom::chapters_build(&ul, &packed, &pages, &flags, &order, editing);
+            cd.ids = chapters.iter().map(|c| c.id).collect();
+            cd.nodes = Some(nodes);
+            cd.applied_detail_gen = cur_gen;
+            cd.applied_sort = Some(sort);
+            cd.applied_editing = editing;
+            selected.set(vec![false; chapters.len()]);
+            selected_count.set(0);
+        }
     });
 
-    // Cancel on a write's spinner only hides it: the write is detached and
-    // its follow-up still runs when it finishes.
+    use_effect(move || {
+        let editing = is_edit();
+        let mut cd = dom.write();
+        if cd.applied_editing != editing
+            && let Some(nodes) = &cd.nodes
+        {
+            fast_dom::chapters_edit_op(nodes, u8::from(editing), 0, &[]);
+            cd.applied_editing = editing;
+        }
+    });
+
+    use_drop(move || {
+        listeners.set(None);
+        if let Some(task) = long_press.take() {
+            task.cancel();
+        }
+        dom.set(ChapterDom::default());
+    });
+
     let mut hide_write_spinner = use_signal(|| false);
     let mut edit = use_action(move |action: EditAction| {
         hide_write_spinner.set(false);
-        let submitted = selected.peek().clone();
-        let mut ids: Vec<i64> = submitted.iter().copied().collect();
+        let (submitted_mask, mut ids) = {
+            let mask = selected.peek().clone();
+            let ids: Vec<i64> = detail
+                .peek()
+                .as_ref()
+                .and_then(Option::as_ref)
+                .map(|d| {
+                    d.chapters
+                        .iter()
+                        .enumerate()
+                        .filter(|&(i, _)| mask.get(i).copied().unwrap_or(false))
+                        .map(|(_, c)| c.id)
+                        .collect()
+                })
+                .unwrap_or_default();
+            (mask, ids)
+        };
         async move {
             let write = async move {
                 match action {
                     EditAction::MarkAsRead => query::mark_chapter_as_read(&ids).await,
                     EditAction::MarkAsUnread => query::mark_chapter_as_unread(&ids).await,
                     EditAction::Download => {
-                        // Newest id first, so the oldest chapter downloads first.
                         ids.sort_by(|a, b| b.cmp(a));
                         query::download_chapters(&ids).await
                     }
@@ -264,10 +485,10 @@ fn MangaPage(lookup: MangaKey) -> Element {
                 }
             };
             detach_report(write, "").await;
-            // Leave a selection made since the write started alone.
-            if *selected.peek() == submitted {
+            if *selected.peek() == submitted_mask {
                 is_edit.set(false);
-                selected.write().clear();
+                selected.write().fill(false);
+                selected_count.set(0);
             }
             detail.restart();
             dioxus::Ok(())
@@ -299,11 +520,9 @@ fn MangaPage(lookup: MangaKey) -> Element {
         }
     };
     let mut press = move || {
-        // A press that ended off the row never released, so its timer is
-        // still pending.
         cancel_press();
         if !*is_edit.peek() {
-            let task = spawn(async move {
+            let task = Runtime::current().spawn(scope, async move {
                 TimeoutFuture::new(1_000).await;
                 long_press.set(None);
                 is_edit.set(true);
@@ -311,16 +530,34 @@ fn MangaPage(lookup: MangaKey) -> Element {
             long_press.set(Some(task));
         }
     };
-    let mut release = move |chapter: &Chapter| {
+    let nav = navigator();
+    let mut release_idx = move |idx: usize| {
         if *is_edit.peek() {
-            let mut selected = selected.write();
-            if !selected.remove(&chapter.id) {
-                selected.insert(chapter.id);
+            let (now_checked, delta) = {
+                let mut mask = selected.write();
+                if idx >= mask.len() {
+                    return;
+                }
+                let next = !mask[idx];
+                mask[idx] = next;
+                (next, if next { 1isize } else { -1isize })
+            };
+            if let Some(nodes) = &dom.peek().nodes {
+                fast_dom::chapters_edit_op(nodes, 2, idx as u32, &[u32::from(now_checked)]);
             }
+            let next_count = (*selected_count.peek() as isize + delta).max(0) as usize;
+            selected_count.set(next_count);
         } else if let Some(task) = long_press.take() {
             task.cancel();
-            let page = chapter.read_progress.map(|p| p.last_page).unwrap_or(0);
-            navigator().push(Route::chapter(chapter.id, page));
+            let detail_guard = detail.peek();
+            if let Some(Some(d)) = &*detail_guard
+                && let Some(chapter) = d.chapters.get(idx)
+            {
+                let page = chapter.read_progress.map(|p| p.last_page).unwrap_or(0);
+                let chapter_id = chapter.id;
+                drop(detail_guard);
+                nav.push(Route::chapter(chapter_id, page));
+            }
         }
     };
 
@@ -331,7 +568,6 @@ fn MangaPage(lookup: MangaKey) -> Element {
         .map(|d| d.title.clone())
         .unwrap_or_default();
     let is_favorite = detail_ref.as_ref().is_some_and(|d| d.is_favorite);
-    let selected_count = selected.read().len();
     let action_style = "display: flex; padding: 0.5rem; margin-left: 0.5rem; margin-top: 0.5rem; margin-bottom: 0.5rem; align-items: center;";
     let favorite_style = format!(
         "{action_style} background-color: var(--primary-color) !important; color: white !important;"
@@ -339,81 +575,95 @@ fn MangaPage(lookup: MangaKey) -> Element {
 
     rsx! {
         div { style: "display: flex; flex-direction: column;",
-            if is_edit() {
-                div { class: "topbar",
-                    button {
-                        style: "display: flex; align-items: center;",
-                        onclick: move |_| {
-                            if selected.peek().is_empty() {
-                                // Only the chapters the filter shows.
-                                *selected.write() = chapters.read().iter().map(|c| c.id).collect();
-                            } else {
-                                selected.write().clear();
+            MangaTopBar {
+                title: title.clone(),
+                link: detail_ref.as_ref().map(|d| d.link.clone()).unwrap_or_default(),
+                is_edit,
+                selected_count,
+                on_refresh: move |_| {
+                    if *manga_id.peek() != 0 {
+                        refresh_next.set(true);
+                        detail.restart();
+                    }
+                },
+                on_toggle_all: move |_| {
+                    let detail_guard = detail.peek();
+                    let Some(Some(d)) = &*detail_guard else {
+                        return;
+                    };
+                    let filter = chapter_settings.peek().filter;
+                    if *selected_count.peek() == 0 {
+                        let mut mask = selected.write();
+                        if mask.len() != d.chapters.len() {
+                            mask.resize(d.chapters.len(), false);
+                        }
+                        if filter == Filter::None {
+                            mask.fill(true);
+                            if let Some(nodes) = &dom.peek().nodes {
+                                fast_dom::chapters_edit_op(nodes, 3, 1, &[]);
                             }
-                        },
-                        if selected_count > 0 { "Deselect all" } else { "Select all" }
-                    }
-                    button {
-                        style: "display: flex; align-items: center;",
-                        onclick: move |_| {
-                            let Some(&id) = selected.peek().iter().next().filter(|_| selected.peek().len() == 1) else {
-                                return;
-                            };
-                            let chapters = chapters.read();
-                            let Some(number) = chapters.iter().find(|c| c.id == id).map(|c| c.number) else {
-                                return;
-                            };
-                            *selected.write() = chapters
-                                .iter()
-                                .filter(|c| c.number <= number)
-                                .map(|c| c.id)
-                                .collect();
-                        },
-                        if selected_count == 1 { "Select previous" } else { " " }
-                    }
-                    div { style: "display: flex; align-items: center;",
-                        span { "{selected_count} Selected" }
-                    }
-                    button {
-                        style: "display: flex; align-items: center;",
-                        onclick: move |_| {
-                            is_edit.set(false);
-                            selected.write().clear();
-                        },
-                        "Cancel"
-                    }
-                }
-            } else {
-                div { class: "topbar",
-                    button {
-                        style: "display: flex; align-items: center;",
-                        onclick: move |_| go_back(),
-                        icons::Outline { d: icons::CHEVRON_LEFT }
-                    }
-                    span { style: "overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-left: 0.5rem; margin-right: 0.5rem;",
-                        "{title}"
-                    }
-                    div { style: "min-width: 5.5rem",
-                        button {
-                            id: "refresh-btn",
-                            style: "padding: 0.25rem",
-                            onclick: move |_| {
-                                if *manga_id.peek() != 0 {
-                                    refresh_next.set(true);
-                                    detail.restart();
+                            selected_count.set(mask.len());
+                        } else {
+                            let mut indices = Vec::new();
+                            for (i, c) in d.chapters.iter().enumerate() {
+                                let vis = is_visible(filter, c);
+                                mask[i] = vis;
+                                if vis {
+                                    indices.push(i as u32);
                                 }
-                            },
-                            icons::Outline { d: icons::REFRESH }
+                            }
+                            if let Some(nodes) = &dom.peek().nodes {
+                                fast_dom::chapters_edit_op(nodes, 4, 1, &indices);
+                            }
+                            selected_count.set(indices.len());
                         }
-                        a {
-                            class: "button",
-                            href: detail_ref.as_ref().map(|d| d.link.clone()).unwrap_or_default(),
-                            target: "_blank",
-                            style: "padding: 0.5rem",
-                            icons::Solid { paths: icons::S_EXTERNAL_LINK }
+                    } else {
+                        selected.write().fill(false);
+                        if let Some(nodes) = &dom.peek().nodes {
+                            fast_dom::chapters_edit_op(nodes, 3, 0, &[]);
+                        }
+                        selected_count.set(0);
+                    }
+                },
+                on_select_previous: move |_| {
+                    if *selected_count.peek() != 1 {
+                        return;
+                    }
+                    let Some(sel_idx) = selected.peek().iter().position(|&b| b) else {
+                        return;
+                    };
+                    let detail_guard = detail.peek();
+                    let Some(Some(d)) = &*detail_guard else {
+                        return;
+                    };
+                    let filter = chapter_settings.peek().filter;
+                    let Some(number) = d.chapters.get(sel_idx).filter(|c| is_visible(filter, c)).map(|c| c.number) else {
+                        return;
+                    };
+                    let mut mask = selected.write();
+                    if mask.len() != d.chapters.len() {
+                        mask.resize(d.chapters.len(), false);
+                    }
+                    let mut indices = Vec::new();
+                    for (i, c) in d.chapters.iter().enumerate() {
+                        let pick = is_visible(filter, c) && c.number <= number;
+                        mask[i] = pick;
+                        if pick {
+                            indices.push(i as u32);
                         }
                     }
-                }
+                    let count = indices.len();
+                    if let Some(nodes) = &dom.peek().nodes {
+                        fast_dom::chapters_edit_op(nodes, 3, 0, &[]);
+                        fast_dom::chapters_edit_op(nodes, 4, 1, &indices);
+                    }
+                    selected_count.set(count);
+                },
+                on_cancel_edit: move |_| {
+                    is_edit.set(false);
+                    selected.write().fill(false);
+                    selected_count.set(0);
+                },
             }
             div { class: "topbar-spacing" }
             div { class: "content",
@@ -464,9 +714,6 @@ fn MangaPage(lookup: MangaKey) -> Element {
                         }
                     }
                     div { style: "display: flex; width: 100%;",
-                        // `!important` is needed to beat the class's colors, which
-                        // per-property styles can't set, and a changed style string
-                        // keeps the old properties, so each state is its own element.
                         if is_favorite {
                             button {
                                 class: "action-button",
@@ -536,7 +783,6 @@ fn MangaPage(lookup: MangaKey) -> Element {
                 div {
                     class: "chapter-list",
                     id: "chapters",
-                    // No context menu, so long presses on mobile don't pop one up.
                     oncontextmenu: move |e| e.prevent_default(),
                     div { style: "display: flex; justify-content: space-between;",
                         span { class: "header", style: "margin-left: 0.5rem", "Chapters" }
@@ -548,25 +794,58 @@ fn MangaPage(lookup: MangaKey) -> Element {
                             }
                         }
                     }
-                    ul { class: "list",
-                        for chapter in chapters.read().iter() {
-                            ChapterRow {
-                                key: "{chapter.id}",
-                                chapter: chapter.clone(),
-                                editing: is_edit(),
-                                selected: selected.read().contains(&chapter.id),
-                                on_press: move |_| press(),
-                                on_release: move |chapter: Chapter| release(&chapter),
-                                on_move: move |_| cancel_press(),
-                            }
-                        }
+                    ChapterListUl {
+                        on_mount: move |el: WebElement| {
+                            let l = ChapterListListeners::attach(
+                                el.clone(),
+                                move || press(),
+                                move |idx| release_idx(idx),
+                                move || {
+                                    touch_moved.set(false);
+                                    press();
+                                },
+                                move || {
+                                    touch_moved.set(true);
+                                    cancel_press();
+                                },
+                                move |idx| {
+                                    if !touch_moved.replace(false) {
+                                        release_idx(idx);
+                                    }
+                                },
+                            );
+                            listeners.set(Some(l));
+                            ul_el.set(Some(el));
+                        },
                     }
                     div { style: "height: env(safe-area-inset-bottom)" }
                 }
                 if is_edit() {
                     div { class: "edit-action-spacing" }
                 }
-                ChapterSettingsSheet { settings: chapter_settings, show: show_settings, manga_id }
+                ChapterSettingsSheet {
+                    settings: chapter_settings,
+                    show: show_settings,
+                    manga_id,
+                    on_change: move |next: ChapterSettings| {
+                        let Some(ul) = ul_el.peek().clone() else {
+                            return;
+                        };
+                        let mut cd = dom.write();
+                        if cd.applied_filter != Some(next.filter) {
+                            ul.set_class_name(filter_list_class(next.filter));
+                            cd.applied_filter = Some(next.filter);
+                        }
+                        if cd.applied_sort != Some(next.sort)
+                            && let Some(nodes) = cd.nodes.clone()
+                            && let Some(Some(d)) = &*detail.peek()
+                        {
+                            let order = sorted_order(&d.chapters, next.sort);
+                            fast_dom::covers_replace(&ul, &nodes, &order);
+                            cd.applied_sort = Some(next.sort);
+                        }
+                    },
+                }
                 match select_state() {
                     SelectState::Tracker => rsx! {
                         SelectTrackMangaModal {
@@ -640,87 +919,79 @@ fn MangaPage(lookup: MangaKey) -> Element {
 }
 
 #[component]
-fn ChapterRow(
-    chapter: Chapter,
-    editing: bool,
-    selected: bool,
-    on_press: EventHandler,
-    on_release: EventHandler<Chapter>,
-    on_move: EventHandler,
-) -> Element {
-    // A touch that moved is a scroll, not a tap. Not rendered, so a plain
-    // value: setting it while scrolling must not re-render the row.
-    let mut touch_moved = use_hook(|| CopyValue::new(false));
-    let release = {
-        let chapter = chapter.clone();
-        move || on_release.call(chapter.clone())
-    };
-    let touch_release = release.clone();
-    let complete = chapter.read_progress.map(|p| p.is_complete);
-
+fn ChapterListUl(on_mount: EventHandler<WebElement>) -> Element {
     rsx! {
-        li {
-            class: "list-item",
-            onmousedown: move |e| {
-                e.prevent_default();
-                on_press.call(());
-            },
-            onmouseup: move |e| {
-                e.prevent_default();
-                release();
-            },
-            ontouchstart: move |_| on_press.call(()),
-            ontouchend: move |e| {
-                e.prevent_default();
-                if !touch_moved.replace(false) {
-                    touch_release();
+        ul {
+            class: "list",
+            onmounted: move |e| {
+                if let Ok(el) = e.data().as_web_event().dyn_into::<WebElement>() {
+                    on_mount.call(el);
                 }
             },
-            ontouchmove: move |_| {
-                touch_moved.set(true);
-                on_move.call(());
-            },
-            if editing {
-                input {
-                    r#type: "checkbox",
-                    // The row toggles the selection; a click or key press on
-                    // the box itself would toggle it natively too.
-                    style: "height: 0.75rem; width: 0.75rem; margin-left: 0.5rem; margin-right: 0.5rem; margin-top: auto; margin-bottom: auto; pointer-events: none;",
-                    tabindex: "-1",
-                    checked: selected,
+        }
+    }
+}
+
+#[component]
+fn MangaTopBar(
+    title: String,
+    link: String,
+    is_edit: Signal<bool>,
+    selected_count: Signal<usize>,
+    on_refresh: EventHandler,
+    on_toggle_all: EventHandler,
+    on_select_previous: EventHandler,
+    on_cancel_edit: EventHandler,
+) -> Element {
+    if is_edit() {
+        let count = selected_count();
+        rsx! {
+            div { class: "topbar",
+                button {
+                    style: "display: flex; align-items: center;",
+                    onclick: move |_| on_toggle_all.call(()),
+                    if count > 0 { "Deselect all" } else { "Select all" }
+                }
+                button {
+                    style: "display: flex; align-items: center;",
+                    onclick: move |_| on_select_previous.call(()),
+                    if count == 1 { "Select previous" } else { " " }
+                }
+                div { style: "display: flex; align-items: center;",
+                    span { "{count} Selected" }
+                }
+                button {
+                    style: "display: flex; align-items: center;",
+                    onclick: move |_| on_cancel_edit.call(()),
+                    "Cancel"
                 }
             }
-            div {
-                style: "display: inline-flex; padding: 0.5rem; width: 100%;",
-                opacity: match complete {
-                    Some(true) => "0.5",
-                    Some(false) => "1",
-                    None => "",
-                },
-                div { style: "display: flex; justify-content: space-between; align-items: center; width: 100%;",
-                    div { style: "display: flex; flex-direction: column;",
-                        span { style: "font-weight: 500; margin-bottom: 0.5rem;",
-                            {format_number_title(chapter.number, &chapter.title)}
-                        }
-                        div { style: "margin-bottom: 0.5rem",
-                            span { style: "font-size: smaller; font-weight: 400; margin-right: 0.5rem;",
-                                "{chapter.uploaded.date()}"
-                            }
-                            span { style: "font-size: small; font-weight: 400; margin-right: 0.5rem;",
-                                "{chapter.scanlator}"
-                            }
-                        }
-                        if let Some(progress) = chapter.read_progress.filter(|p| p.last_page >= 0) {
-                            span { style: "font-size: smaller; font-weight: 400;",
-                                "Page: {progress.last_page + 1}"
-                            }
-                        }
+        }
+    } else {
+        rsx! {
+            div { class: "topbar",
+                button {
+                    style: "display: flex; align-items: center;",
+                    onclick: move |_| go_back(),
+                    icons::Outline { d: icons::CHEVRON_LEFT }
+                }
+                span { style: "overflow: hidden; text-overflow: ellipsis; white-space: nowrap; margin-left: 0.5rem; margin-right: 0.5rem;",
+                    "{title}"
+                }
+                div { style: "min-width: 5.5rem",
+                    button {
+                        id: "refresh-btn",
+                        style: "padding: 0.25rem",
+                        onclick: move |_| on_refresh.call(()),
+                        icons::Outline { d: icons::REFRESH }
                     }
-                }
-            }
-            if chapter.downloaded {
-                div { style: "align-self: center; padding: 0.25rem;",
-                    icons::Solid { paths: icons::S_CHECK_CIRCLE }
+                    a {
+                        class: "button",
+                        href: link,
+                        target: "_blank",
+                        style: "padding: 0.5rem",
+                        icons::Solid { paths: icons::S_EXTERNAL_LINK }
+                    }
                 }
             }
         }

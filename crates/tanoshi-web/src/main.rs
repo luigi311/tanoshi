@@ -5,6 +5,7 @@ mod app;
 mod catalogue;
 mod catalogue_list;
 mod common;
+mod fast_dom;
 mod feed;
 mod library;
 mod library_list;
@@ -60,6 +61,9 @@ fn main() {
     }
 
     closure.forget();
+
+    // Start initial GraphQL fetches before Dioxus initializes its VirtualDom.
+    query::prefetch_initial_route();
 
     dioxus::launch(App);
 }
