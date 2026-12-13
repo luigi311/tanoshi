@@ -864,8 +864,7 @@ $grid in $manga-grid {
             width: 100%;
             border: transparent;
             color: var(--color);
-            font-size: smaller;
-            font: #{$font-stack};
+            font: smaller $font-stack;
         }
 
         button {
