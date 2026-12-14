@@ -165,9 +165,11 @@ a {
 
 button,
 .button {
+    // No font-family after this: dx's CSS minifier folds it into the
+    // shorthand as `font: 100% inherit`, which is invalid and dropped,
+    // leaving buttons in the browser's default font.
     font: 100% $font-stack;
     color: #{$primary-color};
-    font-family: inherit;
     border: 0;
     background: none;
     cursor: pointer;
@@ -887,8 +889,7 @@ $grid in $manga-grid {
             width: 100%;
             border: transparent;
             color: var(--color);
-            font-size: smaller;
-            font: #{$font-stack};
+            font: smaller $font-stack;
         }
 
         button {
