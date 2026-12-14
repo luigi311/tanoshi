@@ -16,7 +16,7 @@ that directory in this order:
    | Platform | Default data directory |
    | -------- | ---------------------- |
    | Linux | `$XDG_DATA_HOME/tanoshi`, or `~/.local/share/tanoshi` when `XDG_DATA_HOME` is unset |
-   | macOS | `~/Library/Application Support/org.luigi311.tanoshi` |
+   | macOS | `~/Library/Application Support/com.luigi311.tanoshi` |
    | Windows | `%APPDATA%\luigi311\tanoshi\data` |
 
 The Docker image sets `TANOSHI_HOME=/tanoshi`, so its configuration file is

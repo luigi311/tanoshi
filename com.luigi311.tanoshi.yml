@@ -1,18 +1,15 @@
-id: org.luigi311.tanoshi
-
+app-id: com.luigi311.tanoshi
 runtime: org.gnome.Platform
-runtime-version: '47'
+runtime-version: '51'
 sdk: org.gnome.Sdk
-
 
 command: tanoshi-app
 finish-args:
-  - --socket=wayland # Permission needed to show the window
-  - --socket=fallback-x11 # Permission needed to show the window
-  - --device=dri # OpenGL, not necessary for all projects
   - --share=ipc
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --device=dri
   - --share=network
-  - --filesystem=xdg-data/tanoshi:rw
 
 cleanup:
   - "/include"
@@ -36,10 +33,17 @@ modules:
       - type: archive
         url: https://github.com/libarchive/bzip2/archive/refs/tags/bzip2-1.0.8.tar.gz
         sha256: db106b740252669664fd8f3a1c69fe7f689d5cd4b132f82ba82b9afba27627df
-        x-checker-data:
-          type: anitya
-          project-id: 237
-          url-template: https://github.com/libarchive/bzip2/archive/refs/tags/bzip2-$version.tar.gz
+
+  - name: nettle
+    buildsystem: autotools
+    config-opts:
+      - --disable-static
+      - --disable-documentation
+      - --libdir=/app/lib
+    sources:
+      - type: archive
+        url: https://ftp.gnu.org/gnu/nettle/nettle-3.10.2.tar.gz
+        sha256: fe9ff51cb1f2abb5e65a6b8c10a92da0ab5ab6eaf26e7fc2b675c45f1fb519b5
 
   - name: tanoshi
     buildsystem: simple
@@ -48,6 +52,6 @@ modules:
         path: .
     build-commands:
       - install -Dm755 target/release/tanoshi-app /app/bin/tanoshi-app
-      - install -Dm644 Tanoshi.desktop /app/share/applications/org.luigi311.tanoshi.desktop
-      - install -Dm644 crates/tanoshi-tauri/icons/512x512.png /app/share/icons/hicolor/512x512/apps/org.luigi311.tanoshi.png
-      - install -Dm644 crates/tanoshi-tauri/icons/128x128.png /app/share/icons/hicolor/128x128/apps/org.luigi311.tanoshi.png
+      - install -Dm644 com.luigi311.tanoshi.desktop /app/share/applications/com.luigi311.tanoshi.desktop
+      - install -Dm644 crates/tanoshi-tauri/icons/512x512.png /app/share/icons/hicolor/512x512/apps/com.luigi311.tanoshi.png
+      - install -Dm644 crates/tanoshi-tauri/icons/128x128.png /app/share/icons/hicolor/128x128/apps/com.luigi311.tanoshi.png

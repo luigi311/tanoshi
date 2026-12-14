@@ -1,7 +1,7 @@
 [Desktop Entry]
 Categories=Development;
 Exec=tanoshi-app
-Icon=tanoshi-app
+Icon=com.luigi311.tanoshi
 Name=Tanoshi
 Terminal=false
 Type=Application
