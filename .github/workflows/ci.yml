@@ -310,7 +310,7 @@ jobs:
       - uses: flatpak/flatpak-github-actions/flatpak-builder@79327416609af08178ad73b352877e51450790b3 # v6.8
         with:
           bundle: tanoshi.${{ matrix.arch }}.flatpak
-          manifest-path: org.luigi311.tanoshi.yml
+          manifest-path: com.luigi311.tanoshi.yml
           cache-key: flatpak-builder-${{ github.sha }}
           arch: ${{ matrix.arch }}
           upload-artifact: false

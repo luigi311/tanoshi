@@ -153,7 +153,7 @@ fn tanoshi_home() -> PathBuf {
     }
 
     // Use XDG directories
-    let proj_dirs = ProjectDirs::from("org", "luigi311", "tanoshi")
+    let proj_dirs = ProjectDirs::from("com", "luigi311", "tanoshi")
         .expect("Could not determine project directory");
     proj_dirs.data_dir().to_path_buf()
 }
