@@ -80,7 +80,7 @@ pub fn SettingsMigrate() -> Element {
             div { style: "margin-bottom: 0.5rem",
                 h2 { "Migrate Manga" }
                 div { style: "font-size: 0.875rem; opacity: 0.8;",
-                    "Pick a manga from your library, then choose the destination source and manga. Categories, read progress, and trackers are carried over."
+                    "Pick a manga from your library, then choose the destination source and manga. Categories, read progress, and trackers are carried over. The old manga leaves your library but keeps its reading history."
                 }
             }
             if library_ref.is_none() {

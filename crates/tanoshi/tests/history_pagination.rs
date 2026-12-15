@@ -551,8 +551,8 @@ async fn manga_migration_and_rollback_preserve_latest_reads_and_users() {
     let library = LibraryRepositoryImpl::new(f.pool.clone());
     let before = f.summaries().await;
     sqlx::raw_sql(
-        r#"CREATE TRIGGER reject_history_migration BEFORE DELETE ON user_history
-        WHEN OLD.user_id = 1 AND OLD.chapter_id = 1
+        r#"CREATE TRIGGER reject_history_migration BEFORE INSERT ON user_history
+        WHEN NEW.user_id = 1 AND NEW.chapter_id = 9
         BEGIN SELECT RAISE(ABORT, 'test rollback'); END;"#,
     )
     .execute(f.pool.write())
@@ -567,8 +567,12 @@ async fn manga_migration_and_rollback_preserve_latest_reads_and_users() {
         .unwrap();
     library.migrate_manga(1, 1, 6).await.unwrap();
     f.assert_consistent().await;
+    // Migrating again changes nothing.
+    let after = f.summaries().await;
+    library.migrate_manga(1, 1, 6).await.unwrap();
+    assert_eq!(f.summaries().await, after);
     let page = f.page(1, "").await;
-    assert!(!ids(&page).contains(&1));
+    assert!(ids(&page).contains(&1));
     let migrated = page["edges"]
         .as_array()
         .unwrap()

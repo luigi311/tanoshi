@@ -542,18 +542,8 @@ impl LibraryRepository for LibraryRepositoryImpl {
         .execute(&mut *tx)
         .await?;
 
-        // Remove the old history so the migrated manga doesn't show up twice
-        // in reading history.
-        sqlx::query(
-            r#"
-        DELETE FROM user_history
-        WHERE user_id = ?
-            AND chapter_id IN (SELECT id FROM chapter WHERE manga_id = ?)"#,
-        )
-        .bind(user_id)
-        .bind(from_manga_id)
-        .execute(&mut *tx)
-        .await?;
+        // The old manga keeps its history, which may include chapters the
+        // destination doesn't have.
 
         // Move trackers. OR IGNORE skips trackers already attached to the
         // destination; leftovers on the old manga are removed after.

@@ -96,6 +96,9 @@ pub trait LibraryRepository: Clone + Send + Sync {
         manga_id: i64,
     ) -> Result<(), LibraryRepositoryError>;
 
+    /// Replaces a manga in the user's library with another one, moving its
+    /// categories and trackers and copying read progress to matching chapters.
+    /// The old manga leaves the library but keeps its reading history.
     async fn migrate_manga(
         &self,
         user_id: i64,

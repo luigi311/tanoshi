@@ -319,11 +319,31 @@ async fn migration_moves_progress_to_a_chapter_the_source_still_lists() {
         .migrate_manga(1, 1, 2)
         .await
         .unwrap();
-    let chapters: Vec<i64> =
-        sqlx::query_scalar("SELECT chapter_id FROM user_history WHERE user_id = 1")
-            .fetch_all(fixture.pool.read())
-            .await
-            .unwrap();
-    assert_eq!(chapters, [21]);
+    let chapters: Vec<i64> = sqlx::query_scalar(
+        "SELECT chapter_id FROM user_history WHERE user_id = 1 ORDER BY chapter_id",
+    )
+    .fetch_all(fixture.pool.read())
+    .await
+    .unwrap();
+    assert_eq!(chapters, [2, 5, 21]);
+    fixture.pool.close().await;
+}
+
+#[tokio::test]
+async fn a_migrated_manga_leaves_the_library_but_keeps_its_history() {
+    let fixture = Fixture::new().await;
+    let before = fixture.detail(1).await;
+    let other_user = fixture.detail(2).await;
+
+    LibraryRepositoryImpl::new(fixture.pool.clone())
+        .migrate_manga(1, 1, 2)
+        .await
+        .unwrap();
+
+    let after = fixture.detail(1).await;
+    assert_eq!(before["isFavorite"], true);
+    assert_eq!(after["isFavorite"], false);
+    assert_eq!(after["chapters"], before["chapters"]);
+    assert_eq!(fixture.detail(2).await, other_user);
     fixture.pool.close().await;
 }
