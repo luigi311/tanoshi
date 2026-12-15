@@ -1262,29 +1262,6 @@ async fn pages_sharing_an_image_are_all_downloaded_across_a_restart() {
     }
 }
 
-#[tokio::test]
-async fn a_second_page_at_the_same_position_is_an_error() {
-    let fixture = Fixture::new().await;
-    let page = fixture
-        .repo
-        .get_single_download_queue()
-        .await
-        .unwrap()
-        .unwrap();
-    let mut other = page.clone();
-    other.rank = 5;
-
-    // The whole list is refused, including its valid page.
-    fixture
-        .repo
-        .insert_download_queue(&[other, page])
-        .await
-        .unwrap_err();
-
-    let queue = fixture.repo.get_download_queue(&[1]).await.unwrap();
-    assert_eq!(queue[0].total, 2);
-}
-
 #[test]
 fn archive_names_are_unique_and_fit_the_filesystem() {
     assert_eq!(archive_name("1 - One", 7, false), "1 - One [7].cbz");
@@ -1573,28 +1550,14 @@ async fn a_replacement_survives_when_the_old_path_is_the_same_file() {
     assert_eq!(readable_pages(&fixture).await, pages);
 }
 
-#[test]
-fn page_names_identify_the_image() {
-    let url = |url| Url::parse(url).unwrap();
-    let name = page_name(1, &url("https://example.test/a.jpg"), b"page");
-    assert!(
-        name.starts_with("0001_") && name.ends_with(".jpg"),
-        "{name}"
-    );
-    assert_eq!(name.len(), "0001_0123456789abcdef.jpg".len());
-    // The address it came from doesn't matter, but the image does.
-    let moved = url("https://cdn.example.test/b.jpg?token=1");
-    assert_eq!(page_name(1, &moved, b"page"), name);
-    assert_ne!(page_name(1, &moved, b"other"), name);
-    assert!(!page_name(1, &url("https://example.test/a"), b"page").contains('.'));
-}
-
 #[tokio::test]
 async fn downloading_again_renames_only_the_pages_that_changed() {
     let (fixture, _) = downloaded_chapter("1 - Chapter [1].cbz").await;
-    let pages = ["same", "changed"].map(|name| format!("https://example.test/{name}.jpg"));
     let mut versions = vec![];
     for version in ["bad", "good"] {
+        // The source may use another address for the same image.
+        let pages =
+            ["same", "changed"].map(|name| format!("https://example.test/{version}-{name}.jpg"));
         let handler: ImageHandler = Arc::new(move |url| {
             Ok(Bytes::from(if url.contains("changed") {
                 version

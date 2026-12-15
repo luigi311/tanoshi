@@ -196,7 +196,7 @@ where
 
         // Remove any leftover temp file from a previous interrupted download
         let temp_archive = manga_path.join(archive_name(&chapter_title, chapter.id, true));
-        if async_fs::try_exists(&temp_archive).await.unwrap_or(false) {
+        if async_fs::try_exists(&temp_archive).await? {
             debug!("removing leftover temp archive {}", temp_archive.display());
             async_fs::remove_file(temp_archive).await?;
         }
@@ -330,7 +330,7 @@ where
         tmp: &Path,
         archive_path: &Path,
     ) -> Result<()> {
-        if async_fs::try_exists(tmp).await.unwrap_or(false) {
+        if async_fs::try_exists(tmp).await? {
             async_fs::rename(tmp, archive_path).await?;
         }
         let previous = self

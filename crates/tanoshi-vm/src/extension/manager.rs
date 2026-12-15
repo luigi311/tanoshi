@@ -983,13 +983,12 @@ impl ExtensionManager {
 
         let lifecycle_lock = self.lifecycle_lock(&plugin_name)?;
         let _lifecycle_guard = lifecycle_lock.lock_owned().await;
-        self.ensure_unchanged(source_id, installed.as_ref(), &plugin_path)?;
 
         let entry = self
             .load_worker_from_path(&temporary.0, plugin_path.clone())
             .await?;
         let replaced = match self
-            .check_and_register(&entry, source_id, installed.as_deref(), &temporary.0)
+            .check_and_register(&entry, source_id, installed.as_ref(), &temporary.0)
             .await
         {
             Ok(replaced) => replaced,
@@ -1010,14 +1009,13 @@ impl ExtensionManager {
     }
 
     /// Check that nothing else changed the source, or took its file, while the
-    /// plugin was downloading.
+    /// new plugin was prepared.
     fn ensure_unchanged(
-        &self,
+        sources: &FnvHashMap<i64, Arc<SourceEntry>>,
         source_id: i64,
         installed: Option<&Arc<SourceEntry>>,
         plugin_path: &Path,
     ) -> Result<()> {
-        let sources = self.read()?;
         match (installed, sources.get(&source_id)) {
             (None, None) => {}
             (Some(installed), Some(current)) if Arc::ptr_eq(installed, current) => {}
@@ -1044,7 +1042,7 @@ impl ExtensionManager {
         &self,
         entry: &Arc<SourceEntry>,
         source_id: i64,
-        installed: Option<&SourceEntry>,
+        installed: Option<&Arc<SourceEntry>>,
         temporary_path: &Path,
     ) -> Result<Option<Arc<SourceEntry>>> {
         ensure!(
@@ -1066,6 +1064,7 @@ impl ExtensionManager {
             .plugin_path()
             .ok_or_else(|| anyhow!("extension has no file"))?;
         let mut sources = self.write()?;
+        Self::ensure_unchanged(&sources, source_id, installed, plugin_path)?;
         // This either replaces the file or leaves it alone, and nothing after it
         // can fail. The running workers use their own copies of the plugins.
         std::fs::rename(temporary_path, plugin_path)?;

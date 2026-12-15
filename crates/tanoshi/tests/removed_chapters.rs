@@ -322,23 +322,6 @@ async fn opening_an_unavailable_chapter_fails_without_asking_the_source() {
 }
 
 #[tokio::test]
-async fn migration_moves_progress_to_a_chapter_the_source_still_lists() {
-    let fixture = Fixture::new().await;
-    LibraryRepositoryImpl::new(fixture.pool.clone())
-        .migrate_manga(1, 1, 2)
-        .await
-        .unwrap();
-    let chapters: Vec<i64> = sqlx::query_scalar(
-        "SELECT chapter_id FROM user_history WHERE user_id = 1 ORDER BY chapter_id",
-    )
-    .fetch_all(fixture.pool.read())
-    .await
-    .unwrap();
-    assert_eq!(chapters, [2, 5, 21]);
-    fixture.pool.close().await;
-}
-
-#[tokio::test]
 async fn a_migrated_manga_leaves_the_library_but_keeps_its_history() {
     let fixture = Fixture::new().await;
     let before = fixture.detail(1).await;

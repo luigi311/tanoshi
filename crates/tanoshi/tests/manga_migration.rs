@@ -159,15 +159,24 @@ async fn categories_merge_when_the_destination_is_already_in_the_library() {
 
 #[tokio::test]
 async fn the_result_counts_matches_and_replaced_trackers() {
-    // Chapter 1 matches by number and 3 by title; 4 has no match and 5 is
-    // unread. MyAnimeList has the same entry on both manga, AniList doesn't.
+    // Chapter 1 matches by number and 3 by title, as the one with its number
+    // can't be read; 4 has no match and 5 is unread. 8 matches by number,
+    // although an earlier one has its title, and prefers the listed chapter
+    // to the downloaded one. MyAnimeList has the same entry on both manga,
+    // AniList doesn't.
     let fixture = Fixture::new(
         "INSERT INTO chapter (id, source_id, manga_id, title, path, number, uploaded, date_added) VALUES
              (3, 1, 1, 'Side story', '/old/3', 3, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
              (4, 1, 1, 'Only here', '/old/4', 4, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
              (5, 1, 1, 'Unread', '/old/5', 5, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
-             (6, 2, 2, 'SIDE STORY', '/new/6', 30, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
-         INSERT INTO user_history (user_id, chapter_id, last_page) VALUES (1, 3, 1), (1, 4, 1), (2, 5, 1);
+             (6, 2, 2, 'SIDE STORY', '/new/6', 30, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+             (7, 2, 2, 'Removed', '/new/7', 3, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+             (8, 1, 1, 'Side story', '/old/8', 8, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+             (9, 2, 2, 'Eight', '/new/9', 8, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+             (10, 2, 2, 'Eight', '/new/10', 8, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+         UPDATE chapter SET removed_at = CURRENT_TIMESTAMP WHERE id IN (7, 9);
+         UPDATE chapter SET downloaded_path = '/9.cbz' WHERE id = 9;
+         INSERT INTO user_history (user_id, chapter_id, last_page) VALUES (1, 3, 1), (1, 4, 1), (2, 5, 1), (1, 8, 1);
          INSERT INTO tracker_manga (user_id, manga_id, tracker, tracker_manga_id) VALUES
              (1, 2, 'anilist', '88'), (1, 1, 'myanimelist', '9'), (1, 2, 'myanimelist', '9');",
     )
@@ -176,8 +185,8 @@ async fn the_result_counts_matches_and_replaced_trackers() {
     assert_eq!(
         migration,
         MangaMigration {
-            read_chapters: 3,
-            matched_chapters: 2,
+            read_chapters: 4,
+            matched_chapters: 3,
             replaced_trackers: vec!["anilist".into()],
         }
     );
@@ -188,7 +197,7 @@ async fn the_result_counts_matches_and_replaced_trackers() {
     .fetch_all(fixture.pool.read())
     .await
     .unwrap();
-    assert_eq!(copied, [2, 6]);
+    assert_eq!(copied, [2, 6, 10]);
     let links: Vec<(i64, String)> =
         sqlx::query_as("SELECT manga_id, tracker_manga_id FROM tracker_manga ORDER BY 2")
             .fetch_all(fixture.pool.read())

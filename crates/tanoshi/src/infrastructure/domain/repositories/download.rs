@@ -169,11 +169,12 @@ impl DownloadRepository for DownloadRepositoryImpl {
         &self,
         chapter_id: i64,
     ) -> Result<Option<String>, DownloadRepositoryError> {
-        let downloaded_path =
-            sqlx::query_scalar("SELECT downloaded_path FROM chapter WHERE id = ?")
-                .bind(chapter_id)
-                .fetch_one(self.pool.read())
-                .await?;
+        let downloaded_path = sqlx::query_scalar(
+            "SELECT downloaded_path FROM chapter WHERE id = ? AND downloaded_path IS NOT NULL",
+        )
+        .bind(chapter_id)
+        .fetch_optional(self.pool.read())
+        .await?;
 
         Ok(downloaded_path)
     }

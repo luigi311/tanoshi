@@ -498,101 +498,59 @@ impl LibraryRepository for LibraryRepositoryImpl {
             .execute(&mut *tx)
             .await?;
 
-        // Copy read progress onto destination chapters matched by chapter
-        // number, preserving the original read_at. The scalar subquery
-        // (ORDER BY ... LIMIT 1) picks exactly one destination chapter even
-        // when the destination has duplicate chapter numbers, preferring one
-        // the source still lists; unmatched
-        // chapters resolve to NULL and are filtered out. On conflict keep the
-        // furthest progress.
-        sqlx::query(
-            r#"
-        INSERT INTO user_history(user_id, chapter_id, last_page, read_at, is_complete)
-        SELECT user_id, to_chapter_id, last_page, read_at, is_complete
-        FROM (
-            SELECT uh.user_id AS user_id,
-                   (SELECT tc.id FROM chapter tc
-                    WHERE tc.manga_id = ? AND tc.number = fc.number
-                    ORDER BY tc.removed_at IS NOT NULL, tc.id LIMIT 1) AS to_chapter_id,
-                   uh.last_page AS last_page,
-                   uh.read_at AS read_at,
-                   uh.is_complete AS is_complete
-            FROM user_history uh
-                JOIN chapter fc
-                    ON fc.id = uh.chapter_id
-                    AND fc.manga_id = ?
-            WHERE uh.user_id = ?
+        let read_chapters = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM user_history uh JOIN chapter fc ON fc.id = uh.chapter_id
+            WHERE uh.user_id = ? AND fc.manga_id = ?",
         )
-        WHERE to_chapter_id IS NOT NULL
-        ON CONFLICT(user_id, chapter_id) DO UPDATE SET
-            last_page = MAX(user_history.last_page, excluded.last_page),
-            read_at = MAX(user_history.read_at, excluded.read_at),
-            is_complete = MAX(user_history.is_complete, excluded.is_complete)"#,
-        )
-        .bind(to_manga_id)
-        .bind(from_manga_id)
         .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
-
-        // Fall back to title matching for chapters whose number has no
-        // counterpart in the destination. Same single-match + NULL-filter
-        // scheme as above.
-        sqlx::query(
-            r#"
-        INSERT INTO user_history(user_id, chapter_id, last_page, read_at, is_complete)
-        SELECT user_id, to_chapter_id, last_page, read_at, is_complete
-        FROM (
-            SELECT uh.user_id AS user_id,
-                   (SELECT tc.id FROM chapter tc
-                    WHERE tc.manga_id = ? AND tc.title = fc.title COLLATE NOCASE
-                    ORDER BY tc.removed_at IS NOT NULL, tc.id LIMIT 1) AS to_chapter_id,
-                   uh.last_page AS last_page,
-                   uh.read_at AS read_at,
-                   uh.is_complete AS is_complete
-            FROM user_history uh
-                JOIN chapter fc
-                    ON fc.id = uh.chapter_id
-                    AND fc.manga_id = ?
-            WHERE uh.user_id = ?
-                AND NOT EXISTS (
-                    SELECT 1 FROM chapter t2 WHERE t2.manga_id = ? AND t2.number = fc.number
-                )
-        )
-        WHERE to_chapter_id IS NOT NULL
-        ON CONFLICT(user_id, chapter_id) DO UPDATE SET
-            last_page = MAX(user_history.last_page, excluded.last_page),
-            read_at = MAX(user_history.read_at, excluded.read_at),
-            is_complete = MAX(user_history.is_complete, excluded.is_complete)"#,
-        )
-        .bind(to_manga_id)
         .bind(from_manga_id)
-        .bind(user_id)
-        .bind(to_manga_id)
-        .execute(&mut *tx)
-        .await?;
-
-        // The old manga keeps its history, which may include chapters the
-        // destination doesn't have. Count those with a match by the same rules
-        // as the two copies above.
-        let (read_chapters, matched_chapters) = sqlx::query_as(
-            r#"
-        SELECT COUNT(*), COUNT(CASE WHEN EXISTS (
-            SELECT 1 FROM chapter tc
-            WHERE tc.manga_id = ?
-                AND (tc.number = fc.number OR tc.title = fc.title COLLATE NOCASE)
-        ) THEN 1 END)
-        FROM user_history uh
-            JOIN chapter fc
-                ON fc.id = uh.chapter_id
-                AND fc.manga_id = ?
-        WHERE uh.user_id = ?"#,
-        )
-        .bind(to_manga_id)
-        .bind(from_manga_id)
-        .bind(user_id)
         .fetch_one(&mut *tx)
         .await?;
+
+        // Copy read progress, with its original date, onto the readable
+        // destination chapter with the same number, or else the same title.
+        // Prefer one the source still lists if there are several. Separate
+        // lookups by number and title can each use an index. Chapters
+        // without a match keep their progress on the old manga only. On
+        // conflict keep the furthest progress.
+        let matched_chapters = sqlx::query(
+            r#"
+        INSERT INTO user_history(user_id, chapter_id, last_page, read_at, is_complete)
+        SELECT user_id, to_chapter_id, last_page, read_at, is_complete
+        FROM (
+            SELECT uh.user_id AS user_id,
+                   COALESCE(
+                       (SELECT tc.id FROM chapter tc
+                        WHERE tc.manga_id = ? AND tc.number = fc.number
+                            AND (tc.removed_at IS NULL OR tc.downloaded_path IS NOT NULL)
+                        ORDER BY tc.removed_at IS NOT NULL, tc.id LIMIT 1),
+                       (SELECT tc.id FROM chapter tc
+                        WHERE tc.manga_id = ? AND tc.title = fc.title COLLATE NOCASE
+                            AND (tc.removed_at IS NULL OR tc.downloaded_path IS NOT NULL)
+                        ORDER BY tc.removed_at IS NOT NULL, tc.id LIMIT 1)
+                   ) AS to_chapter_id,
+                   uh.last_page AS last_page,
+                   uh.read_at AS read_at,
+                   uh.is_complete AS is_complete
+            FROM user_history uh
+                JOIN chapter fc
+                    ON fc.id = uh.chapter_id
+                    AND fc.manga_id = ?
+            WHERE uh.user_id = ?
+        )
+        WHERE to_chapter_id IS NOT NULL
+        ON CONFLICT(user_id, chapter_id) DO UPDATE SET
+            last_page = MAX(user_history.last_page, excluded.last_page),
+            read_at = MAX(user_history.read_at, excluded.read_at),
+            is_complete = MAX(user_history.is_complete, excluded.is_complete)"#,
+        )
+        .bind(to_manga_id)
+        .bind(to_manga_id)
+        .bind(from_manga_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected() as i64;
 
         let replaced_trackers = sqlx::query_scalar(
             r#"
