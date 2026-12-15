@@ -10,7 +10,6 @@ rust-version = "1.99.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 teloxide = { version = "0.17", default-features = false, features = [
-    "ctrlc_handler",
     "macros",
     "rustls",
 ] }
@@ -22,3 +21,8 @@ reqwest = { version = "0.13", default-features = false, features = [
 ] }
 log = { version = "0.4" }
 async-trait = "0.1"
+tokio = { version = "1", features = ["time"] }
+
+[dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }

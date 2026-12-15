@@ -228,8 +228,12 @@ async fn secrets_are_not_logged() {
 async fn the_telegram_token_is_not_logged() {
     let token = format!("123456789:{}", "marker-".repeat(5));
     let server = Server::start(&format!("telegram:\n  name: bot\n  token: \"{token}\"\n"));
-    server.wait_for_log("api.telegram.org").await;
-    sleep(Duration::from_millis(200)).await;
+    server.wait_for_log("trying again in 1s").await;
+    server.wait_until_reachable().await;
+    // The server works without Telegram.
+    let query = "{ serverStatus { version } }";
+    let status = server.call("", query, json!({})).await;
+    assert_eq!(status["errors"], Value::Null);
 
     let log = server.log();
     assert!(log.contains("integrations=[\"telegram\"]"));

@@ -3,7 +3,6 @@ extern crate log;
 extern crate argon2;
 
 use clap::Parser;
-use futures::future::OptionFuture;
 use std::{ffi::OsString, path::PathBuf};
 
 use tanoshi::{application::bootstrap, infrastructure::config::Config};
@@ -77,7 +76,8 @@ async fn run_server() -> Result<(), anyhow::Error> {
     let port = config.port;
     let app = bootstrap::bootstrap(config).await?;
 
-    let telegram_bot_fut: OptionFuture<_> = app.telegram_bot.into();
+    // On its own, as the server works without it.
+    let _telegram_bot = app.telegram_bot.map(tokio::spawn);
     let server_fut = app.server_builder.serve(([0, 0, 0, 0], port));
 
     info!("server listening on port {port}");
@@ -91,9 +91,6 @@ async fn run_server() -> Result<(), anyhow::Error> {
         }
         _ = app.download_worker_handle => {
             warn!("download worker quit unexpectedly");
-        }
-        Some(()) = telegram_bot_fut => {
-            info!("telegram bot shutdown");
         }
         signal = shutdown_signal() => {
             info!("{signal} signal received, shutting down");

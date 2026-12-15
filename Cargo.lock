@@ -7105,12 +7105,14 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum",
  "chrono",
  "log",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
  "teloxide",
+ "tokio",
 ]
 
 [[package]]
