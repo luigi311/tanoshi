@@ -23,16 +23,33 @@ impl Pool {
         &self.write
     }
 
+    /// Closes both pools and leaves all data in the main database file.
     pub async fn close(&self) {
-        // sqlx 0.8 can return from close() after a connection finishes its
-        // return-to-pool ping and lands in the idle queue, leaving the file
-        // open (which blocks deletion on Windows). Repeat until none remain;
-        // checked-out connections make close() wait, so this does not spin.
-        loop {
-            tokio::join!(self.read.close(), self.write.close());
-            if self.read.size() == 0 && self.write.size() == 0 {
-                break;
-            }
+        // SQLite merges the WAL when the last connection closes, but a
+        // read-only connection cannot, so the readers have to go first.
+        close_completely(&self.read).await;
+        // The writer may have been dropped while idle. Checkpointing reopens it
+        // if so; when the pool is already closed there is nothing left to do.
+        match sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&self.write)
+            .await
+        {
+            Ok(_) | Err(sqlx::Error::PoolClosed) => {}
+            Err(e) => warn!("failed to merge the write-ahead log into the database: {e}"),
+        }
+        close_completely(&self.write).await;
+    }
+}
+
+async fn close_completely(pool: &SqlitePool) {
+    // sqlx 0.8 can return from close() after a connection finishes its
+    // return-to-pool ping and lands in the idle queue, leaving the file
+    // open (which blocks deletion on Windows). Repeat until none remain;
+    // checked-out connections make close() wait, so this does not spin.
+    loop {
+        pool.close().await;
+        if pool.size() == 0 {
+            break;
         }
     }
 }

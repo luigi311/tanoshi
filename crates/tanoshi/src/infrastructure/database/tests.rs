@@ -292,3 +292,49 @@ async fn write_transactions_preserve_visibility_and_both_pools_close() {
     assert_eq!(saved, "committed");
     reopened.close().await;
 }
+
+#[tokio::test]
+async fn close_leaves_all_data_in_the_main_file() {
+    // The write pool drops its connection when idle, so cover closing without one.
+    for writer_open in [true, false] {
+        let fixture = Fixture::new().await;
+        // SQLite attaches a connection to the WAL on its first query.
+        let mut readers = Vec::new();
+        for _ in 0..4 {
+            let mut reader = fixture.pool.read().acquire().await.unwrap();
+            sqlx::query("SELECT id FROM user")
+                .fetch_all(&mut *reader)
+                .await
+                .unwrap();
+            readers.push(reader);
+        }
+        if !writer_open {
+            let writer = fixture.pool.write().acquire().await.unwrap();
+            writer.close().await.unwrap();
+            assert_eq!(fixture.pool.write().size(), 0);
+        }
+        drop(readers);
+        tokio::time::timeout(TIMEOUT, fixture.pool.close())
+            .await
+            .unwrap();
+
+        assert!(
+            !fixture.dir.join("test.db-wal").exists(),
+            "data left in the WAL (writer open: {writer_open})"
+        );
+        // A backup of only the main file must be complete.
+        let backup = fixture.dir.join("backup.db");
+        fs::copy(fixture.dir.join("test.db"), &backup).unwrap();
+        let restored = establish_connection(backup.to_str().unwrap(), false)
+            .await
+            .unwrap();
+        let user = UserRepositoryImpl::new(restored.clone())
+            .get_user_by_id(1)
+            .await
+            .unwrap();
+        assert_eq!(user.username, "admin");
+        restored.close().await;
+        // Closing again, as another holder of the pool might, is harmless.
+        fixture.pool.close().await;
+    }
+}
