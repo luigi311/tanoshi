@@ -11,7 +11,18 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum LibraryError {
     #[error("repository error: {0}")]
-    RepositoryError(#[from] LibraryRepositoryError),
+    RepositoryError(LibraryRepositoryError),
+    #[error("the selected manga has no chapters, so nothing was changed")]
+    EmptyDestination,
+}
+
+impl From<LibraryRepositoryError> for LibraryError {
+    fn from(error: LibraryRepositoryError) -> Self {
+        match error {
+            LibraryRepositoryError::EmptyDestination => Self::EmptyDestination,
+            error => Self::RepositoryError(error),
+        }
+    }
 }
 
 /// Cursor window for paginating recent library updates, keyed by

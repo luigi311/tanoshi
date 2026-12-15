@@ -450,9 +450,39 @@ impl LibraryRepository for LibraryRepositoryImpl {
     ) -> Result<(), LibraryRepositoryError> {
         let mut tx = self.pool.write().begin().await?;
 
+        let has_chapters: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM chapter WHERE manga_id = ?
+                AND (removed_at IS NULL OR downloaded_path IS NOT NULL))",
+        )
+        .bind(to_manga_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !has_chapters {
+            return Err(LibraryRepositoryError::EmptyDestination);
+        }
+
+        // When the destination is already in the library, add the old entry's
+        // categories to it before that entry is deleted.
+        sqlx::query(
+            r#"
+        INSERT OR IGNORE INTO library_category(library_id, category_id)
+        SELECT destination.id, library_category.category_id
+        FROM user_library old
+            JOIN library_category ON library_category.library_id = old.id
+            JOIN user_library destination
+                ON destination.user_id = old.user_id
+                AND destination.manga_id = ?
+        WHERE old.user_id = ? AND old.manga_id = ?"#,
+        )
+        .bind(to_manga_id)
+        .bind(user_id)
+        .bind(from_manga_id)
+        .execute(&mut *tx)
+        .await?;
+
         // Move the library entry. Keeping the user_library row id carries its
         // library_category rows along. OR IGNORE skips the move when the
-        // destination is already in the library (it keeps its own categories).
+        // destination is already in the library.
         sqlx::query(
             "UPDATE OR IGNORE user_library SET manga_id = ? WHERE user_id = ? AND manga_id = ?",
         )

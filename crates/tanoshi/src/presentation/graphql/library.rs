@@ -255,7 +255,8 @@ impl LibraryMutationRoot {
     /// Migrate a manga to another source: moves the library entry with its
     /// categories and trackers to the manga at `to_path` on `to_source_id`, and
     /// copies read progress to matching chapters. The old manga leaves the
-    /// library but keeps its reading history. Returns the destination manga id.
+    /// library but keeps its reading history. Fails without changing anything
+    /// if the destination has no chapters. Returns the destination manga id.
     async fn migrate_manga(
         &self,
         ctx: &Context<'_>,
