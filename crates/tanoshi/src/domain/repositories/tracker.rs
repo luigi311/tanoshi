@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use tanoshi_tracker::{Session, TrackerManga};
+use tanoshi_tracker::{Session, TrackerManga, oauth2::PkceCodeVerifier};
 use thiserror::Error;
 
 use crate::domain::entities::tracker::{Token, TrackedManga, TrackerStatusUpdate};
@@ -24,9 +24,7 @@ pub trait TrackerRepository: Send + Sync {
         &self,
         tracker: &str,
         code: String,
-        state: Option<String>,
-        csrf_state: Option<String>,
-        pkce_code_verifier: Option<String>,
+        pkce_code_verifier: Option<PkceCodeVerifier>,
     ) -> Result<Token, TrackerRepositoryError>;
 
     async fn refresh_token(

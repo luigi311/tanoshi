@@ -1085,45 +1085,36 @@ pub async fn download_status() -> Result<bool, Box<dyn Error>> {
     )
 }
 
-pub async fn myanimelist_login_start()
--> Result<myanimelist_login_start::MyanimelistLoginStartMyanimelistLoginStart, Box<dyn Error>> {
+/// Returns the address where the user can sign in.
+pub async fn myanimelist_login_start() -> Result<String, Box<dyn Error>> {
     Ok(
         post_graphql::<MyanimelistLoginStart>(myanimelist_login_start::Variables {})
             .await?
-            .myanimelist_login_start,
+            .myanimelist_login_start
+            .authorize_url,
     )
 }
 
-pub async fn myanimelist_login_end(
-    code: String,
-    state: String,
-    csrf_state: String,
-    pkce_code_verifier: String,
-) -> Result<(), Box<dyn Error>> {
-    send::<MyanimelistLoginEnd>(myanimelist_login_end::Variables {
-        code,
-        state,
-        csrf_state,
-        pkce_code_verifier,
-    })
-    .await
+pub async fn myanimelist_login_end(code: String, state: String) -> Result<(), Box<dyn Error>> {
+    send::<MyanimelistLoginEnd>(myanimelist_login_end::Variables { code, state }).await
 }
 
 pub async fn tracker_logout(tracker: String) -> Result<(), Box<dyn Error>> {
     send::<TrackerLogout>(tracker_logout::Variables { tracker }).await
 }
 
-pub async fn anilist_login_start()
--> Result<anilist_login_start::AnilistLoginStartAnilistLoginStart, Box<dyn Error>> {
+/// Returns the address where the user can sign in.
+pub async fn anilist_login_start() -> Result<String, Box<dyn Error>> {
     Ok(
         post_graphql::<AnilistLoginStart>(anilist_login_start::Variables {})
             .await?
-            .anilist_login_start,
+            .anilist_login_start
+            .authorize_url,
     )
 }
 
-pub async fn anilist_login_end(code: String) -> Result<(), Box<dyn Error>> {
-    send::<AnilistLoginEnd>(anilist_login_end::Variables { code }).await
+pub async fn anilist_login_end(code: String, state: String) -> Result<(), Box<dyn Error>> {
+    send::<AnilistLoginEnd>(anilist_login_end::Variables { code, state }).await
 }
 
 pub async fn search_tracker_manga(

@@ -2,7 +2,10 @@ use std::{collections::HashMap, sync::Arc};
 
 use async_trait::async_trait;
 use sqlx::{AssertSqlSafe, Row};
-use tanoshi_tracker::{AniList, MyAnimeList, Session, Tracker, TrackerManga, anilist, myanimelist};
+use tanoshi_tracker::{
+    AniList, MyAnimeList, Session, Tracker, TrackerManga, anilist, myanimelist,
+    oauth2::PkceCodeVerifier,
+};
 
 use crate::{
     domain::{
@@ -52,15 +55,13 @@ impl TrackerRepository for TrackerRepositoryImpl {
         &self,
         tracker: &str,
         code: String,
-        state: Option<String>,
-        csrf_state: Option<String>,
-        pkce_code_verifier: Option<String>,
+        pkce_code_verifier: Option<PkceCodeVerifier>,
     ) -> Result<Token, TrackerRepositoryError> {
         let token = self
             .clients
             .get(tracker)
             .ok_or(TrackerRepositoryError::NoTracker)?
-            .exchange_code(code, state, csrf_state, pkce_code_verifier)
+            .exchange_code(code, pkce_code_verifier)
             .await
             .map_err(|e| TrackerRepositoryError::Other(anyhow::anyhow!("{e}")))?;
 

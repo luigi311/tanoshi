@@ -1,3 +1,3 @@
-query AnilistLoginEnd($code: String!) {
-  anilistLoginEnd(code: $code)
+query AnilistLoginEnd($code: String!, $state: String!) {
+  anilistLoginEnd(code: $code, state: $state)
 }

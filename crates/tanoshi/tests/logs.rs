@@ -119,6 +119,18 @@ impl Server {
         }
     }
 
+    /// Returns the state of the sign in.
+    async fn start_sign_in(&self, token: &str, tracker: &str) -> String {
+        let operation = format!("{tracker}LoginStart");
+        let query = format!("{{ {operation} {{ authorizeUrl }} }}");
+        let response = self.call(token, &query, json!({})).await;
+        let url = response["data"][operation]["authorizeUrl"]
+            .as_str()
+            .unwrap();
+        let state = url.split("&state=").nth(1).unwrap();
+        state.split('&').next().unwrap().to_string()
+    }
+
     async fn call(&self, token: &str, query: &str, variables: Value) -> Value {
         reqwest::Client::builder()
             .no_proxy()
@@ -160,6 +172,9 @@ async fn secrets_are_not_logged() {
         .await;
     let token = login["data"]["login"].as_str().expect("signed in");
 
+    let mal_state = server.start_sign_in(token, "myanimelist").await;
+    let anilist_state = server.start_sign_in(token, "anilist").await;
+
     // The operation, whether it gets an error and its variables.
     let calls = [
         (
@@ -178,13 +193,12 @@ async fn secrets_are_not_logged() {
             json!({ "key": "marker-user-key" }),
         ),
         (
-            "{ myanimelistLoginEnd(code: \"marker-code\", state: \"marker-state\", \
-             csrfState: \"marker-state\", pkceCodeVerifier: \"marker-verifier\") }",
+            &format!("{{ myanimelistLoginEnd(code: \"marker-code\", state: \"{mal_state}\") }}"),
             true,
             json!({}),
         ),
         (
-            "{ anilistLoginEnd(code: \"marker-code\") }",
+            &format!("{{ anilistLoginEnd(code: \"marker-code\", state: \"{anilist_state}\") }}"),
             true,
             json!({}),
         ),
@@ -212,12 +226,15 @@ async fn secrets_are_not_logged() {
         "http://gotify.invalid/message",
         "pushoverUserKey: \"<secret>\"",
         "preferences: \"<secret>\"",
-        "pkceCodeVerifier: \"<secret>\"",
+        "myanimelistLoginEnd(code: \"<secret>\", state: \"<secret>\")",
+        "anilistLoginEnd(code: \"<secret>\", state: \"<secret>\")",
+        "path=myanimelistLoginEnd message=repository error: other error: Request failed",
+        "path=anilistLoginEnd message=repository error: other error: Request failed",
         "path=setPreferences message=no such source",
     ] {
         assert!(log.contains(text), "no {text:?} in {}", server.short_log());
     }
-    for secret in ["marker", token] {
+    for secret in ["marker", token, &mal_state, &anilist_state] {
         for line in log.lines() {
             assert!(!line.contains(secret), "{line}");
         }

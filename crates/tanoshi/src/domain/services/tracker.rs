@@ -1,4 +1,10 @@
-use tanoshi_tracker::{Session, TrackerManga, TrackerStatus};
+use std::{
+    collections::HashMap,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+use tanoshi_tracker::{Session, TrackerManga, TrackerStatus, oauth2::PkceCodeVerifier};
 use thiserror::Error;
 
 use crate::domain::{
@@ -6,12 +12,64 @@ use crate::domain::{
     repositories::tracker::{TrackerRepository, TrackerRepositoryError},
 };
 
+/// How long a user can take to sign in at a tracker.
+const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+
 #[derive(Debug, Error)]
 pub enum TrackerError {
+    #[error("this sign in wasn't started by you, took too long or was already used; start again")]
+    NoSignIn,
     #[error("repository error: {0}")]
     RepositoryError(#[from] TrackerRepositoryError),
     #[error("other error: {0}")]
     Other(String),
+}
+
+struct SignIn {
+    state: String,
+    pkce_code_verifier: Option<PkceCodeVerifier>,
+    started_at: Instant,
+}
+
+/// The last sign in that each user started at each tracker. A restart of the
+/// server forgets them.
+#[derive(Default)]
+struct SignIns(Mutex<HashMap<(i64, String), SignIn>>);
+
+impl SignIns {
+    fn start(&self, user_id: i64, tracker: &str, session: Session, now: Instant) {
+        let sign_in = SignIn {
+            state: session.csrf_state.into_secret(),
+            pkce_code_verifier: session.pkce_code_verifier,
+            started_at: now,
+        };
+        let mut sign_ins = self.0.lock().unwrap();
+        sign_ins.insert((user_id, tracker.to_string()), sign_in);
+    }
+
+    /// Can only be done once. Another state doesn't end the sign in, as it can
+    /// come from an older tab.
+    fn finish(
+        &self,
+        user_id: i64,
+        tracker: &str,
+        state: &str,
+        now: Instant,
+    ) -> Result<SignIn, TrackerError> {
+        let key = (user_id, tracker.to_string());
+        let mut sign_ins = self.0.lock().unwrap();
+        if sign_ins
+            .get(&key)
+            .is_none_or(|sign_in| sign_in.state != state)
+        {
+            return Err(TrackerError::NoSignIn);
+        }
+
+        sign_ins
+            .remove(&key)
+            .filter(|sign_in| now.duration_since(sign_in.started_at) < SIGN_IN_TIMEOUT)
+            .ok_or(TrackerError::NoSignIn)
+    }
 }
 
 pub struct TrackerService<R>
@@ -19,6 +77,7 @@ where
     R: TrackerRepository,
 {
     repo: R,
+    sign_ins: SignIns,
 }
 
 impl<R> TrackerService<R>
@@ -26,7 +85,10 @@ where
     R: TrackerRepository,
 {
     pub fn new(repo: R) -> Self {
-        Self { repo }
+        Self {
+            repo,
+            sign_ins: SignIns::default(),
+        }
     }
 
     pub async fn check_tracker_login(
@@ -47,10 +109,14 @@ where
         Ok(())
     }
 
-    pub fn login_start(&self, tracker: &str) -> Result<Session, TrackerError> {
+    /// Returns the address where the user can sign in.
+    pub fn login_start(&self, user_id: i64, tracker: &str) -> Result<String, TrackerError> {
         let session = self.repo.get_authorize_url(tracker)?;
+        let authorize_url = session.authorize_url.clone();
+        self.sign_ins
+            .start(user_id, tracker, session, Instant::now());
 
-        Ok(session)
+        Ok(authorize_url)
     }
 
     pub async fn login_end(
@@ -58,13 +124,15 @@ where
         user_id: i64,
         tracker: &str,
         code: String,
-        state: Option<String>,
-        csrf_state: Option<String>,
-        pkce_code_verifier: Option<String>,
+        state: &str,
     ) -> Result<(), TrackerError> {
+        // Otherwise a link could connect the user to someone else's account.
+        let sign_in = self
+            .sign_ins
+            .finish(user_id, tracker, state, Instant::now())?;
         let token = self
             .repo
-            .exchange_code(tracker, code, state, csrf_state, pkce_code_verifier)
+            .exchange_code(tracker, code, sign_in.pkce_code_verifier)
             .await?;
 
         self.repo
@@ -261,5 +329,32 @@ where
             .await?;
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tanoshi_tracker::oauth2::CsrfToken;
+
+    fn session(state: &str) -> Session {
+        Session {
+            authorize_url: String::new(),
+            csrf_state: CsrfToken::new(state.into()),
+            pkce_code_verifier: None,
+        }
+    }
+
+    #[test]
+    fn a_sign_in_ends_after_a_while() {
+        let sign_ins = SignIns::default();
+        let start = Instant::now();
+        let end = start + SIGN_IN_TIMEOUT;
+        for (now, is_ok) in [(end - Duration::from_secs(1), true), (end, false)] {
+            sign_ins.start(1, "tracker", session("state"), start);
+            let result = sign_ins.finish(1, "tracker", "state", now);
+            assert_eq!(result.is_ok(), is_ok);
+            assert!(sign_ins.finish(1, "tracker", "state", start).is_err());
+        }
     }
 }

@@ -9,6 +9,8 @@ pub mod anilist;
 pub use anilist::AniList;
 
 use async_trait::async_trait;
+// Its types are part of this crate's interface.
+pub use oauth2;
 use oauth2::{CsrfToken, PkceCodeVerifier};
 use serde::Deserialize;
 use thiserror::Error;
@@ -83,12 +85,12 @@ pub struct TrackerStatus {
 pub trait Tracker: Sync + Send {
     fn get_authorize_url(&self) -> Result<Session, Error>;
 
+    /// The caller checks that the code belongs to the [`Session`] with the
+    /// verifier.
     async fn exchange_code(
         &self,
         code: String,
-        state: Option<String>,
-        csrf_state: Option<String>,
-        pkce_code_verifier: Option<String>,
+        pkce_code_verifier: Option<PkceCodeVerifier>,
     ) -> Result<Token, Error>;
 
     async fn refresh_token(&self, refresh_token: String) -> Result<Token, Error>;
