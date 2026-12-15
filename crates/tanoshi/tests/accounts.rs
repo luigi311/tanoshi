@@ -36,13 +36,17 @@ impl Drop for Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with(SEED).await
+    }
+
+    async fn with(seed: &'static str) -> Self {
         let dir =
             std::env::temp_dir().join(format!("tanoshi-accounts-{:016x}", rand::random::<u64>()));
         fs::create_dir_all(&dir).unwrap();
         let pool = establish_connection(dir.join("test.db").to_str().unwrap(), true)
             .await
             .unwrap();
-        sqlx::raw_sql(SEED).execute(pool.write()).await.unwrap();
+        sqlx::raw_sql(seed).execute(pool.write()).await.unwrap();
         let schema = SchemaBuilder::new()
             .data(LibraryService::new(LibraryRepositoryImpl::new(
                 pool.clone(),
@@ -52,18 +56,34 @@ impl Fixture {
         Self { dir, pool, schema }
     }
 
-    /// Calls an operation as user 1.
+    /// Calls an operation as user 1, who is an admin.
     async fn call(&self, query: &str) -> Result<Value, String> {
-        let request = Request::new(query).data(Claims {
-            sub: 1,
-            username: "reader".into(),
-            is_admin: true,
-            exp: usize::MAX,
-        });
+        self.call_as(Some(true), query).await
+    }
+
+    /// Calls an operation as an admin, another user or without signing in.
+    async fn call_as(&self, is_admin: Option<bool>, query: &str) -> Result<Value, String> {
+        let mut request = Request::new(query);
+        if let Some(is_admin) = is_admin {
+            request = request.data(Claims {
+                sub: 1,
+                username: "reader".into(),
+                is_admin,
+                exp: usize::MAX,
+            });
+        }
         match self.schema.execute(request).await.into_result() {
             Ok(response) => Ok(response.data.into_json().unwrap()),
             Err(errors) => Err(errors[0].message.clone()),
         }
+    }
+
+    /// `(name, is admin)` for every user.
+    async fn users(&self) -> Vec<(String, bool)> {
+        sqlx::query_as("SELECT username, is_admin FROM user ORDER BY id")
+            .fetch_all(self.pool.read())
+            .await
+            .unwrap()
     }
 
     /// `(user, category)` for every category, and `(manga, category)` for
@@ -148,19 +168,75 @@ async fn server_status_tells_admins_from_other_users() {
         (Some(false), json!({ "loggedin": true, "isAdmin": false })),
         (Some(true), json!({ "loggedin": true, "isAdmin": true })),
     ] {
-        let mut request = Request::new("{ serverStatus { loggedin isAdmin } }");
-        if let Some(is_admin) = is_admin {
-            request = request.data(Claims {
-                sub: 1,
-                username: "reader".into(),
-                is_admin,
-                exp: usize::MAX,
-            });
-        }
-        let response = fixture.schema.execute(request).await;
-        assert!(response.errors.is_empty(), "{:?}", response.errors);
-        let data = response.data.into_json().unwrap();
+        let query = "{ serverStatus { loggedin isAdmin } }";
+        let data = fixture.call_as(is_admin, query).await.unwrap();
         assert_eq!(data["serverStatus"], expected);
     }
+    fixture.pool.close().await;
+}
+
+fn register(name: &str, is_admin: bool) -> String {
+    format!(
+        r#"mutation {{
+            register(login: {{ username: "{name}", password: "password" }}, isAdmin: {is_admin})
+        }}"#
+    )
+}
+
+#[tokio::test]
+async fn only_one_first_account_is_created_and_it_is_an_admin() {
+    let fixture = Fixture::with("").await;
+    let (one, two) = (register("one", false), register("two", false));
+    let results = tokio::join!(fixture.call_as(None, &one), fixture.call_as(None, &two));
+    let (winner, error) = match results {
+        (Ok(_), Err(error)) => ("one", error),
+        (Err(error), Ok(_)) => ("two", error),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(error, "Forbidden");
+    assert_eq!(fixture.users().await, [(winner.to_string(), true)]);
+
+    for is_admin in [None, Some(false)] {
+        let error = fixture.call_as(is_admin, &register("three", true)).await;
+        assert_eq!(error, Err("Forbidden".into()));
+    }
+    // Later accounts get the role that the admin chose.
+    fixture.call(&register("three", false)).await.unwrap();
+    fixture.call(&register("four", true)).await.unwrap();
+    let users = fixture.users().await;
+    assert_eq!(users[1..], [("three".into(), false), ("four".into(), true)]);
+    fixture.pool.close().await;
+}
+
+#[tokio::test]
+async fn the_last_admin_cannot_be_deleted() {
+    let fixture = Fixture::with(
+        "INSERT INTO user (id, username, password, is_admin) VALUES
+            (1, 'one', 'unused', true), (2, 'two', 'unused', true), (3, 'user', 'unused', false)",
+    )
+    .await;
+    let last_admin = "the last admin can't be deleted";
+    let (id, name) = match tokio::join!(
+        fixture.call("mutation { deleteUser(userId: 1) }"),
+        fixture.call("mutation { deleteUser(userId: 2) }"),
+    ) {
+        (Ok(_), Err(error)) if error == last_admin => (2, "two"),
+        (Err(error), Ok(_)) if error == last_admin => (1, "one"),
+        other => panic!("{other:?}"),
+    };
+    let expected = [(name.to_string(), true), ("user".into(), false)];
+    assert_eq!(fixture.users().await, expected);
+
+    // Other users don't count.
+    let delete_admin = format!("mutation {{ deleteUser(userId: {id}) }}");
+    let delete_user = "mutation { deleteUser(userId: 3) }";
+    assert_eq!(fixture.call(&delete_admin).await, Err(last_admin.into()));
+    fixture.call(delete_user).await.unwrap();
+    assert_eq!(
+        fixture.call(delete_user).await,
+        Err("user not found".into())
+    );
+    assert_eq!(fixture.call(&delete_admin).await, Err(last_admin.into()));
+    assert_eq!(fixture.users().await, expected[..1]);
     fixture.pool.close().await;
 }

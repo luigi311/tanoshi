@@ -204,6 +204,8 @@ type MutationRoot {
     # category id
     id: Int!
   ): Int!
+  # The first account needs no sign in and is always an admin. Later ones
+  # are created by an admin.
   register(
     login: LoginInput!
 

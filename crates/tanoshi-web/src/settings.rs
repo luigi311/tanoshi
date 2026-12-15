@@ -381,9 +381,9 @@ pub fn SettingsUsers() -> Element {
     });
     let mut confirm_delete = use_signal(|| None::<i64>);
     let mut delete = use_action(move |id: i64| async move {
-        if detach_report(query::delete_user(id), "").await.is_some() {
-            users.restart();
-        }
+        detach_report(query::delete_user(id), "").await;
+        // After a failure too, as someone else may have deleted the user.
+        users.restart();
         confirm_delete.set(None);
         dioxus::Ok(())
     });

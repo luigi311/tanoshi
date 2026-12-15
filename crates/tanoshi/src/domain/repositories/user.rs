@@ -7,6 +7,10 @@ use crate::domain::entities::user::User;
 pub enum UserRepositoryError {
     #[error("query return nothing")]
     NotFound,
+    #[error("only an admin can add users")]
+    AdminRequired,
+    #[error("the last admin can't be deleted")]
+    LastAdmin,
     #[error("database return error: {0}")]
     DbError(#[from] sqlx::Error),
     #[error("other error: {0}")]
@@ -15,15 +19,11 @@ pub enum UserRepositoryError {
 
 #[async_trait]
 pub trait UserRepository: Send + Sync {
-    async fn insert_user(&self, user: User) -> Result<i64, UserRepositoryError>;
+    /// Anyone may add the first user, who always becomes an admin. Later ones
+    /// have to be added `by_admin`.
+    async fn insert_user(&self, user: User, by_admin: bool) -> Result<i64, UserRepositoryError>;
 
     async fn update_password(&self, id: i64, password: String) -> Result<u64, UserRepositoryError>;
-
-    async fn update_user_is_admin(
-        &self,
-        id: i64,
-        is_admin: bool,
-    ) -> Result<u64, UserRepositoryError>;
 
     async fn get_users(&self) -> Result<Vec<User>, UserRepositoryError>;
 
@@ -37,5 +37,6 @@ pub trait UserRepository: Send + Sync {
 
     async fn update_user_setting(&self, user: &User) -> Result<u64, UserRepositoryError>;
 
+    /// Refuses to delete the last admin.
     async fn delete_user(&self, id: i64) -> Result<(), UserRepositoryError>;
 }

@@ -22,38 +22,29 @@ impl UserRepositoryImpl {
 
 #[async_trait]
 impl UserRepository for UserRepositoryImpl {
-    async fn insert_user(&self, user: User) -> Result<i64, UserRepositoryError> {
-        let row_id =
-            sqlx::query(r#"INSERT INTO user(username, password,is_admin) VALUES (?, ?, ?)"#)
-                .bind(&user.username)
-                .bind(&user.password)
-                .bind(user.is_admin)
-                .execute(self.pool.write())
-                .await?
-                .last_insert_rowid();
+    async fn insert_user(&self, user: User, by_admin: bool) -> Result<i64, UserRepositoryError> {
+        // One statement, so that two requests can't both add the first user.
+        let result = sqlx::query(
+            r#"INSERT INTO user(username, password, is_admin)
+            SELECT ?, ?, ? OR NOT EXISTS (SELECT 1 FROM user)
+            WHERE ? OR NOT EXISTS (SELECT 1 FROM user)"#,
+        )
+        .bind(&user.username)
+        .bind(&user.password)
+        .bind(user.is_admin)
+        .bind(by_admin)
+        .execute(self.pool.write())
+        .await?;
 
-        Ok(row_id)
+        if result.rows_affected() == 0 {
+            return Err(UserRepositoryError::AdminRequired);
+        }
+        Ok(result.last_insert_rowid())
     }
 
     async fn update_password(&self, id: i64, password: String) -> Result<u64, UserRepositoryError> {
         let row_id = sqlx::query(r#"UPDATE user SET password = ? WHERE id = ?"#)
             .bind(&password)
-            .bind(id)
-            .execute(self.pool.write())
-            .await?
-            .rows_affected();
-
-        Ok(row_id)
-    }
-
-    #[allow(dead_code)]
-    async fn update_user_is_admin(
-        &self,
-        id: i64,
-        is_admin: bool,
-    ) -> Result<u64, UserRepositoryError> {
-        let row_id = sqlx::query(r#"UPDATE user SET is_admin = ? WHERE id = ?"#)
-            .bind(is_admin)
             .bind(id)
             .execute(self.pool.write())
             .await?
@@ -170,11 +161,28 @@ impl UserRepository for UserRepositoryImpl {
     }
 
     async fn delete_user(&self, id: i64) -> Result<(), UserRepositoryError> {
-        sqlx::query(r#"DELETE FROM user WHERE id = ?"#)
-            .bind(id)
-            .execute(self.pool.write())
-            .await?;
+        // One statement, so that two requests can't delete the last two admins.
+        let deleted = sqlx::query(
+            r#"DELETE FROM user
+            WHERE id = ?1
+            AND (NOT is_admin OR EXISTS (SELECT 1 FROM user WHERE is_admin AND id <> ?1))"#,
+        )
+        .bind(id)
+        .execute(self.pool.write())
+        .await?
+        .rows_affected();
+        if deleted > 0 {
+            return Ok(());
+        }
 
-        Ok(())
+        let exists: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM user WHERE id = ?)")
+            .bind(id)
+            .fetch_one(self.pool.write())
+            .await?;
+        Err(if exists {
+            UserRepositoryError::LastAdmin
+        } else {
+            UserRepositoryError::NotFound
+        })
     }
 }

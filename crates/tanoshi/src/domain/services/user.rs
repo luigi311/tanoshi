@@ -12,14 +12,27 @@ pub enum UserError {
     UserNotFound,
     #[error("incorrect password")]
     WrongPassword,
-    #[error("forbidden")]
+    #[error("Forbidden")]
     Forbidden,
+    #[error("the last admin can't be deleted")]
+    LastAdmin,
     #[error("insufficient password length")]
     InsufficientPasswordLength,
     #[error("repository error: {0}")]
-    RepositoryError(#[from] UserRepositoryError),
+    RepositoryError(UserRepositoryError),
     #[error("other: {0}")]
     Other(String),
+}
+
+impl From<UserRepositoryError> for UserError {
+    fn from(error: UserRepositoryError) -> Self {
+        match error {
+            UserRepositoryError::NotFound => Self::UserNotFound,
+            UserRepositoryError::AdminRequired => Self::Forbidden,
+            UserRepositoryError::LastAdmin => Self::LastAdmin,
+            error => Self::RepositoryError(error),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -38,12 +51,21 @@ where
         Self { repo }
     }
 
+    /// Anyone may create the first user, who always becomes an admin. Later
+    /// ones have to be created `by_admin`.
     pub async fn create_user(
         &self,
         username: &str,
         password: &str,
         is_admin: bool,
+        by_admin: bool,
     ) -> Result<i64, UserError> {
+        // Adding the user checks this again. Here it spares hashing the
+        // password for anyone who asks.
+        if !by_admin && self.repo.get_users_count().await? > 0 {
+            return Err(UserError::Forbidden);
+        }
+
         if password.len() < 8 {
             return Err(UserError::InsufficientPasswordLength);
         }
@@ -64,7 +86,7 @@ where
             ..Default::default()
         };
 
-        Ok(self.repo.insert_user(user).await?)
+        Ok(self.repo.insert_user(user, by_admin).await?)
     }
 
     pub async fn delete_user(&self, user_id: i64) -> Result<(), UserError> {

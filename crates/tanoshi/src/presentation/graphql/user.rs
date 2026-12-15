@@ -187,7 +187,8 @@ pub struct UserMutationRoot;
 
 #[Object(guard = "UserGuard")]
 impl UserMutationRoot {
-    /// The first account needs no sign in. Later ones are created by an admin.
+    /// The first account needs no sign in and is always an admin. Later ones
+    /// are created by an admin.
     #[graphql(guard = "PublicGuard")]
     async fn register(
         &self,
@@ -195,22 +196,13 @@ impl UserMutationRoot {
         login: LoginInput,
         #[graphql(desc = "role", default = false)] is_admin: bool,
     ) -> Result<i64> {
-        let user_svc = ctx.data::<UserService<UserRepositoryImpl>>()?;
+        let by_admin = ctx
+            .data_opt::<Claims>()
+            .is_some_and(|claims| claims.is_admin);
 
-        let user_count = user_svc.fetch_all_users().await?.len();
-        // only the very first user may register unauthenticated; after that
-        // account creation requires an admin token
-        if user_count > 0
-            && !ctx
-                .data::<Claims>()
-                .map(|claim| claim.is_admin)
-                .unwrap_or(false)
-        {
-            return Err("Forbidden".into());
-        }
-
-        Ok(user_svc
-            .create_user(&login.username, &login.password, is_admin)
+        Ok(ctx
+            .data::<UserService<UserRepositoryImpl>>()?
+            .create_user(&login.username, &login.password, is_admin, by_admin)
             .await?)
     }
 
