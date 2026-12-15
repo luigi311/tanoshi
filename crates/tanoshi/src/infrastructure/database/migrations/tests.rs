@@ -351,3 +351,65 @@ async fn schema_must_match_the_migration_history() {
     .await;
     database.start().await.unwrap().close().await;
 }
+
+#[tokio::test]
+async fn queued_pages_survive_the_move_to_chapter_positions() {
+    let columns = "INSERT INTO download_queue(id, source_id, source_name, manga_id, manga_title, \
+         chapter_id, chapter_title, rank, url, priority, downloaded, date_added) VALUES ";
+    // The source's name looks like a number, and chapter 99 no longer exists.
+    let values = "(1, 2, '123', 1, 'Manga', 1, 'One', 0, '/a', 7, true, 1700000000), \
+         (2, 2, '123', 1, 'Manga', 1, 'One', 1, '/b', 7, NULL, 1700000000), \
+         (3, 2, '123', 1, 'Manga', 2, 'Two', 0, '/c', 3, false, 1700000001), \
+         (4, 2, '123', 1, 'Manga', 99, 'Gone', 0, '/d', 9, NULL, 1700000002)";
+    let database = Database::new(migrations_until(202612150000), &[]).await;
+    let old = database.open().await;
+    sqlx::query(AssertSqlSafe(format!("{columns}{values}")))
+        .execute(&old)
+        .await
+        .unwrap();
+    // A shared image used to be refused.
+    let shared =
+        format!("{columns}(5, 2, '123', 1, 'Manga', 2, 'Two', 1, '/b', 3, false, 1700000001)");
+    sqlx::query(AssertSqlSafe(shared.clone()))
+        .execute(&old)
+        .await
+        .unwrap_err();
+    old.close().await;
+
+    let pool = database.start().await.unwrap();
+
+    type Row = (i64, String, i64, i64, String, i64, bool, i64);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT id, source_name, chapter_id, rank, url, priority, downloaded, date_added \
+         FROM download_queue ORDER BY priority, rank",
+    )
+    .fetch_all(pool.read())
+    .await
+    .unwrap();
+    let row = |id, chapter, rank, url: &str, priority, downloaded, date| {
+        let source = "123".to_string();
+        (
+            id,
+            source,
+            chapter,
+            rank,
+            url.to_string(),
+            priority,
+            downloaded,
+            date,
+        )
+    };
+    assert_eq!(
+        rows,
+        [
+            row(3, 2, 0, "/c", 3, false, 1700000001),
+            row(1, 1, 0, "/a", 7, true, 1700000000),
+            row(2, 1, 1, "/b", 7, false, 1700000000),
+        ]
+    );
+    sqlx::query(AssertSqlSafe(shared))
+        .execute(pool.write())
+        .await
+        .unwrap();
+    pool.close().await;
+}

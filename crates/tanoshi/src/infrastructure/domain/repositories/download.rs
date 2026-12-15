@@ -208,7 +208,7 @@ impl DownloadRepository for DownloadRepositoryImpl {
         values.resize(items.len(), "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
 
         let query_str = format!(
-            r#"INSERT OR IGNORE INTO download_queue(
+            r#"INSERT INTO download_queue(
                 source_id,
                 source_name,
                 manga_id,
@@ -238,12 +238,8 @@ impl DownloadRepository for DownloadRepositoryImpl {
                 .bind(item.date_added.and_utc().timestamp());
         }
 
-        let result = query.execute(self.pool.write()).await?;
-        if result.rows_affected() > 0 {
-            mutation.complete(items.iter().map(|item| item.chapter_id));
-        } else {
-            mutation.unchanged();
-        }
+        query.execute(self.pool.write()).await?;
+        mutation.complete(items.iter().map(|item| item.chapter_id));
 
         Ok(())
     }

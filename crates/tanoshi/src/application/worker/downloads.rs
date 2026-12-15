@@ -158,8 +158,7 @@ where
         // Also clear any stale queue entries for this chapter
         self.download_repo
             .delete_single_chapter_download_queue(chapter.id)
-            .await
-            .ok(); // ignore if nothing to delete
+            .await?;
 
         let priority = self
             .download_repo

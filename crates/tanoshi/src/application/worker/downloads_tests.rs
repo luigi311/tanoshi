@@ -1174,3 +1174,79 @@ async fn queueing_a_removed_chapter_keeps_its_only_archive() {
         archive.to_str().unwrap()
     );
 }
+
+#[tokio::test]
+async fn pages_sharing_an_image_are_all_downloaded_across_a_restart() {
+    let fixture = Fixture::new().await;
+    sqlx::raw_sql(
+        "DELETE FROM download_queue;
+         INSERT INTO manga (id, source_id, title, author, genre, path, cover_url, date_added)
+         VALUES (1, 1, 'Manga', '[]', '[]', '/manga/1', '', CURRENT_TIMESTAMP);",
+    )
+    .execute(fixture.pool.write())
+    .await
+    .unwrap();
+    // Both chapters get this list, which also repeats an image itself.
+    let pages: Vec<String> = ["first", "credits", "last", "credits"]
+        .map(|name| format!("https://example.test/{name}.jpg"))
+        .into();
+    let (mut worker, _) = fixture.worker_with_pages(None, pages.clone()).await;
+    for id in [1, 2] {
+        let chapter = worker.chapter_repo.get_chapter_by_id(id).await.unwrap();
+        worker.insert_to_queue(&chapter).await.unwrap();
+    }
+    let queue = fixture.repo.get_download_queue(&[]).await.unwrap();
+    assert_eq!(
+        queue
+            .iter()
+            .map(|chapter| (chapter.chapter_id, chapter.total))
+            .collect::<Vec<_>>(),
+        [(1, 4), (2, 4)]
+    );
+
+    // Stop with one copy of the repeated image saved and the other pending.
+    for _ in 0..2 {
+        assert!(worker.download().await.unwrap());
+    }
+    drop(worker);
+    let (mut worker, _) = fixture.worker_with_pages(None, pages.clone()).await;
+    while worker.download().await.unwrap() {}
+
+    for id in [1, 2] {
+        let path = fixture.repo.get_chapter_downloaded_path(id).await.unwrap();
+        let mut zip = ZipArchive::new(File::open(path).unwrap()).unwrap();
+        let mut stored = vec![];
+        for index in 0..zip.len() {
+            let mut page = String::new();
+            zip.by_index(index)
+                .unwrap()
+                .read_to_string(&mut page)
+                .unwrap();
+            stored.push(page);
+        }
+        assert_eq!(stored, pages, "chapter {id}");
+    }
+}
+
+#[tokio::test]
+async fn a_second_page_at_the_same_position_is_an_error() {
+    let fixture = Fixture::new().await;
+    let page = fixture
+        .repo
+        .get_single_download_queue()
+        .await
+        .unwrap()
+        .unwrap();
+    let mut other = page.clone();
+    other.rank = 5;
+
+    // The whole list is refused, including its valid page.
+    fixture
+        .repo
+        .insert_download_queue(&[other, page])
+        .await
+        .unwrap_err();
+
+    let queue = fixture.repo.get_download_queue(&[1]).await.unwrap();
+    assert_eq!(queue[0].total, 2);
+}
