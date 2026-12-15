@@ -4,6 +4,7 @@ use super::{
     guard::{AdminGuard, UserGuard},
 };
 use crate::{
+    application::worker::downloads::pause_file,
     domain::services::download::DownloadService,
     infrastructure::{config::Config, domain::repositories::download::DownloadRepositoryImpl},
 };
@@ -67,7 +68,7 @@ impl DownloadSubscriptionRoot {
         ctx: &Context<'_>,
     ) -> Result<impl Stream<Item = DownloadQueueUpdate> + use<>> {
         let service = ctx.data::<DownloadService<DownloadRepositoryImpl>>()?;
-        let path = std::path::PathBuf::from(&ctx.data::<Config>()?.download_path).join(".pause");
+        let path = pause_file(&ctx.data::<Config>()?.download_path);
         let stream = service.subscribe_download_queue().await?;
         Ok(stream.map(move |update| {
             let outgoing = DownloadQueueUpdate {

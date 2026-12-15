@@ -772,6 +772,67 @@ async fn queue_subscription_includes_repro_changes_and_download_status() {
 }
 
 #[tokio::test]
+async fn pausing_and_resuming_report_failures() {
+    let fixture = Fixture::new(1).await;
+    let mut stream = Box::pin(fixture.schema.execute_stream(SUBSCRIBE_QUERY));
+    let is_running = async || {
+        let data = execute_data(&fixture.schema, Request::new("{ downloadStatus }")).await;
+        data["downloadStatus"].as_bool().unwrap()
+    };
+    let call = async |operation: &str| {
+        let query = format!("mutation {{ {operation}Download }}");
+        let response = fixture.schema.execute(query).await;
+        match response.errors.first() {
+            Some(error) => Err(error.message.clone()),
+            None => Ok(()),
+        }
+    };
+    let marker = fixture.dir.join(".pause");
+    assert_eq!(next_queue_update(&mut stream).await["downloadStatus"], true);
+
+    // Asking for the current state is fine.
+    for (operation, running) in [
+        ("resume", true),
+        ("pause", false),
+        ("pause", false),
+        ("resume", true),
+    ] {
+        call(operation).await.unwrap();
+        assert_eq!(is_running().await, running, "{operation}");
+        let update = next_queue_update(&mut stream).await;
+        assert_eq!(update["downloadStatus"], running, "{operation}");
+    }
+
+    // A folder in place of the file can be neither written nor removed.
+    fs::create_dir(&marker).unwrap();
+    for operation in ["pause", "resume"] {
+        let error = call(operation).await.unwrap_err();
+        let expected = format!("failed to {operation} downloads: ");
+        assert!(error.starts_with(&expected), "{error}");
+        assert!(!is_running().await);
+    }
+    fs::remove_dir(&marker).unwrap();
+
+    // Failures were not announced, so this is the next update.
+    call("resume").await.unwrap();
+    let update = next_queue_update(&mut stream).await;
+    assert_eq!(update["fromVersion"], 4);
+    assert_eq!(update["downloadStatus"], true);
+    drop(stream);
+
+    // Nothing may have been downloaded yet.
+    let (sender, _receiver) = downloads::channel();
+    let service = DownloadService::new(fixture.repo.clone(), sender);
+    let new_folder = fixture.dir.join("not/yet/there");
+    service
+        .change_download_status(&new_folder, false)
+        .await
+        .unwrap();
+    assert!(!service.get_download_status(&new_folder));
+    fixture.close().await;
+}
+
+#[tokio::test]
 async fn queue_subscription_requires_an_administrator() {
     let fixture = Fixture::new(1).await;
     let mut denied = Box::pin(

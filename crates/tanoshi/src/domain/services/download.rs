@@ -1,10 +1,7 @@
-use std::{
-    io::ErrorKind,
-    path::{Path, PathBuf},
-};
+use std::{io::ErrorKind, path::Path};
 
 use crate::{
-    application::worker::downloads::{Command as DownloadCommand, DownloadSender},
+    application::worker::downloads::{Command as DownloadCommand, DownloadSender, pause_file},
     domain::{
         entities::download::{DownloadQueueEntry, DownloadQueueUpdate, DownloadedChapter},
         repositories::download::{DownloadRepository, DownloadRepositoryError},
@@ -17,6 +14,10 @@ use thiserror::Error;
 pub enum DownloadError {
     #[error("repository error: {0}")]
     RepositoryError(#[from] DownloadRepositoryError),
+    #[error("failed to pause downloads: {0}")]
+    Pause(std::io::Error),
+    #[error("failed to resume downloads: {0}")]
+    Resume(std::io::Error),
     #[error("failed to delete {path}: {source}")]
     RemoveFile {
         path: String,
@@ -84,29 +85,43 @@ where
     }
 
     pub fn get_download_status<P: AsRef<Path>>(&self, download_path: P) -> bool {
-        !PathBuf::new().join(download_path).join(".pause").exists()
+        !pause_file(download_path).exists()
     }
 
+    /// Pauses or resumes downloads. If the pause file can't be changed, they
+    /// stay as they were and clients are not notified.
     pub async fn change_download_status<P: AsRef<Path>>(
         &self,
         download_path: P,
         status: bool,
     ) -> Result<(), DownloadError> {
-        let pause_path = PathBuf::new().join(download_path).join(".pause");
+        let pause_path = pause_file(&download_path);
 
         if status {
-            let _ = tokio::fs::remove_file(pause_path).await;
+            match tokio::fs::remove_file(pause_path).await {
+                Err(error) if error.kind() != ErrorKind::NotFound => {
+                    return Err(DownloadError::Resume(error));
+                }
+                _ => {}
+            }
+        } else {
+            // The folder may only be created by the first download.
+            tokio::fs::create_dir_all(&download_path)
+                .await
+                .map_err(DownloadError::Pause)?;
+            tokio::fs::write(pause_path, b"")
+                .await
+                .map_err(DownloadError::Pause)?;
+        }
+        self.repo.notify_download_status_changed().await;
 
+        if status {
             self.download_sender
                 .send(DownloadCommand::Download)
                 .map_err(|_| {
                     DownloadError::OtherError(anyhow::anyhow!("failed to send download command"))
                 })?;
-        } else {
-            let _ = tokio::fs::write(pause_path, b"").await;
         }
-
-        self.repo.notify_download_status_changed().await;
 
         Ok(())
     }
