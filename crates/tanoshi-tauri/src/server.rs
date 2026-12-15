@@ -30,7 +30,7 @@ impl<R: Runtime> Plugin<R> for Server {
       let config = match Config::open::<String>(None) {
         Ok(config) => config,
         Err(e) => {
-          error!("failed to open config: {e}");
+          error!("failed to open config: {e:#}");
           return;
         }
       };
@@ -38,7 +38,7 @@ impl<R: Runtime> Plugin<R> for Server {
       let app = match bootstrap::bootstrap(config).await {
         Ok(app) => app,
         Err(e) => {
-          error!("failed to start embedded server: {e}");
+          error!("failed to start embedded server: {e:#}");
           return;
         }
       };

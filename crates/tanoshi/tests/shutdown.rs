@@ -33,7 +33,7 @@ impl Server {
             dir.join("config.yml"),
             format!(
                 "port: {port}\n\
-                 secret: \"test-only\"\n\
+                 secret: \"shutdown-test-key\"\n\
                  database_path: \"{root}/tanoshi.db\"\n\
                  plugin_path: \"{root}/plugins\"\n\
                  local_path: \"{root}/manga\"\n\

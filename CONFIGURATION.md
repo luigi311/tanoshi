@@ -29,7 +29,9 @@ tanoshi --config /path/to/config.yml
 ```
 
 If the file does not exist, Tanoshi writes a default configuration, including a
-generated authentication secret. Create the parent directory first when using a
+generated authentication secret. If the file exists but can't be read or has
+invalid settings, Tanoshi reports the problem and does not start, leaving the
+file as it is. Create the parent directory first when using a
 custom configuration location. Choosing a different configuration file does not
 change the default data directory or storage paths.
 
@@ -41,15 +43,14 @@ of `config.yml`.
 ## Full configuration example
 
 This example uses explicit paths for a server installation. Adjust the paths
-and public URL for your system, create the storage directories, and replace the
-example secret with your own random value or keep the secret from the generated
-configuration. The optional integrations are disabled here; their sections below
-show how to enable them.
+and public URL for your system, and create the storage directories. Keep the
+`secret` line of a generated configuration. If there is none, Tanoshi adds it.
+The optional integrations are disabled here; their sections below show how to
+enable them.
 
 ```yaml
 base_url: "https://manga.example.com"
 port: 8080
-secret: "replace-with-your-own-random-secret"
 enable_playground: false
 
 database_path: "/srv/tanoshi/tanoshi.db"
@@ -85,11 +86,16 @@ all of its fields listed below are required.
 | ------- | ------- | ----------- |
 | `base_url` | `null` | Public URL used for chapter links in notifications and tracker sign-in callbacks. Include the scheme and omit the trailing slash, for example `https://manga.example.com`. Required when either tracker is configured. |
 | `port` | `80` | HTTP listening port for the standalone server, which listens on all IPv4 interfaces (`0.0.0.0`). The desktop app instead selects an available port on `127.0.0.1`. |
-| `secret` | Generated 16-character alphanumeric string | Secret used to sign authentication tokens. Keep the generated value or supply your own stable random value; changing it invalidates existing sign-in tokens. |
+| `secret` | Generated 16-character alphanumeric string | Secret that protects sign-ins and image links. Keep the generated value, or supply your own random value of at least 16 characters. Anyone who knows it can sign in as any user. |
 | `enable_playground` | `false` | Enable the browser-based GraphQL Playground at `/graphql`. |
 
-Keep `secret` in an existing configuration file. If it is omitted, a new value
-is generated each time that file is loaded.
+If `secret` is missing, Tanoshi generates one and adds it to the end of the file.
+If it can't, for example because the file is read-only, it logs a warning and
+uses a new value after each restart, which signs everyone out.
+
+To replace the secret, for example after someone else may have seen the file,
+delete its line and restart Tanoshi. Everyone has to sign in again, and pages
+that are open need to be reloaded. Passwords and libraries are not affected.
 
 ## Storage settings
 
