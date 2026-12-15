@@ -280,7 +280,13 @@ impl LibraryMutationRoot {
         // Make sure the destination chapters exist so read progress has
         // something to map onto.
         ctx.data::<ChapterService<ChapterRepositoryImpl>>()?
-            .fetch_chapters_by_manga_id(to_source_id, &to_manga.path, to_manga.id, true)
+            .fetch_chapters_by_manga_id(
+                to_source_id,
+                &to_manga.path,
+                to_manga.id,
+                Some(claims.sub),
+                true,
+            )
             .await?;
 
         ctx.data::<LibraryService<LibraryRepositoryImpl>>()?

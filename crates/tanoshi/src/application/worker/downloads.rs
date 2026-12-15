@@ -124,6 +124,14 @@ where
             anyhow::bail!("local source can't be downloaded");
         }
 
+        // Queueing discards any existing archive, which may be the only copy.
+        if chapter.removed_at.is_some() {
+            anyhow::bail!(
+                "chapter {} is no longer available from its source",
+                chapter.id
+            );
+        }
+
         if self.validated_chapter == Some(chapter.id) {
             self.validated_chapter = None;
         }

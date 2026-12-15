@@ -29,6 +29,10 @@ use tokio::{
     time::{self, Instant},
 };
 
+#[cfg(test)]
+#[path = "updates_tests.rs"]
+mod tests;
+
 const SOURCE_UPDATE_FAILURE_THRESHOLD: usize = 3;
 const UPDATE_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const UPDATE_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -407,52 +411,24 @@ where
             }
         };
 
-        if let Err(error) = self.chapter_repo.insert_chapters(&chapters).await {
-            return handle_chapter_repository_error(&manga, "insert_chapters", error);
-        }
-
-        let chapter_paths: Vec<String> = chapters.into_par_iter().map(|c| c.path).collect();
-
-        if !chapter_paths.is_empty() {
-            let chapters_not_in_source = match self
-                .chapter_repo
-                .get_chapters_not_in_source(manga.source_id, manga.id, &chapter_paths)
-                .await
-            {
-                Ok(chapters) => chapters,
-                Err(error) => {
-                    return handle_chapter_repository_error(
-                        &manga,
-                        "get_chapters_not_in_source",
-                        error,
-                    );
-                }
-            };
-            let chapters_to_delete: Vec<i64> = chapters_not_in_source
-                .iter()
-                .map(|c| c.id)
-                .collect();
-
-            if !chapters_to_delete.is_empty() {
-                if let Err(error) = self
-                    .chapter_repo
-                    .delete_chapter_by_ids(&chapters_to_delete)
-                    .await
-                {
-                    return handle_chapter_repository_error(
-                        &manga,
-                        "delete_chapter_by_ids",
-                        error,
-                    );
-                }
-            }
+        match self
+            .chapter_repo
+            .sync_chapters(manga.source_id, manga.id, &chapters)
+            .await
+        {
+            Ok(0) => {}
+            Ok(removed) => info!(
+                "{removed} chapters of {} are no longer listed by source {}",
+                manga.title, manga.source_id
+            ),
+            Err(error) => return handle_chapter_repository_error(&manga, "sync_chapters", error),
         }
 
         let last_uploaded_chapter = manga.last_uploaded_at.unwrap_or_default();
 
         let chapters = match self
             .chapter_repo
-            .get_chapters_by_manga_id(manga.id, None, None, false)
+            .get_chapters_by_manga_id(manga.id)
             .await
         {
             Ok(chapters) => chapters,
@@ -466,7 +442,9 @@ where
         };
         let chapters: Vec<Chapter> = chapters
             .into_par_iter()
-            .filter(|chapter| chapter.uploaded > last_uploaded_chapter)
+            .filter(|chapter| {
+                chapter.removed_at.is_none() && chapter.uploaded > last_uploaded_chapter
+            })
             .collect();
 
         if chapters.is_empty() {

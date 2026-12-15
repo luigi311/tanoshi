@@ -10,6 +10,7 @@ query FetchHistories($first: Int, $cursor: String) {
         readAt
         lastPageRead
         sourceId
+        isUnavailable
       }
       cursor
     }

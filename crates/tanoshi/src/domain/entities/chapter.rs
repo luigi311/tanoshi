@@ -12,6 +12,8 @@ pub struct Chapter {
     pub uploaded: NaiveDateTime,
     pub date_added: NaiveDateTime,
     pub downloaded_path: Option<String>,
+    /// When the source stopped listing this chapter.
+    pub removed_at: Option<NaiveDateTime>,
     pub next: Option<i64>,
     pub prev: Option<i64>,
 }
@@ -30,6 +32,7 @@ impl From<tanoshi_lib::models::ChapterInfo> for Chapter {
             uploaded: NaiveDateTime::from_timestamp_opt(ch.uploaded, 0).unwrap_or_default(),
             date_added: Utc::now().naive_utc(),
             downloaded_path: None,
+            removed_at: None,
             next: None,
             prev: None,
         }

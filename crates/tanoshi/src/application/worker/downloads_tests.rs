@@ -1147,3 +1147,30 @@ async fn worker_retries_after_failure_without_another_command() {
     fixture.assert_finished().await;
     assert_eq!(fixture.calls.lock().unwrap().len(), 6);
 }
+
+#[tokio::test]
+async fn queueing_a_removed_chapter_keeps_its_only_archive() {
+    let fixture = Fixture::new().await;
+    fixture.write_archive(1, 2, false);
+    let archive = fixture.archive_path(1, false);
+    fixture
+        .repo
+        .update_chapter_downloaded_path(1, Some(archive.to_str().unwrap().to_string()))
+        .await
+        .unwrap();
+    sqlx::query("UPDATE chapter SET removed_at = CURRENT_TIMESTAMP WHERE id = 1")
+        .execute(fixture.pool.write())
+        .await
+        .unwrap();
+    let (mut worker, _commands) = fixture.worker(None).await;
+    let chapter = worker.chapter_repo.get_chapter_by_id(1).await.unwrap();
+
+    let error = worker.insert_to_queue(&chapter).await.unwrap_err();
+
+    assert!(error.to_string().contains("no longer available"));
+    assert!(archive.exists());
+    assert_eq!(
+        fixture.repo.get_chapter_downloaded_path(1).await.unwrap(),
+        archive.to_str().unwrap()
+    );
+}

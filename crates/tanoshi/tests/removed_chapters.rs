@@ -1,0 +1,329 @@
+//! What the web app receives for chapters a source no longer lists.
+
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+use anyhow::Result;
+use async_graphql::{Request, Variables};
+use bytes::Bytes;
+use serde_json::{Value, json};
+use tanoshi::{
+    application::worker::downloads,
+    domain::{
+        repositories::library::LibraryRepository,
+        services::{
+            chapter::ChapterService, download::DownloadService, history::HistoryService,
+            image::ImageService, library::LibraryService, manga::MangaService,
+            source::SourceService, tracker::TrackerService,
+        },
+    },
+    infrastructure::{
+        auth::Claims,
+        config::Config,
+        database::{Pool, establish_connection},
+        domain::repositories::{
+            chapter::ChapterRepositoryImpl, download::DownloadRepositoryImpl,
+            history::HistoryRepositoryImpl, image::ImageRepositoryImpl,
+            image_cache::ImageCacheRepositoryImpl, library::LibraryRepositoryImpl,
+            manga::MangaRepositoryImpl, source::SourceRepositoryImpl,
+            tracker::TrackerRepositoryImpl,
+        },
+    },
+    presentation::graphql::schema::{DatabaseLoader, SchemaBuilder, TanoshiSchema},
+};
+use tanoshi_lib::prelude::{ChapterInfo, Extension, Input, Lang, MangaInfo, SourceInfo};
+use tanoshi_vm::prelude::{ExtensionManager, Source};
+
+const DETAIL: &str = include_str!("../../tanoshi-schema/graphql/fetch_manga_detail.graphql");
+const HISTORY: &str = include_str!("../../tanoshi-schema/graphql/fetch_histories.graphql");
+const UPDATES: &str = include_str!("../../tanoshi-schema/graphql/fetch_recent_updates.graphql");
+
+/// Chapters 2 and 4 to 6 are removed: 2 was read by user 1, 4 is downloaded,
+/// 5 is half read by user 1 and 6 was never read. Chapter 7 relists 5.
+const SEED: &str = "
+INSERT INTO user (id, username, password) VALUES (1, 'reader', 'unused'), (2, 'other', 'unused');
+INSERT INTO manga (id, source_id, title, author, genre, path, cover_url, date_added) VALUES
+    (1, 1, 'Manga', '[]', '[]', '/manga', 'https://example.test/cover.jpg', CURRENT_TIMESTAMP),
+    (2, 1, 'Destination', '[]', '[]', '/destination', 'https://example.test/cover.jpg', CURRENT_TIMESTAMP);
+INSERT INTO chapter (id, source_id, manga_id, title, path, number, uploaded, date_added, downloaded_path, removed_at) VALUES
+    (1, 1, 1, 'One', '/1', 1, '2026-01-01 00:00:00', CURRENT_TIMESTAMP, NULL, NULL),
+    (2, 1, 1, 'Two', '/2', 2, '2026-01-02 00:00:00', CURRENT_TIMESTAMP, NULL, CURRENT_TIMESTAMP),
+    (4, 1, 1, 'Four', '/4', 4, '2026-01-04 00:00:00', CURRENT_TIMESTAMP, '/missing.cbz', CURRENT_TIMESTAMP),
+    (5, 1, 1, 'Five', '/5', 5, '2026-01-05 00:00:00', CURRENT_TIMESTAMP, NULL, CURRENT_TIMESTAMP),
+    (6, 1, 1, 'Six', '/6', 6, '2026-01-06 00:00:00', CURRENT_TIMESTAMP, NULL, CURRENT_TIMESTAMP),
+    (7, 1, 1, 'Five renamed', '/7', 5, '2026-01-07 00:00:00', CURRENT_TIMESTAMP, NULL, NULL),
+    (20, 1, 2, 'Five', '/20', 5, '2026-01-01 00:00:00', CURRENT_TIMESTAMP, NULL, CURRENT_TIMESTAMP),
+    (21, 1, 2, 'Five', '/21', 5, '2026-01-01 00:00:00', CURRENT_TIMESTAMP, NULL, NULL);
+INSERT INTO user_library (user_id, manga_id) VALUES (1, 1), (2, 1);
+INSERT INTO user_history (user_id, chapter_id, last_page, read_at, is_complete) VALUES
+    (1, 2, 9, '2026-02-01 00:00:00', true),
+    (1, 5, 3, '2026-02-02 00:00:00', false);
+";
+
+struct TestExtension(Arc<AtomicUsize>);
+
+impl Extension for TestExtension {
+    fn get_source_info(&self) -> SourceInfo {
+        SourceInfo {
+            id: 1,
+            name: "Test source".into(),
+            url: "https://example.test".into(),
+            version: "test",
+            icon: "",
+            languages: Lang::All,
+            nsfw: false,
+        }
+    }
+    fn get_popular_manga(&self, _: i64) -> Result<Vec<MangaInfo>> {
+        unreachable!()
+    }
+    fn get_latest_manga(&self, _: i64) -> Result<Vec<MangaInfo>> {
+        unreachable!()
+    }
+    fn search_manga(
+        &self,
+        _: i64,
+        _: Option<String>,
+        _: Option<Vec<Input>>,
+    ) -> Result<Vec<MangaInfo>> {
+        unreachable!()
+    }
+    fn get_manga_detail(&self, _: String) -> Result<MangaInfo> {
+        unreachable!()
+    }
+    fn get_chapters(&self, _: String) -> Result<Vec<ChapterInfo>> {
+        unreachable!()
+    }
+    fn get_pages(&self, _: String) -> Result<Vec<String>> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(vec!["https://example.test/1.jpg".into()])
+    }
+    fn get_image_bytes(&self, _: String) -> Result<Bytes> {
+        unreachable!()
+    }
+}
+
+struct Fixture {
+    dir: PathBuf,
+    pool: Pool,
+    schema: TanoshiSchema,
+    page_requests: Arc<AtomicUsize>,
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!(
+            "tanoshi-removed-chapters-{:016x}",
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let pool = establish_connection(dir.join("test.db").to_str().unwrap(), true)
+            .await
+            .unwrap();
+        sqlx::raw_sql(SEED).execute(pool.write()).await.unwrap();
+
+        let page_requests = Arc::new(AtomicUsize::new(0));
+        let ext = ExtensionManager::new(dir.join("plugins"));
+        ext.insert(Source::from(Box::new(TestExtension(page_requests.clone()))))
+            .await
+            .unwrap();
+        let chapters = ChapterRepositoryImpl::new(pool.clone());
+        let history = HistoryRepositoryImpl::new(pool.clone());
+        let library = LibraryRepositoryImpl::new(pool.clone());
+        let manga = MangaRepositoryImpl::new(pool.clone());
+        let tracker = TrackerRepositoryImpl::new(pool.clone(), None, None);
+        let download = DownloadRepositoryImpl::new(pool.clone());
+        let (download_sender, _) = downloads::channel();
+        let mut config = Config::default();
+        config.secret = "removed-test-key".into();
+        let schema = SchemaBuilder::new()
+            .data(config)
+            .data(ChapterService::new(chapters.clone(), ext.clone()))
+            .data(HistoryService::new(chapters, history.clone()))
+            .data(MangaService::new(manga.clone(), ext.clone()))
+            .data(TrackerService::new(tracker.clone()))
+            .data(SourceService::new(SourceRepositoryImpl::new(ext.clone())))
+            .data(LibraryService::new(library.clone()))
+            .data(ImageService::new(
+                ImageRepositoryImpl::new(ext.clone()),
+                ImageCacheRepositoryImpl::new(dir.join("cache")),
+            ))
+            .data(DownloadService::new(download.clone(), download_sender))
+            .loader(DatabaseLoader::new(
+                history, library, manga, tracker, download,
+            ))
+            .data(ext)
+            .build();
+        Self {
+            dir,
+            pool,
+            schema,
+            page_requests,
+        }
+    }
+
+    async fn query(&self, user_id: i64, query: &str, variables: Value) -> Value {
+        let response = self
+            .schema
+            .execute(
+                Request::new(query)
+                    .variables(Variables::from_json(variables))
+                    .data(Claims {
+                        sub: user_id,
+                        username: "reader".into(),
+                        is_admin: false,
+                        exp: usize::MAX,
+                    }),
+            )
+            .await;
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        response.data.into_json().unwrap()
+    }
+
+    async fn detail(&self, user_id: i64) -> Value {
+        self.query(user_id, DETAIL, json!({"id": 1, "refresh": false}))
+            .await["manga"]
+            .take()
+    }
+}
+
+/// `(id, isRemoved, downloaded)` in ID order.
+fn chapters(detail: &Value) -> Vec<(i64, bool, bool)> {
+    let mut chapters: Vec<_> = detail["chapters"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|chapter| {
+            (
+                chapter["id"].as_i64().unwrap(),
+                chapter["isRemoved"].as_bool().unwrap(),
+                !chapter["downloadedPath"].is_null(),
+            )
+        })
+        .collect();
+    chapters.sort_unstable();
+    chapters
+}
+
+#[tokio::test]
+async fn the_chapter_list_marks_removed_chapters_for_each_user() {
+    let fixture = Fixture::new().await;
+
+    let detail = fixture.detail(1).await;
+    assert_eq!(
+        chapters(&detail),
+        [
+            (1, false, false),
+            (2, true, false),
+            (4, true, true),
+            (5, true, false),
+            (7, false, false),
+        ]
+    );
+    // Chapter 5 was in progress, so reading resumes at its replacement.
+    assert_eq!(detail["nextChapter"]["id"], 7);
+
+    let detail = fixture.detail(2).await;
+    assert_eq!(
+        chapters(&detail),
+        [(1, false, false), (4, true, true), (7, false, false)]
+    );
+    assert_eq!(detail["nextChapter"]["id"], 1);
+    fixture.pool.close().await;
+}
+
+#[tokio::test]
+async fn reading_history_says_when_a_chapter_cannot_be_opened() {
+    let fixture = Fixture::new().await;
+    let unavailable = async || {
+        let page = fixture.query(1, HISTORY, json!({"first": 10})).await;
+        let node = &page["recentChapters"]["edges"][0]["node"];
+        assert_eq!(node["chapterId"], 5);
+        node["isUnavailable"].as_bool().unwrap()
+    };
+    assert!(unavailable().await);
+
+    sqlx::query("UPDATE chapter SET downloaded_path = '/5.cbz' WHERE id = 5")
+        .execute(fixture.pool.write())
+        .await
+        .unwrap();
+    assert!(!unavailable().await);
+
+    sqlx::query("UPDATE chapter SET downloaded_path = NULL, removed_at = NULL WHERE id = 5")
+        .execute(fixture.pool.write())
+        .await
+        .unwrap();
+    assert!(!unavailable().await);
+    fixture.pool.close().await;
+}
+
+#[tokio::test]
+async fn updates_and_unread_counts_ignore_unreadable_chapters() {
+    let fixture = Fixture::new().await;
+    let page = fixture.query(1, UPDATES, json!({"first": 10})).await;
+    let ids: Vec<_> = page["recentUpdates"]["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|edge| edge["node"]["chapterId"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids, [7, 4, 1]);
+
+    let library = fixture
+        .query(1, "{ library { unreadChapterCount } }", json!({}))
+        .await;
+    assert_eq!(library["library"][0]["unreadChapterCount"], 3);
+    fixture.pool.close().await;
+}
+
+#[tokio::test]
+async fn opening_an_unavailable_chapter_fails_without_asking_the_source() {
+    let fixture = Fixture::new().await;
+    let pages = async |id: i64| {
+        fixture
+            .schema
+            .execute(format!("{{ chapter(id: {id}) {{ pages }} }}"))
+            .await
+    };
+    let response = pages(5).await;
+    assert!(
+        response.errors[0]
+            .message
+            .contains("no longer available from its source"),
+        "{:?}",
+        response.errors
+    );
+    assert_eq!(fixture.page_requests.load(Ordering::SeqCst), 0);
+
+    assert!(pages(7).await.errors.is_empty());
+    assert_eq!(fixture.page_requests.load(Ordering::SeqCst), 1);
+    fixture.pool.close().await;
+}
+
+#[tokio::test]
+async fn migration_moves_progress_to_a_chapter_the_source_still_lists() {
+    let fixture = Fixture::new().await;
+    LibraryRepositoryImpl::new(fixture.pool.clone())
+        .migrate_manga(1, 1, 2)
+        .await
+        .unwrap();
+    let chapters: Vec<i64> =
+        sqlx::query_scalar("SELECT chapter_id FROM user_history WHERE user_id = 1")
+            .fetch_all(fixture.pool.read())
+            .await
+            .unwrap();
+    assert_eq!(chapters, [21]);
+    fixture.pool.close().await;
+}

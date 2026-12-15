@@ -465,7 +465,7 @@ async fn direct_history_updates_and_chapter_refreshes_move_summaries() {
     let chapters = ChapterRepositoryImpl::new(f.pool.clone());
     let mut chapter = chapters.get_chapter_by_id(2).await.unwrap();
     chapter.manga_id = 6;
-    chapters.insert_chapters(&[chapter]).await.unwrap();
+    chapters.sync_chapters(1, 6, &[chapter]).await.unwrap();
     f.assert_consistent().await;
     assert_eq!(
         f.summaries()
@@ -526,7 +526,9 @@ async fn chapter_manga_and_user_deletions_keep_latest_history_consistent() {
             .2,
         2
     );
-    chapters.delete_chapter_by_ids(&[1, 2, 3]).await.unwrap();
+    for id in 1..=3 {
+        chapters.delete_chapter_by_id(id).await.unwrap();
+    }
     f.assert_consistent().await;
     assert!(f.page(2, "").await["edges"].as_array().unwrap().is_empty());
     sqlx::query("DELETE FROM manga WHERE id = 3")

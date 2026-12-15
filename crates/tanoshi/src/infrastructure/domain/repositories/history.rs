@@ -54,6 +54,7 @@ impl HistoryRepositoryImpl {
                 last_page_read: row.get(6),
                 is_complete: row.get(7),
                 source_id: row.get(8),
+                is_unavailable: row.get(9),
             })
             .collect();
         if reverse {
@@ -162,7 +163,8 @@ impl HistoryRepository for HistoryRepositoryImpl {
             user_history.read_at,
             user_history.last_page,
             user_history.is_complete,
-            manga.source_id
+            manga.source_id,
+            chapter.removed_at IS NOT NULL AND chapter.downloaded_path IS NULL
         FROM
             user_history
             JOIN chapter 
@@ -194,6 +196,7 @@ impl HistoryRepository for HistoryRepositoryImpl {
                 last_page_read: row.get(6),
                 is_complete: row.get(7),
                 source_id: row.get(8),
+                is_unavailable: row.get(9),
             })
             .collect();
 
@@ -311,6 +314,7 @@ impl HistoryRepository for HistoryRepositoryImpl {
                         ON user_history.user_id = ?
                         AND user_history.chapter_id = c.id 
                 WHERE c.manga_id IN ({})
+                    AND (c.removed_at IS NULL OR c.downloaded_path IS NOT NULL)
             )
             WHERE is_complete = false
             GROUP BY manga_id"#,
@@ -343,7 +347,8 @@ impl HistoryRepository for HistoryRepositoryImpl {
                 SELECT
                     chapter_id,
                     is_complete,
-                    number as chapter_number
+                    number as chapter_number,
+                    removed_at IS NULL OR downloaded_path IS NOT NULL AS is_readable
                 FROM
                     user_history
                     INNER JOIN chapter on chapter.id = user_history.chapter_id
@@ -364,6 +369,7 @@ impl HistoryRepository for HistoryRepositoryImpl {
                 WHERE
                     chapter.manga_id = ?
                     AND user_history.is_complete IS NOT true
+                    AND (chapter.removed_at IS NULL OR chapter.downloaded_path IS NOT NULL)
                 ORDER BY
                     chapter.number ASC
                 LIMIT
@@ -372,7 +378,7 @@ impl HistoryRepository for HistoryRepositoryImpl {
                 SELECT
                     COALESCE(
                         CASE
-                            WHEN is_complete THEN (
+                            WHEN is_complete OR NOT is_readable THEN (
                                 SELECT
                                     id
                                 FROM
@@ -380,9 +386,18 @@ impl HistoryRepository for HistoryRepositoryImpl {
                                     LEFT JOIN user_history ON user_history.chapter_id = chapter.id
                                     AND user_history.user_id = ?
                                 WHERE
-                                    chapter.number > chapter_number
+                                    -- An unfinished chapter that cannot be opened may
+                                    -- be listed again under another path.
+                                    (
+                                        chapter.number > chapter_number
+                                        OR (
+                                            last_reading_session.is_complete IS NOT true
+                                            AND chapter.number = chapter_number
+                                        )
+                                    )
                                     AND chapter.manga_id = ?
                                     AND user_history.is_complete IS NOT true
+                                    AND (chapter.removed_at IS NULL OR chapter.downloaded_path IS NOT NULL)
                                 ORDER BY
                                     number ASC
                                 LIMIT
@@ -438,7 +453,8 @@ fn history_query(
 ) -> QueryBuilder<Sqlite> {
     let mut query = QueryBuilder::new(
         "SELECT latest.manga_id, latest.chapter_id, manga.title, manga.cover_url, \
-         chapter.title, latest.read_at, history.last_page, history.is_complete, manga.source_id \
+         chapter.title, latest.read_at, history.last_page, history.is_complete, manga.source_id, \
+         chapter.removed_at IS NOT NULL AND chapter.downloaded_path IS NULL \
          FROM user_manga_history latest \
          JOIN chapter ON chapter.id = latest.chapter_id \
          JOIN manga ON manga.id = latest.manga_id \

@@ -36,6 +36,7 @@ query FetchMangaBySourcePath($sourceId: Int, $path: String) {
         isComplete
       }
       downloadedPath
+      isRemoved
       downloadStatus {
         downloaded
         total

@@ -123,10 +123,8 @@ where
             Some(self.chapter_repo.get_chapter_by_id(chapter_id).await?)
         } else {
             self.chapter_repo
-                .get_chapters_by_manga_id(manga_id, Some(1), None, true)
+                .get_first_readable_chapter(manga_id)
                 .await?
-                .first()
-                .cloned()
         };
 
         Ok(chapter)

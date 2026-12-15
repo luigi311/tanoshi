@@ -37,6 +37,8 @@ struct Chapter {
     uploaded: NaiveDateTime,
     read_progress: Option<ReadProgress>,
     downloaded: bool,
+    /// The source no longer lists this chapter.
+    removed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -131,6 +133,7 @@ macro_rules! detail {
                         .read_progress
                         .and_then(|p| read_progress(&p.at, p.last_page, p.is_complete)),
                     downloaded: chapter.downloaded_path.is_some(),
+                    removed: chapter.is_removed,
                 })
                 .collect(),
         }
@@ -220,6 +223,9 @@ fn pack_chapters(chapters: &[Chapter]) -> (String, Vec<i32>, Vec<u8>) {
         }
         if c.downloaded {
             f |= 4;
+        }
+        if c.removed {
+            f |= 8;
         }
         flags.push(f);
     }
@@ -455,22 +461,26 @@ fn MangaPage(lookup: MangaKey) -> Element {
     let mut hide_write_spinner = use_signal(|| false);
     let mut edit = use_action(move |action: EditAction| {
         hide_write_spinner.set(false);
-        let (submitted_mask, mut ids) = {
+        let (submitted_mask, mut ids, skipped) = {
             let mask = selected.peek().clone();
-            let ids: Vec<i64> = detail
-                .peek()
-                .as_ref()
-                .and_then(Option::as_ref)
-                .map(|d| {
-                    d.chapters
-                        .iter()
-                        .enumerate()
-                        .filter(|&(i, _)| mask.get(i).copied().unwrap_or(false))
-                        .map(|(_, c)| c.id)
-                        .collect()
-                })
-                .unwrap_or_default();
-            (mask, ids)
+            let mut ids = Vec::new();
+            let mut skipped = 0;
+            if let Some(Some(d)) = &*detail.peek() {
+                for (_, chapter) in d
+                    .chapters
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| mask.get(i).copied().unwrap_or(false))
+                {
+                    // The source no longer has these, so there is nothing to fetch.
+                    if matches!(action, EditAction::Download) && chapter.removed {
+                        skipped += 1;
+                    } else {
+                        ids.push(chapter.id);
+                    }
+                }
+            }
+            (mask, ids, skipped)
         };
         async move {
             let write = async move {
@@ -479,7 +489,15 @@ fn MangaPage(lookup: MangaKey) -> Element {
                     EditAction::MarkAsUnread => query::mark_chapter_as_unread(&ids).await,
                     EditAction::Download => {
                         ids.sort_by(|a, b| b.cmp(a));
-                        query::download_chapters(&ids).await
+                        if !ids.is_empty() {
+                            query::download_chapters(&ids).await?;
+                        }
+                        if skipped > 0 {
+                            snackbar::show(format!(
+                                "{skipped} no longer available from the source and can't be downloaded"
+                            ));
+                        }
+                        Ok(())
                     }
                     EditAction::RemoveDownload => query::remove_downloaded_chapters(&ids).await,
                 }
@@ -553,6 +571,13 @@ fn MangaPage(lookup: MangaKey) -> Element {
             if let Some(Some(d)) = &*detail_guard
                 && let Some(chapter) = d.chapters.get(idx)
             {
+                if chapter.removed && !chapter.downloaded {
+                    snackbar::show(
+                        "This chapter is no longer available from the source and was not downloaded"
+                            .to_string(),
+                    );
+                    return;
+                }
                 let page = chapter.read_progress.map(|p| p.last_page).unwrap_or(0);
                 let chapter_id = chapter.id;
                 drop(detail_guard);

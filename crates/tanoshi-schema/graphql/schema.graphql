@@ -36,6 +36,10 @@ type Chapter {
     encrypt: Boolean! = true
   ): [String!]!
   downloadedPath: String
+
+  # The source no longer lists this chapter. It can only be read if it is
+  # downloaded.
+  isRemoved: Boolean!
   downloadStatus: DownloadQueueEntry
 }
 
@@ -363,6 +367,10 @@ type RecentChapter {
   readAt: NaiveDateTime!
   lastPageRead: Int!
   sourceId: Int!
+
+  # The source no longer lists this chapter and it is not downloaded, so it
+  # cannot be opened.
+  isUnavailable: Boolean!
 }
 
 type RecentChapterConnection {

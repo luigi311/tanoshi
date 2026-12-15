@@ -71,6 +71,7 @@ impl DownloadRepository for DownloadRepositoryImpl {
             uploaded: row.get(7),
             date_added: row.get(8),
             downloaded_path: row.get(9),
+            removed_at: row.get("removed_at"),
         })
         .collect();
 
@@ -116,6 +117,7 @@ impl DownloadRepository for DownloadRepositoryImpl {
             uploaded: row.get(7),
             date_added: row.get(8),
             downloaded_path: row.get(9),
+            removed_at: row.get("removed_at"),
         })
         .collect();
 
@@ -156,6 +158,7 @@ impl DownloadRepository for DownloadRepositoryImpl {
             uploaded: row.get(7),
             date_added: row.get(8),
             downloaded_path: row.get(9),
+            removed_at: row.get("removed_at"),
         })
         .collect();
 

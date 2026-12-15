@@ -6,10 +6,7 @@ use super::ChapterRepositoryImpl;
 use crate::{
     domain::{
         entities::chapter::Chapter,
-        repositories::{
-            chapter::{ChapterRepository, ChapterRepositoryError},
-            download::DownloadRepository,
-        },
+        repositories::{chapter::ChapterRepository, download::DownloadRepository},
     },
     infrastructure::{
         database::{Pool, establish_connection},
@@ -56,11 +53,12 @@ impl Fixture {
                 uploaded: Utc::now().naive_utc(),
                 date_added: Utc::now().naive_utc(),
                 downloaded_path: None,
+                removed_at: None,
                 next: None,
                 prev: None,
             })
             .collect();
-        repo.insert_chapters(&chapters).await.unwrap();
+        repo.sync_chapters(1, 1, &chapters).await.unwrap();
         // Give the downloads an established order opposite to their insert order.
         sqlx::query(
             "UPDATE chapter SET date_added = CASE manga_id \
@@ -95,6 +93,30 @@ impl Fixture {
             repo,
             chapters,
         }
+    }
+
+    async fn execute(&self, statement: &'static str) {
+        sqlx::raw_sql(statement)
+            .execute(self.pool.write())
+            .await
+            .unwrap();
+    }
+
+    async fn removed_paths(&self) -> Vec<String> {
+        sqlx::query_scalar("SELECT path FROM chapter WHERE removed_at IS NOT NULL ORDER BY path")
+            .fetch_all(self.pool.read())
+            .await
+            .unwrap()
+    }
+
+    async fn visible_ids(&self, user_id: Option<i64>) -> Vec<i64> {
+        self.repo
+            .get_visible_chapters_by_manga_id(1, user_id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|chapter| chapter.id)
+            .collect()
     }
 
     async fn updated_ids(&self) -> Vec<i64> {
@@ -155,10 +177,10 @@ async fn unchanged_chapters_do_not_update_rows_or_reorder_downloads() {
             .collect::<Vec<_>>()
     );
 
-    fixture.repo.insert_chapters(&[]).await.unwrap();
+    fixture.repo.sync_chapters(1, 1, &[]).await.unwrap();
     fixture
         .repo
-        .insert_chapters(&fixture.chapters)
+        .sync_chapters(1, 1, &fixture.chapters)
         .await
         .unwrap();
 
@@ -188,7 +210,7 @@ async fn changed_metadata_updates_only_changed_chapters_and_preserves_date_added
             "manga_id" => chapters[0].manga_id = 2,
             _ => unreachable!(),
         }
-        fixture.repo.insert_chapters(&chapters).await.unwrap();
+        fixture.repo.sync_chapters(1, 1, &chapters).await.unwrap();
         assert_eq!(fixture.updated_ids().await, vec![original.id], "{field}");
 
         let stored = fixture.repo.get_chapter_by_id(original.id).await.unwrap();
@@ -201,7 +223,7 @@ async fn changed_metadata_updates_only_changed_chapters_and_preserves_date_added
         assert_eq!(stored.downloaded_path, original.downloaded_path);
         assert_eq!(fixture.downloaded_ids().await, downloaded_ids);
 
-        fixture.repo.insert_chapters(&chapters).await.unwrap();
+        fixture.repo.sync_chapters(1, 1, &chapters).await.unwrap();
         assert_eq!(fixture.updated_ids().await, vec![original.id], "{field}");
         sqlx::query("DELETE FROM chapter_updates")
             .execute(fixture.pool.write())
@@ -224,7 +246,7 @@ async fn new_chapters_get_date_added_without_updating_existing_chapters() {
     chapters.push(new);
 
     let before = Utc::now().naive_utc();
-    fixture.repo.insert_chapters(&chapters).await.unwrap();
+    fixture.repo.sync_chapters(1, 1, &chapters).await.unwrap();
     let after = Utc::now().naive_utc();
     let stored = fixture
         .repo
@@ -260,7 +282,7 @@ async fn nullable_metadata_is_replaced_on_refresh() {
 
     fixture
         .repo
-        .insert_chapters(&fixture.chapters)
+        .sync_chapters(1, 1, &fixture.chapters)
         .await
         .unwrap();
 
@@ -280,7 +302,7 @@ async fn large_chapter_lists_are_inserted_and_refreshed_across_chunks() {
     // Exceeds the 32,766-variable limit for one statement and leaves a partial chunk.
     chapters.extend(fixture.new_chapters(5_001));
 
-    fixture.repo.insert_chapters(&chapters).await.unwrap();
+    fixture.repo.sync_chapters(1, 1, &chapters).await.unwrap();
 
     let stored_dates = fixture.chapter_dates().await;
     let mut expected_paths: Vec<_> = chapters
@@ -304,7 +326,7 @@ async fn large_chapter_lists_are_inserted_and_refreshed_across_chunks() {
     assert!(fixture.updated_ids().await.is_empty());
     assert_eq!(fixture.downloaded_ids().await, downloaded_ids);
 
-    fixture.repo.insert_chapters(&chapters).await.unwrap();
+    fixture.repo.sync_chapters(1, 1, &chapters).await.unwrap();
 
     assert!(fixture.updated_ids().await.is_empty());
     assert_eq!(fixture.chapter_dates().await, stored_dates);
@@ -331,7 +353,11 @@ async fn later_chunk_failure_rolls_back_inserts_and_metadata_updates() {
     .await
     .unwrap();
 
-    let error = fixture.repo.insert_chapters(&chapters).await.unwrap_err();
+    let error = fixture
+        .repo
+        .sync_chapters(1, 1, &chapters)
+        .await
+        .unwrap_err();
     assert!(error.to_string().contains("injected later chunk failure"));
     assert_eq!(fixture.chapter_dates().await, original_dates);
     assert!(fixture.updated_ids().await.is_empty());
@@ -351,164 +377,233 @@ async fn later_chunk_failure_rolls_back_inserts_and_metadata_updates() {
         .execute(fixture.pool.write())
         .await
         .unwrap();
-    fixture.repo.insert_chapters(&chapters).await.unwrap();
+    fixture.repo.sync_chapters(1, 1, &chapters).await.unwrap();
     assert_eq!(fixture.chapter_dates().await.len(), chapters.len());
     assert_eq!(fixture.updated_ids().await, vec![original.id]);
     fixture.pool.close().await;
 }
 
 #[tokio::test]
-async fn empty_path_and_id_lists_are_rejected() {
+async fn chapters_that_return_keep_their_id_progress_and_download() {
     let fixture = Fixture::new().await;
-    assert!(matches!(
-        fixture.repo.get_chapters_not_in_source(1, 1, &[]).await,
-        Err(ChapterRepositoryError::BadArgsError(_))
-    ));
-    assert!(matches!(
-        fixture.repo.delete_chapter_by_ids(&[]).await,
-        Err(ChapterRepositoryError::BadArgsError(_))
-    ));
+    let mut three = vec![fixture.chapters[0].clone()];
+    three.extend(fixture.new_chapters(2));
+    assert_eq!(fixture.repo.sync_chapters(1, 1, &three).await.unwrap(), 0);
+    let original = fixture.chapters[0].clone();
+    fixture
+        .execute(
+            "INSERT INTO user (id, username, password) VALUES (1, 'reader', 'unused');
+             INSERT INTO user_history (user_id, chapter_id, last_page)
+             SELECT 1, id, 7 FROM chapter WHERE path = '/chapter/1';",
+        )
+        .await;
+
+    assert_eq!(
+        fixture.repo.sync_chapters(1, 1, &three[1..]).await.unwrap(),
+        1
+    );
+    let removed = fixture.repo.get_chapter_by_id(original.id).await.unwrap();
+    assert!(removed.removed_at.is_some());
+    assert_eq!(removed.downloaded_path, original.downloaded_path);
+
+    // Repeating the same list neither counts nor re-dates the removal.
+    assert_eq!(
+        fixture.repo.sync_chapters(1, 1, &three[1..]).await.unwrap(),
+        0
+    );
+    let repeated = fixture.repo.get_chapter_by_id(original.id).await.unwrap();
+    assert_eq!(repeated.removed_at, removed.removed_at);
+
+    assert_eq!(fixture.repo.sync_chapters(1, 1, &three).await.unwrap(), 0);
+    let returned = fixture
+        .repo
+        .get_chapter_by_source_id_path(1, &original.path)
+        .await
+        .unwrap();
+    assert_eq!(returned.id, original.id);
+    assert_eq!(returned.removed_at, None);
+    assert_eq!(returned.date_added, original.date_added);
+    assert_eq!(returned.downloaded_path, original.downloaded_path);
+    let last_page: i64 = sqlx::query_scalar("SELECT last_page FROM user_history")
+        .fetch_one(fixture.pool.read())
+        .await
+        .unwrap();
+    assert_eq!(last_page, 7);
     fixture.pool.close().await;
 }
 
 #[tokio::test]
-async fn missing_chapters_respect_the_complete_path_set_and_scope() {
+async fn an_empty_list_changes_nothing() {
     let fixture = Fixture::new().await;
-    let mut paths: Vec<_> = (0..33_001)
-        .map(|index| format!("/source/chapter/{index}"))
-        .collect();
-    paths[0] = fixture.chapters[0].path.clone();
-    paths[1_000] = "/source/quoted's/第千章".into();
-    paths[20_000] = paths[1_000].clone();
+    assert_eq!(fixture.repo.sync_chapters(1, 1, &[]).await.unwrap(), 0);
+    assert!(fixture.updated_ids().await.is_empty());
+    assert!(fixture.removed_paths().await.is_empty());
+    fixture.pool.close().await;
+}
 
-    let mut chapters = fixture.new_chapters(2_001);
-    let mut expected_paths: Vec<_> = chapters
-        .iter()
-        .map(|chapter| chapter.path.clone())
-        .collect();
-    expected_paths.sort_unstable();
-    // Keep chapters whose paths occur at widely separated positions in the input.
-    for index in [1_000, 33_000] {
-        let mut chapter = fixture.chapters[0].clone();
-        chapter.path = paths[index].clone();
-        chapters.push(chapter);
-    }
-    let mut other_source = fixture.chapters[0].clone();
-    other_source.source_id = 2;
-    other_source.path = "/chapter/other-source".into();
-    chapters.push(other_source);
-    fixture.repo.insert_chapters(&chapters).await.unwrap();
+#[tokio::test]
+async fn a_list_with_another_sources_chapter_changes_nothing() {
+    let fixture = Fixture::new().await;
+    fixture
+        .execute(
+            "INSERT INTO chapter (source_id, manga_id, title, path, number, uploaded, date_added)
+             SELECT 2, 2, 'Other', '/other', number, uploaded, date_added
+             FROM chapter WHERE path = '/chapter/1'",
+        )
+        .await;
+    let dates = fixture.chapter_dates().await;
 
-    let missing = fixture
+    // Leaves out chapter 1, and only the last entry is wrong.
+    let mut chapters = fixture.new_chapters(2);
+    chapters[1].source_id = 2;
+    chapters[1].path = "/other".into();
+    let error = fixture
         .repo
-        .get_chapters_not_in_source(1, 1, &paths)
+        .sync_chapters(1, 1, &chapters)
         .await
-        .unwrap();
-    let mut missing_paths: Vec<_> = missing.iter().map(|chapter| chapter.path.clone()).collect();
-    missing_paths.sort_unstable();
-    assert_eq!(missing_paths, expected_paths);
-    assert!(missing.iter().all(|chapter| chapter.source_id == 1
-        && chapter.manga_id == 1
-        && chapter.next.is_none()
-        && chapter.prev.is_none()));
+        .unwrap_err();
 
-    paths.extend(missing_paths);
-    assert!(
+    assert_eq!(error.to_string(), "source 1 returned a chapter of source 2");
+    assert_eq!(fixture.chapter_dates().await, dates);
+    assert!(fixture.updated_ids().await.is_empty());
+    assert!(fixture.removed_paths().await.is_empty());
+    fixture.pool.close().await;
+}
+
+#[tokio::test]
+async fn removal_respects_the_complete_path_set_and_scope() {
+    let fixture = Fixture::new().await;
+    // Three chunks, so a listed path is absent from most of them.
+    let mut chapters = fixture.new_chapters(2_501);
+    chapters[1_200].path = "/source/quoted's/第千章".into();
+    fixture
+        .execute(
+            "INSERT INTO chapter (source_id, manga_id, title, path, number, uploaded, date_added)
+             SELECT 2, manga_id, title, '/other', number, uploaded, date_added
+             FROM chapter WHERE path = '/chapter/1'",
+        )
+        .await;
+    assert_eq!(
+        fixture.repo.sync_chapters(1, 1, &chapters).await.unwrap(),
+        1
+    );
+    // Manga 2's chapter and source 2's chapter are out of scope.
+    assert_eq!(fixture.removed_paths().await, ["/chapter/1"]);
+
+    assert_eq!(
         fixture
             .repo
-            .get_chapters_not_in_source(1, 1, &paths)
+            .sync_chapters(1, 1, &fixture.chapters[..1])
             .await
-            .unwrap()
-            .is_empty()
+            .unwrap(),
+        2_501
+    );
+    assert_eq!(fixture.removed_paths().await.len(), 2_501);
+    fixture.pool.close().await;
+}
+
+#[tokio::test]
+async fn a_failed_removal_rolls_back_the_whole_refresh() {
+    let fixture = Fixture::new().await;
+    let chapters = fixture.new_chapters(2_001);
+    fixture.repo.sync_chapters(1, 1, &chapters).await.unwrap();
+    assert_eq!(fixture.removed_paths().await, ["/chapter/1"]);
+    let dates = fixture.chapter_dates().await;
+    fixture
+        .execute(
+            "CREATE TRIGGER reject_removal BEFORE UPDATE OF removed_at ON chapter
+             WHEN new.removed_at IS NOT NULL AND new.path = '/chapter/new/2000'
+             BEGIN SELECT RAISE(ABORT, 'injected removal failure'); END",
+        )
+        .await;
+
+    let mut list = vec![fixture.chapters[0].clone()];
+    list.push(Chapter {
+        path: "/chapter/added".into(),
+        ..chapters[0].clone()
+    });
+    let error = fixture.repo.sync_chapters(1, 1, &list).await.unwrap_err();
+    assert!(error.to_string().contains("injected removal failure"));
+    assert_eq!(fixture.removed_paths().await, ["/chapter/1"]);
+    assert_eq!(fixture.chapter_dates().await, dates);
+
+    fixture.execute("DROP TRIGGER reject_removal").await;
+    assert_eq!(
+        fixture.repo.sync_chapters(1, 1, &list).await.unwrap(),
+        2_001
     );
     fixture.pool.close().await;
 }
 
 #[tokio::test]
-async fn large_id_lists_delete_only_requested_chapters() {
+async fn concurrent_refreshes_each_apply_completely() {
     let fixture = Fixture::new().await;
-    let original_dates = fixture.chapter_dates().await;
-    let downloaded_ids = fixture.downloaded_ids().await;
-    fixture
-        .repo
-        .insert_chapters(&fixture.new_chapters(33_001))
-        .await
-        .unwrap();
-    let mut ids: Vec<i64> =
-        sqlx::query_scalar("SELECT id FROM chapter WHERE path LIKE '/chapter/new/%' ORDER BY id")
-            .fetch_all(fixture.pool.read())
-            .await
-            .unwrap();
-    assert_eq!(ids.len(), 33_001);
-    // Duplicate and nonexistent IDs must remain harmless across batches.
-    ids.push(ids[0]);
-    ids.push(i64::MAX);
-
-    fixture.repo.delete_chapter_by_ids(&ids).await.unwrap();
-
-    assert_eq!(fixture.chapter_dates().await, original_dates);
-    assert_eq!(fixture.downloaded_ids().await, downloaded_ids);
-    fixture.pool.close().await;
-}
-
-#[tokio::test]
-async fn later_delete_chunk_failure_rolls_back_chapters_and_read_history() {
-    let fixture = Fixture::new().await;
-    fixture
-        .repo
-        .insert_chapters(&fixture.new_chapters(2_001))
-        .await
-        .unwrap();
-    let original_dates = fixture.chapter_dates().await;
-    let downloaded_ids = fixture.downloaded_ids().await;
-    let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM chapter WHERE manga_id = 1 ORDER BY id")
+    let chapters = fixture.new_chapters(1_500);
+    let (first, second) = chapters.split_at(750);
+    for _ in 0..5 {
+        let (a, b) = tokio::join!(
+            fixture.repo.sync_chapters(1, 1, first),
+            fixture.repo.sync_chapters(1, 1, second),
+        );
+        a.unwrap();
+        b.unwrap();
+        // Whichever ran last decides, with no mixture of the two lists.
+        let mut listed: Vec<String> = sqlx::query_scalar(
+            "SELECT path FROM chapter WHERE manga_id = 1 AND removed_at IS NULL",
+        )
         .fetch_all(fixture.pool.read())
         .await
         .unwrap();
-    sqlx::query("INSERT INTO user (id, username, password) VALUES (1, 'chapter-test', 'unused')")
-        .execute(fixture.pool.write())
-        .await
-        .unwrap();
-    sqlx::query("INSERT INTO user_history (user_id, chapter_id, last_page) VALUES (1, ?, 3)")
-        .bind(fixture.chapters[0].id)
-        .execute(fixture.pool.write())
-        .await
-        .unwrap();
-    sqlx::query(
-        "CREATE TRIGGER reject_chapter_delete BEFORE DELETE ON chapter \
-         WHEN old.path = '/chapter/new/2000' \
-         BEGIN SELECT RAISE(ABORT, 'injected later delete failure'); END",
-    )
-    .execute(fixture.pool.write())
-    .await
-    .unwrap();
+        listed.sort_unstable();
+        let sorted = |list: &[Chapter]| {
+            let mut paths: Vec<_> = list.iter().map(|chapter| chapter.path.clone()).collect();
+            paths.sort_unstable();
+            paths
+        };
+        assert!(listed == sorted(first) || listed == sorted(second));
+    }
+    fixture.pool.close().await;
+}
 
-    let error = fixture.repo.delete_chapter_by_ids(&ids).await.unwrap_err();
-    assert!(error.to_string().contains("injected later delete failure"));
-    assert_eq!(fixture.chapter_dates().await, original_dates);
-    assert_eq!(fixture.downloaded_ids().await, downloaded_ids);
-    let last_page: i64 = sqlx::query_scalar("SELECT last_page FROM user_history WHERE user_id = 1")
-        .fetch_one(fixture.pool.read())
-        .await
-        .unwrap();
-    assert_eq!(last_page, 3);
+#[tokio::test]
+async fn removed_chapters_are_shown_only_with_a_download_or_the_users_history() {
+    let fixture = Fixture::new().await;
+    // 1 listed, 2 downloaded, 3 read by user 1, 4 neither.
+    fixture
+        .execute(
+            "DELETE FROM chapter;
+             INSERT INTO chapter (id, source_id, manga_id, title, path, number, uploaded, date_added, downloaded_path, removed_at) VALUES
+                 (1, 1, 1, '', '/1', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, NULL, NULL),
+                 (2, 1, 1, '', '/2', 2, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, '/2.cbz', CURRENT_TIMESTAMP),
+                 (3, 1, 1, '', '/3', 3, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, NULL, CURRENT_TIMESTAMP),
+                 (4, 1, 1, '', '/4', 4, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, NULL, CURRENT_TIMESTAMP),
+                 (5, 1, 1, '', '/5', 5, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, NULL, NULL);
+             INSERT INTO user (id, username, password) VALUES (1, 'reader', 'unused'), (2, 'other', 'unused');
+             INSERT INTO user_history (user_id, chapter_id, last_page) VALUES (1, 3, 1);",
+        )
+        .await;
+    assert_eq!(fixture.visible_ids(Some(1)).await, [5, 3, 2, 1]);
+    assert_eq!(fixture.visible_ids(Some(2)).await, [5, 2, 1]);
+    assert_eq!(fixture.visible_ids(None).await, [5, 2, 1]);
 
-    sqlx::query("DROP TRIGGER reject_chapter_delete")
-        .execute(fixture.pool.write())
-        .await
-        .unwrap();
-    fixture.repo.delete_chapter_by_ids(&ids).await.unwrap();
-    assert_eq!(
-        fixture.chapter_dates().await,
-        vec![(
-            fixture.chapters[1].path.clone(),
-            fixture.chapters[1].date_added
-        )]
+    // The reader steps over chapters it can't open.
+    let chapter = fixture.repo.get_chapter_by_id(2).await.unwrap();
+    assert_eq!((chapter.prev, chapter.next), (Some(1), Some(5)));
+    let chapter = fixture.repo.get_chapter_by_id(5).await.unwrap();
+    assert_eq!((chapter.prev, chapter.next), (Some(2), None));
+
+    let first = fixture.repo.get_first_readable_chapter(1).await.unwrap();
+    assert_eq!(first.unwrap().id, 1);
+    fixture
+        .execute("UPDATE chapter SET removed_at = CURRENT_TIMESTAMP, downloaded_path = NULL")
+        .await;
+    assert!(
+        fixture
+            .repo
+            .get_first_readable_chapter(1)
+            .await
+            .unwrap()
+            .is_none()
     );
-    let history_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM user_history")
-        .fetch_one(fixture.pool.read())
-        .await
-        .unwrap();
-    assert_eq!(history_count, 0);
     fixture.pool.close().await;
 }

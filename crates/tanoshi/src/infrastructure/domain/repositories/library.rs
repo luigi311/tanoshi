@@ -470,8 +470,9 @@ impl LibraryRepository for LibraryRepositoryImpl {
 
         // Copy read progress onto destination chapters matched by chapter
         // number, preserving the original read_at. The scalar subquery
-        // (ORDER BY id LIMIT 1) picks exactly one destination chapter even
-        // when the destination has duplicate chapter numbers; unmatched
+        // (ORDER BY ... LIMIT 1) picks exactly one destination chapter even
+        // when the destination has duplicate chapter numbers, preferring one
+        // the source still lists; unmatched
         // chapters resolve to NULL and are filtered out. On conflict keep the
         // furthest progress.
         sqlx::query(
@@ -482,7 +483,7 @@ impl LibraryRepository for LibraryRepositoryImpl {
             SELECT uh.user_id AS user_id,
                    (SELECT tc.id FROM chapter tc
                     WHERE tc.manga_id = ? AND tc.number = fc.number
-                    ORDER BY tc.id LIMIT 1) AS to_chapter_id,
+                    ORDER BY tc.removed_at IS NOT NULL, tc.id LIMIT 1) AS to_chapter_id,
                    uh.last_page AS last_page,
                    uh.read_at AS read_at,
                    uh.is_complete AS is_complete
@@ -515,7 +516,7 @@ impl LibraryRepository for LibraryRepositoryImpl {
             SELECT uh.user_id AS user_id,
                    (SELECT tc.id FROM chapter tc
                     WHERE tc.manga_id = ? AND tc.title = fc.title COLLATE NOCASE
-                    ORDER BY tc.id LIMIT 1) AS to_chapter_id,
+                    ORDER BY tc.removed_at IS NOT NULL, tc.id LIMIT 1) AS to_chapter_id,
                    uh.last_page AS last_page,
                    uh.read_at AS read_at,
                    uh.is_complete AS is_complete
@@ -602,7 +603,8 @@ impl LibraryRepository for LibraryRepositoryImpl {
             AND user_library.user_id = ?
         WHERE
             (uploaded, chapter.id) < (datetime(?, 'unixepoch'), ?) AND
-            (uploaded, chapter.id) > (datetime(?, 'unixepoch'), ?)
+            (uploaded, chapter.id) > (datetime(?, 'unixepoch'), ?) AND
+            (chapter.removed_at IS NULL OR chapter.downloaded_path IS NOT NULL)
         ORDER BY chapter.uploaded DESC, chapter.number DESC
         LIMIT ?"#,
         )
@@ -657,7 +659,8 @@ impl LibraryRepository for LibraryRepositoryImpl {
                 AND user_library.user_id = ?
             WHERE
                 (uploaded, chapter.id) < (datetime(?, 'unixepoch'), ?) AND
-                (uploaded, chapter.id) > (datetime(?, 'unixepoch'), ?)
+                (uploaded, chapter.id) > (datetime(?, 'unixepoch'), ?) AND
+                (chapter.removed_at IS NULL OR chapter.downloaded_path IS NOT NULL)
             ORDER BY chapter.uploaded ASC, chapter.number DESC
             LIMIT ?) c
         ORDER BY c.uploaded DESC, c.number DESC"#,
@@ -710,7 +713,8 @@ impl LibraryRepository for LibraryRepositoryImpl {
             AND user_library.user_id = ?
         WHERE
             (uploaded, chapter.id) < (datetime(?, 'unixepoch'), ?) AND
-            (uploaded, chapter.id) > (datetime(?, 'unixepoch'), ?)
+            (uploaded, chapter.id) > (datetime(?, 'unixepoch'), ?) AND
+            (chapter.removed_at IS NULL OR chapter.downloaded_path IS NOT NULL)
         ORDER BY chapter.uploaded DESC, chapter.number DESC"#,
         )
         .bind(user_id)

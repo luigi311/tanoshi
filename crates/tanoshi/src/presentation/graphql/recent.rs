@@ -17,6 +17,7 @@ pub struct RecentChapter {
     pub read_at: NaiveDateTime,
     pub last_page_read: i64,
     pub source_id: i64,
+    pub is_unavailable: bool,
 }
 
 impl From<crate::domain::entities::history::HistoryChapter> for RecentChapter {
@@ -30,6 +31,7 @@ impl From<crate::domain::entities::history::HistoryChapter> for RecentChapter {
             read_at: other.read_at,
             last_page_read: other.last_page_read,
             source_id: other.source_id,
+            is_unavailable: other.is_unavailable,
         }
     }
 }
@@ -72,6 +74,12 @@ impl RecentChapter {
 
     async fn source_id(&self) -> i64 {
         self.source_id
+    }
+
+    /// The source no longer lists this chapter and it is not downloaded, so it
+    /// cannot be opened.
+    async fn is_unavailable(&self) -> bool {
+        self.is_unavailable
     }
 }
 

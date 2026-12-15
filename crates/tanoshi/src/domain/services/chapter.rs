@@ -17,6 +17,8 @@ use tokio::task::JoinError;
 pub enum ChapterError {
     #[error("repository error: {0}")]
     RepositoryError(#[from] ChapterRepositoryError),
+    #[error("this chapter is no longer available from its source and was not downloaded")]
+    Unavailable,
     #[error("other error: {0}")]
     Other(#[from] anyhow::Error),
 }
@@ -57,11 +59,12 @@ where
         source_id: i64,
         path: &str,
         manga_id: i64,
+        user_id: Option<i64>,
         refresh: bool,
     ) -> Result<Vec<Chapter>, ChapterError> {
         let mut chapters = self
             .repo
-            .get_chapters_by_manga_id(manga_id, None, None, false)
+            .get_visible_chapters_by_manga_id(manga_id, user_id)
             .await
             .unwrap_or_default();
 
@@ -78,13 +81,13 @@ where
                 })
                 .collect();
 
-            if !source_chapters.is_empty() {
-                self.repo.insert_chapters(&source_chapters).await?;
-            }
+            self.repo
+                .sync_chapters(source_id, manga_id, &source_chapters)
+                .await?;
 
             chapters = self
                 .repo
-                .get_chapters_by_manga_id(manga_id, None, None, false)
+                .get_visible_chapters_by_manga_id(manga_id, user_id)
                 .await
                 .unwrap_or_default();
         }
@@ -97,6 +100,7 @@ where
         source_id: i64,
         path: &str,
         downloaded_path: &Option<String>,
+        is_removed: bool,
     ) -> Result<Vec<String>, ChapterError> {
         let pages = if let Some(downloaded_path) =
             downloaded_path.as_ref().map(|p| PathBuf::new().join(p))
@@ -105,6 +109,8 @@ where
                 local::get_pages_from_archive(downloaded_path.as_path())
             })
             .await??
+        } else if is_removed {
+            return Err(ChapterError::Unavailable);
         } else {
             self.extension_manager
                 .get_pages(source_id, path.to_string())
