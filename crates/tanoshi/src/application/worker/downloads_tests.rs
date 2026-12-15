@@ -89,6 +89,7 @@ impl Extension for TestExtension {
         unreachable!()
     }
     fn get_pages(&self, _: String) -> Result<Vec<String>> {
+        anyhow::ensure!(self.1 != ["unavailable"], "injected page list failure");
         Ok(self.1.clone())
     }
     fn get_image_bytes(&self, url: String) -> Result<Bytes> {
@@ -273,6 +274,7 @@ impl Fixture {
                 self.repo
                     .get_chapter_downloaded_path(chapter)
                     .await
+                    .unwrap()
                     .unwrap(),
                 path.to_str().unwrap()
             );
@@ -722,7 +724,12 @@ async fn cancelling_an_image_waiting_for_a_source_slot_unblocks_cleanup_and_othe
             "test released the occupied slot too early"
         );
         assert_eq!(
-            fixture.repo.get_chapter_downloaded_path(2).await.unwrap(),
+            fixture
+                .repo
+                .get_chapter_downloaded_path(2)
+                .await
+                .unwrap()
+                .unwrap(),
             fixture.archive_path(2, false).to_str().unwrap()
         );
     })
@@ -776,7 +783,7 @@ async fn cancellation_waits_for_archive_write_completion_before_cleanup() {
             .get_chapter_downloaded_path(2)
             .await
             .unwrap()
-            .is_empty()
+            .is_none()
     );
     release.send(()).unwrap();
     let result = tokio::time::timeout(Duration::from_secs(2), async {
@@ -798,7 +805,12 @@ async fn cancellation_waits_for_archive_write_completion_before_cleanup() {
     assert!(!tmp.exists());
     assert!(!fixture.archive_path(1, false).exists());
     assert_eq!(
-        fixture.repo.get_chapter_downloaded_path(2).await.unwrap(),
+        fixture
+            .repo
+            .get_chapter_downloaded_path(2)
+            .await
+            .unwrap()
+            .unwrap(),
         fixture.archive_path(2, false).to_str().unwrap()
     );
 }
@@ -853,7 +865,12 @@ async fn cancellation_during_image_request_cleans_archive_and_continues_queue() 
                 .unwrap();
         assert_eq!(cancelled_path, None);
         assert_eq!(
-            fixture.repo.get_chapter_downloaded_path(2).await.unwrap(),
+            fixture
+                .repo
+                .get_chapter_downloaded_path(2)
+                .await
+                .unwrap()
+                .unwrap(),
             fixture.archive_path(2, false).to_str().unwrap()
         );
         assert_eq!(fixture.calls.lock().unwrap().len(), 2);
@@ -1006,7 +1023,12 @@ async fn queue_additions_preserve_other_chapters_archive_validation() {
         if chapter_id == 2 {
             assert_eq!(fs::read(&tmp).unwrap(), contents);
             assert!(worker.download().await.unwrap());
-            let path = fixture.repo.get_chapter_downloaded_path(1).await.unwrap();
+            let path = fixture
+                .repo
+                .get_chapter_downloaded_path(1)
+                .await
+                .unwrap()
+                .unwrap();
             let mut archive = ZipArchive::new(File::open(path).unwrap()).unwrap();
             assert_eq!(archive.len(), 2);
             let mut page = String::new();
@@ -1172,7 +1194,12 @@ async fn queueing_a_removed_chapter_keeps_its_only_archive() {
     assert!(error.to_string().contains("no longer available"));
     assert!(archive.exists());
     assert_eq!(
-        fixture.repo.get_chapter_downloaded_path(1).await.unwrap(),
+        fixture
+            .repo
+            .get_chapter_downloaded_path(1)
+            .await
+            .unwrap()
+            .unwrap(),
         archive.to_str().unwrap()
     );
 }
@@ -1215,7 +1242,12 @@ async fn pages_sharing_an_image_are_all_downloaded_across_a_restart() {
     while worker.download().await.unwrap() {}
 
     for id in [1, 2] {
-        let path = fixture.repo.get_chapter_downloaded_path(id).await.unwrap();
+        let path = fixture
+            .repo
+            .get_chapter_downloaded_path(id)
+            .await
+            .unwrap()
+            .unwrap();
         let mut zip = ZipArchive::new(File::open(path).unwrap()).unwrap();
         let mut stored = vec![];
         for index in 0..zip.len() {
@@ -1287,7 +1319,14 @@ async fn chapters_with_the_same_name_have_separate_archives() {
         let chapter = worker.chapter_repo.get_chapter_by_id(id).await.unwrap();
         worker.insert_to_queue(&chapter).await.unwrap();
         while worker.download().await.unwrap() {}
-        paths.push(fixture.repo.get_chapter_downloaded_path(id).await.unwrap());
+        paths.push(
+            fixture
+                .repo
+                .get_chapter_downloaded_path(id)
+                .await
+                .unwrap()
+                .unwrap(),
+        );
     }
 
     let (tx, _) = channel();
@@ -1307,7 +1346,7 @@ async fn chapters_with_the_same_name_have_separate_archives() {
 async fn an_archive_is_kept_while_another_chapter_uses_it() {
     for requeue in [false, true] {
         let fixture = Fixture::new().await;
-        sqlx::query("INSERT INTO manga (id, source_id, title, author, genre, path, cover_url, date_added) VALUES (1, 1, 'Manga', '[]', '[]', '/manga/1', '', CURRENT_TIMESTAMP)")
+        sqlx::raw_sql("DELETE FROM download_queue; INSERT INTO manga (id, source_id, title, author, genre, path, cover_url, date_added) VALUES (1, 1, 'Manga', '[]', '[]', '/manga/1', '', CURRENT_TIMESTAMP)")
             .execute(fixture.pool.write()).await.unwrap();
         // As left by a version that named both chapters' archives the same.
         let shared = fixture.dir.join("Test source/Manga/1 - Chapter.cbz");
@@ -1328,11 +1367,12 @@ async fn an_archive_is_kept_while_another_chapter_uses_it() {
         if requeue {
             let chapter = worker.chapter_repo.get_chapter_by_id(1).await.unwrap();
             worker.insert_to_queue(&chapter).await.unwrap();
+            while worker.download().await.unwrap() {}
         } else {
             service.remove_downloaded_chapters(vec![1]).await.unwrap();
         }
         let chapter = worker.chapter_repo.get_chapter_by_id(1).await.unwrap();
-        assert_eq!(chapter.downloaded_path, None);
+        assert_ne!(chapter.downloaded_path, Some(path.clone()));
         let chapter = worker.chapter_repo.get_chapter_by_id(2).await.unwrap();
         assert_eq!(chapter.downloaded_path, Some(path));
         assert!(shared.exists());
@@ -1341,4 +1381,194 @@ async fn an_archive_is_kept_while_another_chapter_uses_it() {
         service.remove_downloaded_chapters(vec![2]).await.unwrap();
         assert!(!shared.exists());
     }
+}
+
+/// A finished download of chapter 1 at `name`, with nothing queued.
+async fn downloaded_chapter(name: &str) -> (Fixture, PathBuf) {
+    let fixture = Fixture::new().await;
+    sqlx::raw_sql(
+        "DELETE FROM download_queue;
+         INSERT INTO manga (id, source_id, title, author, genre, path, cover_url, date_added)
+         VALUES (1, 1, 'Manga', '[]', '[]', '/manga/1', '', CURRENT_TIMESTAMP);",
+    )
+    .execute(fixture.pool.write())
+    .await
+    .unwrap();
+    fixture.write_archive(1, 1, false);
+    let path = fixture.dir.join("Test source/Manga").join(name);
+    fs::rename(fixture.archive_path(1, false), &path).unwrap();
+    fixture
+        .repo
+        .update_chapter_downloaded_path(1, Some(path.display().to_string()))
+        .await
+        .unwrap();
+    (fixture, path)
+}
+
+/// The pages a reader gets for chapter 1.
+async fn readable_pages(fixture: &Fixture) -> Vec<String> {
+    let path = fixture
+        .repo
+        .get_chapter_downloaded_path(1)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut zip = ZipArchive::new(File::open(path).unwrap()).unwrap();
+    (0..zip.len())
+        .map(|index| {
+            let mut page = String::new();
+            zip.by_index(index)
+                .unwrap()
+                .read_to_string(&mut page)
+                .unwrap();
+            page
+        })
+        .collect()
+}
+
+async fn queue_first_chapter(worker: &mut Worker) -> Result<()> {
+    let chapter = worker.chapter_repo.get_chapter_by_id(1).await.unwrap();
+    worker.insert_to_queue(&chapter).await
+}
+
+#[tokio::test]
+async fn a_failed_page_list_keeps_the_download_and_the_queue() {
+    let (fixture, _) = downloaded_chapter("1 - Chapter [1].cbz").await;
+    let original = readable_pages(&fixture).await;
+    let pages = vec!["https://example.test/new.jpg".to_string()];
+    let (mut worker, _) = fixture.worker_with_pages(None, pages).await;
+    queue_first_chapter(&mut worker).await.unwrap();
+    for pages in [vec![], vec!["unavailable".to_string()]] {
+        let (mut worker, _) = fixture.worker_with_pages(None, pages).await;
+
+        queue_first_chapter(&mut worker).await.unwrap_err();
+
+        assert_eq!(readable_pages(&fixture).await, original);
+        let queue = fixture.repo.get_download_queue(&[1]).await.unwrap();
+        assert_eq!(queue[0].total, 1);
+    }
+}
+
+#[tokio::test]
+async fn a_download_stays_readable_until_its_replacement_is_finished() {
+    // One name from before the chapter ID was added, and the current name.
+    for name in ["1 - Chapter.cbz", "1 - Chapter [1].cbz"] {
+        let (fixture, old) = downloaded_chapter(name).await;
+        let original = readable_pages(&fixture).await;
+        let pages = ["new-0", "new-1"].map(|name| format!("https://example.test/{name}.jpg"));
+        let (mut worker, _) = fixture.worker_with_pages(None, pages.to_vec()).await;
+        queue_first_chapter(&mut worker).await.unwrap();
+        assert_eq!(readable_pages(&fixture).await, original);
+
+        // The image can't be fetched.
+        let offline: ImageHandler = Arc::new(|_| Err(anyhow!("offline")));
+        let (mut failing, _) = fixture.worker_with_pages(Some(offline), vec![]).await;
+        failing.download().await.unwrap_err();
+        assert_eq!(readable_pages(&fixture).await, original);
+
+        // The new archive can't be written.
+        let folder = fixture.dir.join("Test source/Manga");
+        let tmp = folder.join("1 - Chapter [1].temp.cbz");
+        fs::create_dir(&tmp).unwrap();
+        worker.download().await.unwrap_err();
+        assert_eq!(readable_pages(&fixture).await, original);
+        fs::remove_dir(&tmp).unwrap();
+
+        // It is complete but can't take its final name.
+        let published = folder.join("1 - Chapter [1].cbz");
+        assert!(worker.download().await.unwrap());
+        assert_eq!(readable_pages(&fixture).await, original);
+        if old != published {
+            fs::create_dir_all(published.join("blocked")).unwrap();
+            worker.download().await.unwrap_err();
+            assert_eq!(readable_pages(&fixture).await, original);
+            fs::remove_dir_all(&published).unwrap();
+        }
+
+        drop(worker);
+        let (mut worker, _) = fixture.worker(None).await;
+        while worker.download().await.unwrap() {}
+        assert_eq!(readable_pages(&fixture).await, pages);
+        let mut files: Vec<_> = fs::read_dir(&folder)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        files.sort_unstable();
+        assert_eq!(files, ["1 - Chapter [1].cbz", "details.json"]);
+    }
+}
+
+#[tokio::test]
+async fn cancelling_a_replacement_keeps_the_download() {
+    let (fixture, _) = downloaded_chapter("1 - Chapter [1].cbz").await;
+    let original = readable_pages(&fixture).await;
+    let pages = ["new-0", "new-1"].map(|name| format!("https://example.test/{name}.jpg"));
+    let (mut worker, _) = fixture.worker_with_pages(None, pages.to_vec()).await;
+    queue_first_chapter(&mut worker).await.unwrap();
+    assert!(worker.download().await.unwrap());
+    let entry = fixture
+        .repo
+        .get_download_queue(&[1])
+        .await
+        .unwrap()
+        .remove(0);
+    fixture
+        .repo
+        .delete_download_queue_by_chapter_id(1)
+        .await
+        .unwrap();
+
+    worker.cleanup_cancelled_chapter(&entry).await.unwrap();
+
+    assert!(!fixture.archive_path(1, true).exists());
+    assert_eq!(readable_pages(&fixture).await, original);
+}
+
+#[tokio::test]
+async fn a_file_that_cannot_be_deleted_keeps_its_record() {
+    let fixture = Fixture::new().await;
+    // Deleting a folder as a file fails; chapter 2's file is already gone.
+    let blocked = fixture.dir.join("blocked.cbz").display().to_string();
+    let missing = fixture.dir.join("missing.cbz").display().to_string();
+    fs::create_dir(&blocked).unwrap();
+    for (id, path) in [(1, &blocked), (2, &missing)] {
+        fixture
+            .repo
+            .update_chapter_downloaded_path(id, Some(path.clone()))
+            .await
+            .unwrap();
+    }
+    let (tx, _) = channel();
+    let service = DownloadService::new(fixture.repo.clone(), tx);
+
+    let error = service
+        .remove_downloaded_chapters(vec![1, 2])
+        .await
+        .unwrap_err();
+
+    assert!(error.to_string().contains("blocked.cbz"), "{error}");
+    let path = async |id| fixture.repo.get_chapter_downloaded_path(id).await.unwrap();
+    assert_eq!(path(1).await, Some(blocked));
+    assert_eq!(path(2).await, None);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_replacement_survives_when_the_old_path_is_the_same_file() {
+    let (fixture, old) = downloaded_chapter("1 - Chapter [1].cbz").await;
+    // Recorded while the download folder was reached through a link.
+    let link = fixture.dir.join("link");
+    std::os::unix::fs::symlink(old.parent().unwrap(), &link).unwrap();
+    let recorded = link.join(old.file_name().unwrap()).display().to_string();
+    fixture
+        .repo
+        .update_chapter_downloaded_path(1, Some(recorded))
+        .await
+        .unwrap();
+    let pages = vec!["https://example.test/new.jpg".to_string()];
+    let (mut worker, _) = fixture.worker_with_pages(None, pages.clone()).await;
+    queue_first_chapter(&mut worker).await.unwrap();
+    while worker.download().await.unwrap() {}
+
+    assert_eq!(readable_pages(&fixture).await, pages);
 }

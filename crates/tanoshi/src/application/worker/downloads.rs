@@ -140,7 +140,6 @@ where
             anyhow::bail!("local source can't be downloaded");
         }
 
-        // Queueing discards any existing archive, which may be the only copy.
         if chapter.removed_at.is_some() {
             anyhow::bail!(
                 "chapter {} is no longer available from its source",
@@ -148,32 +147,36 @@ where
             );
         }
 
+        // Get the new pages before touching an earlier attempt. A finished
+        // download stays readable until `finish_chapter` replaces it.
+        let manga = self.manga_repo.get_manga_by_id(chapter.manga_id).await?;
+        let pages = self
+            .ext
+            .get_pages(manga.source_id, chapter.path.clone())
+            .await?;
+        if pages.is_empty() {
+            anyhow::bail!("source returned no pages for chapter {}", chapter.id);
+        }
+
+        let source = self.ext.get_source_info(manga.source_id)?;
+        let source_name = sanitize_filename(&source.name);
+        let manga_title = sanitize_filename(&manga.title);
+        let chapter_title = sanitize_filename(&format!("{} - {}", chapter.number, chapter.title));
+
+        let manga_path = self.download_dir.join(&source_name).join(&manga_title);
+
+        self.save_manga_info_if_not_exists(&manga_path, &manga)
+            .await?;
+
         if self.validated_chapter == Some(chapter.id) {
             self.validated_chapter = None;
         }
 
-        let existing_path = self
-            .download_repo
-            .get_chapter_downloaded_path(chapter.id)
-            .await
-            .unwrap_or_default();
-
-        if !existing_path.is_empty() {
-            // Remove the old archive file
-            let old_archive = Path::new(&existing_path);
-            if async_fs::try_exists(old_archive).await.unwrap_or(false)
-                && !self
-                    .download_repo
-                    .is_archive_shared(chapter.id, &existing_path)
-                    .await?
-            {
-                async_fs::remove_file(old_archive).await?;
-            }
-
-            // Clear the downloaded path in the DB
-            self.download_repo
-                .update_chapter_downloaded_path(chapter.id, None)
-                .await?;
+        // Remove any leftover temp file from a previous interrupted download
+        let temp_archive = manga_path.join(archive_name(&chapter_title, chapter.id, true));
+        if async_fs::try_exists(&temp_archive).await.unwrap_or(false) {
+            debug!("removing leftover temp archive {}", temp_archive.display());
+            async_fs::remove_file(temp_archive).await?;
         }
 
         // Also clear any stale queue entries for this chapter
@@ -186,29 +189,6 @@ where
             .get_download_queue_last_priority()
             .await?
             .map_or(0, |p| p + 1);
-
-        let manga = self.manga_repo.get_manga_by_id(chapter.manga_id).await?;
-        let pages = self
-            .ext
-            .get_pages(manga.source_id, chapter.path.clone())
-            .await?;
-
-        let source = self.ext.get_source_info(manga.source_id)?;
-        let source_name = sanitize_filename(&source.name);
-        let manga_title = sanitize_filename(&manga.title);
-        let chapter_title = sanitize_filename(&format!("{} - {}", chapter.number, chapter.title));
-
-        let manga_path = self.download_dir.join(&source_name).join(&manga_title);
-
-        self.save_manga_info_if_not_exists(&manga_path, &manga)
-            .await?;
-
-        // Remove any leftover temp file from a previous interrupted download
-        let temp_archive = manga_path.join(archive_name(&chapter_title, chapter.id, true));
-        if async_fs::try_exists(&temp_archive).await.unwrap_or(false) {
-            debug!("removing leftover temp archive {}", temp_archive.display());
-            async_fs::remove_file(temp_archive).await?;
-        }
 
         let mut queue = vec![];
         let date_added = Utc::now().naive_utc();
@@ -331,12 +311,32 @@ where
         if async_fs::try_exists(tmp).await.unwrap_or(false) {
             async_fs::rename(tmp, archive_path).await?;
         }
+        let previous = self
+            .download_repo
+            .get_chapter_downloaded_path(queue.chapter_id)
+            .await?;
         self.download_repo
             .update_chapter_downloaded_path(
                 queue.chapter_id,
                 Some(archive_path.display().to_string()),
             )
             .await?;
+        // An earlier download may have a different name. Compare the files, as
+        // the download directory may have been reached by another path then.
+        // Failing to delete it only leaves a file behind, so the new one still
+        // counts as finished.
+        if let Some(previous) = previous
+            && let Ok(previous_file) = async_fs::canonicalize(&previous).await
+            && previous_file != async_fs::canonicalize(archive_path).await?
+            && !self
+                .download_repo
+                .is_archive_shared(queue.chapter_id, &previous)
+                .await?
+            && let Err(error) = async_fs::remove_file(&previous).await
+            && error.kind() != ErrorKind::NotFound
+        {
+            warn!("failed to delete replaced download {previous}: {error}");
+        }
         self.download_repo
             .delete_single_chapter_download_queue(queue.chapter_id)
             .await?;
@@ -608,12 +608,11 @@ where
                         let manga_title = manga.map(|m| m.title).unwrap_or_default();
                         // Check if chapter is already downloaded
                         match self.download_repo.get_chapter_downloaded_path(chapter.chapter.id).await {
-                            Ok(path) => {
-                                if !path.is_empty() {
-                                    debug!("chapter {} for manga {} already downloaded, skipping", chapter.chapter.title, manga_title);
-                                    continue;
-                                }
+                            Ok(Some(_)) => {
+                                debug!("chapter {} for manga {} already downloaded, skipping", chapter.chapter.title, manga_title);
+                                continue;
                             }
+                            Ok(None) => {}
                             Err(e) => {
                                 error!("failed to get downloaded path for chapter {}, reason: {:?}", chapter.chapter.id, e);
                             }
