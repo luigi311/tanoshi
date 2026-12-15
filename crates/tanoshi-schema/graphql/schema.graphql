@@ -216,7 +216,9 @@ type MutationRoot {
     # user id
     userId: Int!
   ): Int!
-  changePassword(input: ChangePasswordInput!): Int!
+  # Signs out every session of the user, and returns a new token for the
+  # caller.
+  changePassword(input: ChangePasswordInput!): String!
   updateProfile(input: ProfileInput!): Int!
   trackerLogout(tracker: String!): Int!
   installSource(sourceId: Int!): Int!

@@ -260,7 +260,7 @@ impl ServerBuilder {
 
         let schema = SchemaBuilder::new()
             .data(config.clone())
-            .data(user_svc)
+            .data(user_svc.clone())
             .data(tracker_svc)
             .data(source_svc)
             .data(manga_svc)
@@ -297,6 +297,7 @@ impl ServerBuilder {
 
         router = router
             .layer(Extension(config))
+            .layer(Extension(user_svc))
             .layer(Extension(schema))
             .layer(
                 CorsLayer::new()

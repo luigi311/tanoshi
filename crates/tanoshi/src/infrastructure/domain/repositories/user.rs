@@ -42,10 +42,16 @@ impl UserRepository for UserRepositoryImpl {
         Ok(result.last_insert_rowid())
     }
 
-    async fn update_password(&self, id: i64, password: String) -> Result<u64, UserRepositoryError> {
-        let row_id = sqlx::query(r#"UPDATE user SET password = ? WHERE id = ?"#)
-            .bind(&password)
+    async fn update_password(
+        &self,
+        id: i64,
+        old: &str,
+        new: &str,
+    ) -> Result<u64, UserRepositoryError> {
+        let row_id = sqlx::query(r#"UPDATE user SET password = ? WHERE id = ? AND password = ?"#)
+            .bind(new)
             .bind(id)
+            .bind(old)
             .execute(self.pool.write())
             .await?
             .rows_affected();
@@ -106,8 +112,9 @@ impl UserRepository for UserRepositoryImpl {
     async fn get_user_by_id(&self, id: i64) -> Result<User, UserRepositoryError> {
         let row = sqlx::query(r#"SELECT * FROM user WHERE id = ?"#)
             .bind(id)
-            .fetch_one(self.pool.read())
-            .await?;
+            .fetch_optional(self.pool.read())
+            .await?
+            .ok_or(UserRepositoryError::NotFound)?;
 
         Ok(User {
             id: row.get(0),

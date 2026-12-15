@@ -23,7 +23,13 @@ pub trait UserRepository: Send + Sync {
     /// have to be added `by_admin`.
     async fn insert_user(&self, user: User, by_admin: bool) -> Result<i64, UserRepositoryError>;
 
-    async fn update_password(&self, id: i64, password: String) -> Result<u64, UserRepositoryError>;
+    /// Does nothing if the password is no longer `old`. Both are hashes.
+    async fn update_password(
+        &self,
+        id: i64,
+        old: &str,
+        new: &str,
+    ) -> Result<u64, UserRepositoryError>;
 
     async fn get_users(&self) -> Result<Vec<User>, UserRepositoryError>;
 

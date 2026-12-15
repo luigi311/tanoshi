@@ -174,15 +174,23 @@ fn UpdatesSubGate() -> Element {
 }
 
 /// Keeps the recent updates subscription open, which shows notifications for
-/// new chapters, reconnecting every 30 seconds after it drops.
+/// new chapters, reconnecting every 30 seconds after it drops. Being open on
+/// every page, it also notices when the session ends.
 #[component]
 fn RecentUpdatesSubscription(token: String) -> Element {
+    let app = use_context::<AppState>();
     use_resource(use_reactive!(|token| async move {
         let _ = token;
         loop {
             debug!("subscribing recent updates");
             if let Err(error) = query::subscribe_recent_updates().await {
                 warn!("recent updates subscription: {error}");
+                if error.to_string().contains(query::SIGNED_OUT) {
+                    // Changing the password here ends the session too. Its new
+                    // token restarts this before the wait is over.
+                    TimeoutFuture::new(1_000).await;
+                    app.refresh_server_status();
+                }
             }
             debug!("reconnecting in 30s..");
             TimeoutFuture::new(30_000).await;

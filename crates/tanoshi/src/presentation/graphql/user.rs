@@ -127,25 +127,12 @@ pub struct UserRoot;
 impl UserRoot {
     #[graphql(guard = "PublicGuard")]
     async fn login(&self, ctx: &Context<'_>, login: LoginInput) -> Result<String> {
-        let user_svc = ctx.data::<UserService<UserRepositoryImpl>>()?;
-
-        user_svc
+        let user = ctx
+            .data::<UserService<UserRepositoryImpl>>()?
             .verify_password(&login.username, &login.password)
             .await?;
 
-        let user = user_svc.fetch_user_by_username(&login.username).await?;
-
-        let secret = &ctx.data::<Config>()?.secret;
-        let current_time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-        let claims = Claims {
-            sub: user.id,
-            username: user.username,
-            is_admin: user.is_admin,
-            exp: (current_time + std::time::Duration::from_secs(2_678_400)).as_secs() as usize, // 31 days
-        };
-        let token = auth::encode_jwt(secret, &claims)?;
-
-        Ok(token)
+        Ok(auth::issue_token(&ctx.data::<Config>()?.secret, &user)?)
     }
 
     /// Leaves out notification keys, which only their owner gets from `me`.
@@ -219,16 +206,23 @@ impl UserMutationRoot {
         Ok(1)
     }
 
-    async fn change_password(&self, ctx: &Context<'_>, input: ChangePasswordInput) -> Result<u64> {
+    /// Signs out every session of the user, and returns a new token for the
+    /// caller.
+    async fn change_password(
+        &self,
+        ctx: &Context<'_>,
+        input: ChangePasswordInput,
+    ) -> Result<String> {
         let claims = ctx
             .data::<Claims>()
             .map_err(|_| "token not exists, please login")?;
 
-        ctx.data::<UserService<UserRepositoryImpl>>()?
+        let user = ctx
+            .data::<UserService<UserRepositoryImpl>>()?
             .change_password(claims.sub, &input.old_password, &input.new_password)
             .await?;
 
-        Ok(1)
+        Ok(auth::issue_token(&ctx.data::<Config>()?.secret, &user)?)
     }
 
     async fn update_profile(&self, ctx: &Context<'_>, input: ProfileInput) -> Result<u64> {

@@ -119,7 +119,7 @@ async fn repository_writers_wait_without_consuming_reader_capacity() {
     let download = DownloadRepositoryImpl::new(fixture.pool.clone());
     let jobs: Vec<BoxFuture<'static, anyhow::Result<()>>> = vec![
         Box::pin(async move {
-            user.update_password(1, "updated".into()).await?;
+            user.update_password(1, "uncommitted", "updated").await?;
             Ok(())
         }),
         Box::pin(async move {
