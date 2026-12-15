@@ -19,6 +19,7 @@ use anyhow::{Result, anyhow};
 use bytes::Bytes;
 use chrono::Utc;
 use reqwest::Url;
+use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
     fs::{self, File},
@@ -67,6 +68,27 @@ fn archive_name(chapter_title: &str, chapter_id: i64, temporary: bool) -> String
     let mut end = MAX_FILENAME_LEN - format!(" [{chapter_id}].temp.cbz").len();
     end = chapter_title.floor_char_boundary(end);
     format!("{}{suffix}", &chapter_title[..end])
+}
+
+/// What the names of all versions of a page start with.
+fn page_prefix(rank: i64) -> String {
+    format!("{rank:04}_")
+}
+
+/// A page's name in the archive. Browsers cache pages by name, so it identifies
+/// the image: downloading a chapter again reuses the pages that are the same
+/// and shows the ones that changed.
+fn page_name(rank: i64, url: &Url, data: &[u8]) -> String {
+    let hash = Sha256::digest(data);
+    let hash = u64::from_be_bytes(hash[..8].try_into().expect("a SHA-256 hash has 32 bytes"));
+    // The reader recognizes images by their extension.
+    let extension = url
+        .path_segments()
+        .and_then(Iterator::last)
+        .and_then(|name| name.rsplit_once('.'))
+        .map(|(_, extension)| format!(".{extension}"))
+        .unwrap_or_default();
+    format!("{}{hash:016x}{extension}", page_prefix(rank))
 }
 
 #[derive(Debug)]
@@ -383,13 +405,14 @@ where
     async fn write_page(
         manga_path: &Path,
         tmp: &Path,
-        filename: &str,
+        rank: i64,
+        url: &Url,
         data: Bytes,
         append: bool,
     ) -> Result<()> {
         let manga_path = manga_path.to_owned();
         let tmp = tmp.to_owned();
-        let filename = filename.to_owned();
+        let url = url.clone();
         spawn_blocking(move || {
             #[cfg(test)]
             tests::before_archive_write(&tmp);
@@ -400,7 +423,7 @@ where
                 ZipWriter::new(File::create(tmp)?)
             };
             zip.start_file(
-                filename,
+                page_name(rank, &url, &data),
                 SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
             )?;
             zip.write_all(&data)?;
@@ -538,18 +561,14 @@ where
         }
 
         let url = Url::parse(&queue.url)?;
-        let filename = format!(
-            "{:04}_{}",
-            queue.rank,
-            url.path_segments()
-                .and_then(Iterator::last)
-                .ok_or_else(|| anyhow!("no filename"))?
-        );
         // If the app stopped after writing the page but before updating SQLite,
         // keep the existing entry instead of appending a duplicate.
-        let already_written = archive
-            .as_ref()
-            .is_some_and(|archive| archive.index_for_name(&filename).is_some());
+        let prefix = page_prefix(queue.rank);
+        let already_written = archive.as_ref().is_some_and(|archive| {
+            archive
+                .file_names()
+                .any(|name| name.is_ok_and(|name| name.starts_with(&prefix)))
+        });
         let append = archive.is_some();
         drop(archive);
         if !already_written {
@@ -560,7 +579,7 @@ where
             // Finish and flush in one blocking task, awaiting it before progress
             // updates or cleanup commands can run. A hard exit during this write
             // is handled by archive recovery on the next run.
-            Self::write_page(&manga_path, &tmp, &filename, data, append).await?;
+            Self::write_page(&manga_path, &tmp, queue.rank, &url, data, append).await?;
         }
 
         self.download_repo

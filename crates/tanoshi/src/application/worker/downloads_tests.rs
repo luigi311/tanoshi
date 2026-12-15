@@ -282,7 +282,7 @@ impl Fixture {
             assert_eq!(zip.len(), pages);
             for rank in 0..pages {
                 let mut data = String::new();
-                zip.by_name(&format!("{rank:04}_{rank}.jpg"))
+                zip.by_index(rank)
                     .unwrap()
                     .read_to_string(&mut data)
                     .unwrap();
@@ -391,11 +391,13 @@ async fn archive_writes_keep_timers_responsive() {
     let fixture = Fixture::new().await;
     let tmp = fixture.archive_path(1, true);
     let data = Bytes::from(vec![0x5a; 32 * 1024 * 1024]);
-    for (filename, append) in [("0000_0.jpg", false), ("0001_1.jpg", true)] {
+    let url = Url::parse("https://example.test/0.jpg").unwrap();
+    for (rank, append) in [(0, false), (1, true)] {
         assert_timers_run_during(Worker::write_page(
             tmp.parent().unwrap(),
             &tmp,
-            filename,
+            rank,
+            &url,
             data.clone(),
             append,
         ))
@@ -421,7 +423,8 @@ async fn archive_validation_keeps_timers_responsive() {
     Worker::write_page(
         tmp.parent().unwrap(),
         &tmp,
-        "0000_0.jpg",
+        0,
+        &Url::parse("https://example.test/0.jpg").unwrap(),
         Bytes::from(vec![0x5a; 32 * 1024 * 1024]),
         false,
     )
@@ -942,10 +945,7 @@ async fn stale_cleanup_keeps_the_requeued_chapters_image_request() {
     );
     let mut zip = ZipArchive::new(File::open(fixture.archive_path(1, true)).unwrap()).unwrap();
     let mut data = String::new();
-    zip.by_name("0000_requeued.jpg")
-        .unwrap()
-        .read_to_string(&mut data)
-        .unwrap();
+    zip.by_index(0).unwrap().read_to_string(&mut data).unwrap();
     assert_eq!(data, "https://example.test/1/requeued.jpg");
     assert_eq!(
         fixture.repo.get_download_queue(&[1]).await.unwrap()[0].downloaded,
@@ -1033,7 +1033,7 @@ async fn queue_additions_preserve_other_chapters_archive_validation() {
             assert_eq!(archive.len(), 2);
             let mut page = String::new();
             archive
-                .by_name("0000_0.jpg")
+                .by_index(0)
                 .unwrap()
                 .read_to_string(&mut page)
                 .unwrap();
@@ -1103,7 +1103,7 @@ async fn requeue_before_cleanup_discards_pages_with_old_urls() {
     assert_eq!(zip.len(), pages.len());
     for (rank, page) in pages.iter().enumerate() {
         let mut data = String::new();
-        zip.by_name(&format!("{rank:04}_new-{rank}.jpg"))
+        zip.by_index(rank)
             .unwrap()
             .read_to_string(&mut data)
             .unwrap();
@@ -1571,4 +1571,61 @@ async fn a_replacement_survives_when_the_old_path_is_the_same_file() {
     while worker.download().await.unwrap() {}
 
     assert_eq!(readable_pages(&fixture).await, pages);
+}
+
+#[test]
+fn page_names_identify_the_image() {
+    let url = |url| Url::parse(url).unwrap();
+    let name = page_name(1, &url("https://example.test/a.jpg"), b"page");
+    assert!(
+        name.starts_with("0001_") && name.ends_with(".jpg"),
+        "{name}"
+    );
+    assert_eq!(name.len(), "0001_0123456789abcdef.jpg".len());
+    // The address it came from doesn't matter, but the image does.
+    let moved = url("https://cdn.example.test/b.jpg?token=1");
+    assert_eq!(page_name(1, &moved, b"page"), name);
+    assert_ne!(page_name(1, &moved, b"other"), name);
+    assert!(!page_name(1, &url("https://example.test/a"), b"page").contains('.'));
+}
+
+#[tokio::test]
+async fn downloading_again_renames_only_the_pages_that_changed() {
+    let (fixture, _) = downloaded_chapter("1 - Chapter [1].cbz").await;
+    let pages = ["same", "changed"].map(|name| format!("https://example.test/{name}.jpg"));
+    let mut versions = vec![];
+    for version in ["bad", "good"] {
+        let handler: ImageHandler = Arc::new(move |url| {
+            Ok(Bytes::from(if url.contains("changed") {
+                version
+            } else {
+                "same"
+            }))
+        });
+        let (mut worker, _) = fixture
+            .worker_with_pages(Some(handler.clone()), pages.to_vec())
+            .await;
+        queue_first_chapter(&mut worker).await.unwrap();
+        // Restart after the first page was saved but not recorded.
+        assert!(worker.download().await.unwrap());
+        fixture
+            .repo
+            .reset_chapter_download_progress(1)
+            .await
+            .unwrap();
+        drop(worker);
+        let (mut worker, _) = fixture.worker(Some(handler)).await;
+        while worker.download().await.unwrap() {}
+        assert_eq!(readable_pages(&fixture).await, ["same", version]);
+        // The reader's address for a page is made of these paths.
+        let path = fixture.repo.get_chapter_downloaded_path(1).await.unwrap();
+        versions.push(
+            crate::infrastructure::local::get_pages_from_archive(Path::new(&path.unwrap()))
+                .unwrap(),
+        );
+    }
+    let [bad, good] = versions.try_into().unwrap();
+    assert_eq!(good.len(), 2);
+    assert_eq!(bad[0], good[0]);
+    assert_ne!(bad[1], good[1]);
 }

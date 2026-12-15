@@ -60,6 +60,7 @@ tower-http = { version = "0.7", features = [
     "compression-gzip",
     "compression-zstd",
 ], optional = true }
+sha2 = { version = "0.11", default-features = false }
 rand = { version = "0.10", default-features = false, features = ["thread_rng"] }
 log = { version = "0.4" }
 env_logger = { version = "0.11", default-features = false }
