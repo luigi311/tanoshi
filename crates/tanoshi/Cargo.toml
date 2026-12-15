@@ -18,6 +18,12 @@ path = "bin/tanoshi.rs"
 test = false
 bench = false
 
+# The plugin that tests/source_update.rs installs.
+[[example]]
+name = "test_source"
+path = "tests/fixtures/test_source.rs"
+crate-type = ["cdylib"]
+
 [features]
 default = ["embed", "server"]
 embed = ["rust-embed"]
