@@ -181,6 +181,22 @@ impl DownloadRepository for DownloadRepositoryImpl {
         Ok(downloaded_path)
     }
 
+    async fn is_archive_shared(
+        &self,
+        chapter_id: i64,
+        path: &str,
+    ) -> Result<bool, DownloadRepositoryError> {
+        let shared = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM chapter WHERE downloaded_path = ? AND id <> ?)",
+        )
+        .bind(path)
+        .bind(chapter_id)
+        .fetch_one(self.pool.read())
+        .await?;
+
+        Ok(shared)
+    }
+
     async fn update_chapter_downloaded_path(
         &self,
         chapter_id: i64,

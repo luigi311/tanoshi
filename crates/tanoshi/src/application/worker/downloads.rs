@@ -47,10 +47,26 @@ type DownloadReceiver = UnboundedReceiver<Command>;
 const MAX_RETRIES: usize = 3;
 const RETRY_DELAY_SECS: u64 = 3;
 const QUEUE_RETRY_DELAY: Duration = Duration::from_secs(30);
+/// In bytes, the limit on most filesystems.
+const MAX_FILENAME_LEN: usize = 255;
 
 /// Strip characters that are invalid in file names on common filesystems.
 fn sanitize_filename(name: &str) -> String {
     name.replace(&['\\', '/', ':', '*', '?', '\"', '<', '>', '|'][..], "")
+}
+
+/// The archive's file name, or the name used until it is complete. The chapter
+/// ID keeps apart chapters with the same number and title, and those whose
+/// titles only differ in characters that were stripped.
+fn archive_name(chapter_title: &str, chapter_id: i64, temporary: bool) -> String {
+    let suffix = format!(
+        " [{chapter_id}]{}.cbz",
+        if temporary { ".temp" } else { "" }
+    );
+    // Shorten by the longest suffix, so both names are cut at the same place.
+    let mut end = MAX_FILENAME_LEN - format!(" [{chapter_id}].temp.cbz").len();
+    end = chapter_title.floor_char_boundary(end);
+    format!("{}{suffix}", &chapter_title[..end])
 }
 
 #[derive(Debug)]
@@ -145,7 +161,12 @@ where
         if !existing_path.is_empty() {
             // Remove the old archive file
             let old_archive = Path::new(&existing_path);
-            if async_fs::try_exists(old_archive).await.unwrap_or(false) {
+            if async_fs::try_exists(old_archive).await.unwrap_or(false)
+                && !self
+                    .download_repo
+                    .is_archive_shared(chapter.id, &existing_path)
+                    .await?
+            {
                 async_fs::remove_file(old_archive).await?;
             }
 
@@ -183,7 +204,7 @@ where
             .await?;
 
         // Remove any leftover temp file from a previous interrupted download
-        let temp_archive = manga_path.join(format!("{}.temp.cbz", chapter_title));
+        let temp_archive = manga_path.join(archive_name(&chapter_title, chapter.id, true));
         if async_fs::try_exists(&temp_archive).await.unwrap_or(false) {
             debug!("removing leftover temp archive {}", temp_archive.display());
             async_fs::remove_file(temp_archive).await?;
@@ -236,7 +257,11 @@ where
             .download_dir
             .join(&chapter.source_name)
             .join(&chapter.manga_title)
-            .join(format!("{}.temp.cbz", chapter.chapter_title));
+            .join(archive_name(
+                &chapter.chapter_title,
+                chapter.chapter_id,
+                true,
+            ));
         match async_fs::remove_file(tmp).await {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
@@ -477,8 +502,9 @@ where
             .download_dir
             .join(&queue.source_name)
             .join(&queue.manga_title);
-        let archive_path = manga_path.join(format!("{}.cbz", queue.chapter_title));
-        let tmp = manga_path.join(format!("{}.temp.cbz", queue.chapter_title));
+        let archive_path =
+            manga_path.join(archive_name(&queue.chapter_title, queue.chapter_id, false));
+        let tmp = manga_path.join(archive_name(&queue.chapter_title, queue.chapter_id, true));
 
         // A completed queue may have been interrupted before or after the rename.
         // Never use an older final archive to resume a partially downloaded chapter.

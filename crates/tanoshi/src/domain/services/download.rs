@@ -169,6 +169,10 @@ where
     ) -> Result<(), DownloadError> {
         for chapter_id in chapter_ids {
             if let Ok(downloaded_path) = self.repo.get_chapter_downloaded_path(chapter_id).await
+                && !self
+                    .repo
+                    .is_archive_shared(chapter_id, &downloaded_path)
+                    .await?
                 && let Err(e) = tokio::fs::remove_file(&downloaded_path).await
             {
                 error!("error removing downloaded file {}: {e}", downloaded_path);
