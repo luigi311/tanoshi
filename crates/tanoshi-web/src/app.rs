@@ -73,6 +73,7 @@ async fn fetch_server_status() -> Option<ServerStatus> {
         activated: status.activated,
         version: status.version,
         loggedin: status.loggedin,
+        is_admin: status.is_admin,
     })
 }
 

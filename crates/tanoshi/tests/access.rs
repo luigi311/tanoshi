@@ -20,7 +20,6 @@ const PUBLIC: &[&str] = &["login", "register", "serverStatus"];
 const ADMIN: &[&str] = &[
     "clearDownloadQueueRepro",
     "deleteUser",
-    "downloadChapters",
     "downloadQueue",
     "downloadQueueUpdates",
     "downloadStatus",

@@ -26,6 +26,7 @@ pub struct ServerStatus {
     pub activated: bool,
     pub version: String,
     pub loggedin: bool,
+    pub is_admin: bool,
 }
 
 impl Default for ServerStatus {
@@ -34,6 +35,7 @@ impl Default for ServerStatus {
             activated: false,
             version: "0.0.0".to_string(),
             loggedin: false,
+            is_admin: false,
         }
     }
 }

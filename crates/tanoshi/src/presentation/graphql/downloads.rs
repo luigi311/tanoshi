@@ -1,4 +1,8 @@
-use super::{chapter::Chapter, common::Cursor, guard::AdminGuard};
+use super::{
+    chapter::Chapter,
+    common::Cursor,
+    guard::{AdminGuard, UserGuard},
+};
 use crate::{
     domain::services::download::DownloadService,
     infrastructure::{config::Config, domain::repositories::download::DownloadRepositoryImpl},
@@ -261,6 +265,7 @@ impl DownloadMutationRoot {
         Ok(true)
     }
 
+    #[graphql(guard = "UserGuard")]
     async fn download_chapters(&self, ctx: &Context<'_>, ids: Vec<i64>) -> Result<i64> {
         let len = ids.len() as i64;
         ctx.data::<DownloadService<DownloadRepositoryImpl>>()?

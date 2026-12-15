@@ -462,6 +462,9 @@ type Status {
   activated: Boolean!
   version: String!
   loggedin: Boolean!
+
+  # Whether the signed in user is an admin.
+  isAdmin: Boolean!
 }
 
 type SubscriptionRoot {

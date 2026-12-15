@@ -139,3 +139,28 @@ async fn notification_keys_are_only_shown_to_their_owner() {
     assert_eq!(me["me"]["gotifyToken"], "mine");
     fixture.pool.close().await;
 }
+
+#[tokio::test]
+async fn server_status_tells_admins_from_other_users() {
+    let fixture = Fixture::new().await;
+    for (is_admin, expected) in [
+        (None, json!({ "loggedin": false, "isAdmin": false })),
+        (Some(false), json!({ "loggedin": true, "isAdmin": false })),
+        (Some(true), json!({ "loggedin": true, "isAdmin": true })),
+    ] {
+        let mut request = Request::new("{ serverStatus { loggedin isAdmin } }");
+        if let Some(is_admin) = is_admin {
+            request = request.data(Claims {
+                sub: 1,
+                username: "reader".into(),
+                is_admin,
+                exp: usize::MAX,
+            });
+        }
+        let response = fixture.schema.execute(request).await;
+        assert!(response.errors.is_empty(), "{:?}", response.errors);
+        let data = response.data.into_json().unwrap();
+        assert_eq!(data["serverStatus"], expected);
+    }
+    fixture.pool.close().await;
+}

@@ -11,6 +11,8 @@ struct Status {
     activated: bool,
     version: String,
     loggedin: bool,
+    /// Whether the signed in user is an admin.
+    is_admin: bool,
 }
 
 #[derive(Default)]
@@ -19,7 +21,7 @@ pub struct StatusRoot;
 #[Object(guard = "PublicGuard")]
 impl StatusRoot {
     async fn server_status(&self, ctx: &Context<'_>) -> Result<Status> {
-        let loggedin = ctx.data_opt::<Claims>().is_some();
+        let claims = ctx.data_opt::<Claims>();
 
         let activated = !ctx
             .data::<UserService<UserRepositoryImpl>>()?
@@ -31,7 +33,8 @@ impl StatusRoot {
         Ok(Status {
             activated,
             version,
-            loggedin,
+            loggedin: claims.is_some(),
+            is_admin: claims.is_some_and(|claims| claims.is_admin),
         })
     }
 }

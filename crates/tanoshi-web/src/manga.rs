@@ -9,6 +9,7 @@ use gloo_timers::future::TimeoutFuture;
 use wasm_bindgen::JsCast;
 use web_sys::{Element as WebElement, Event as WebEvent};
 
+use crate::app::AppState;
 use crate::common::{
     ChapterSettings, ChapterSettingsSheet, ChapterSort, Filter, Order, SelectCategoryModal,
     SelectTrackMangaModal, Sort, Spinner, icons, snackbar,
@@ -338,6 +339,7 @@ impl ChapterListListeners {
 
 #[component]
 fn MangaPage(lookup: MangaKey) -> Element {
+    let app = use_context::<AppState>();
     let scope = use_hook(current_scope_id);
     let mut chapter_settings = use_signal(ChapterSettings::default);
     let mut show_settings = use_signal(|| false);
@@ -920,13 +922,16 @@ fn MangaPage(lookup: MangaKey) -> Element {
                             },
                             icons::Solid { paths: icons::S_CLOUD_DOWNLOAD, class: "icon-sm" }
                         }
-                        button {
-                            id: "remove-download",
-                            style: "margin: auto",
-                            onclick: move |_| {
-                                edit.call(EditAction::RemoveDownload);
-                            },
-                            icons::Solid { paths: icons::S_TRASH, class: "icon-sm" }
+                        // Other users share the downloads, so only admins delete them.
+                        if app.server_status().is_some_and(|status| status.is_admin) {
+                            button {
+                                id: "remove-download",
+                                style: "margin: auto",
+                                onclick: move |_| {
+                                    edit.call(EditAction::RemoveDownload);
+                                },
+                                icons::Solid { paths: icons::S_TRASH, class: "icon-sm" }
+                            }
                         }
                     }
                 }

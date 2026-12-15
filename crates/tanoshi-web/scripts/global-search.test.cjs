@@ -30,7 +30,7 @@ test("global search bounds requests, shows completed sources, and cancels replac
       request.on("end", () => {
         const { operationName, variables } = JSON.parse(body);
         if (operationName === "FetchServerStatus") {
-          respond(response, { data: { serverStatus: { activated: true, loggedin: true, version: "test" } } });
+          respond(response, { data: { serverStatus: { activated: true, loggedin: true, isAdmin: true, version: "test" } } });
         } else if (operationName === "FetchSources") {
           respond(response, { data: { installedSources: sources } });
         } else if (operationName === "BrowseSource") {
