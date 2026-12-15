@@ -72,7 +72,7 @@ async fn run_server() -> Result<(), anyhow::Error> {
     let opts: Opts = Opts::parse();
     let config = Config::open(opts.config)?;
 
-    debug!("config: {config:?}");
+    debug!("config: {}", config.summary());
 
     let port = config.port;
     let app = bootstrap::bootstrap(config).await?;

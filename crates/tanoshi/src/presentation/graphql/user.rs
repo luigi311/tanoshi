@@ -10,7 +10,6 @@ use crate::{
 use async_graphql::{Context, InputObject, Object, Result};
 use tanoshi_tracker::{anilist, myanimelist};
 
-#[derive(Debug)]
 pub struct User {
     pub id: i64,
     pub username: String,
@@ -101,7 +100,9 @@ impl User {
 #[derive(InputObject)]
 struct ProfileInput {
     pub telegram_chat_id: Option<i64>,
+    #[graphql(secret)]
     pub pushover_user_key: Option<String>,
+    #[graphql(secret)]
     pub gotify_token: Option<String>,
 }
 

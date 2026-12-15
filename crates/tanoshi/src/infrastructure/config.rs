@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use directories::ProjectDirs;
 use rand::distr::Alphanumeric;
 use rand::{RngExt, rng};
@@ -16,13 +16,13 @@ const MIN_SECRET_LEN: usize = 16;
 /// Was in the example in `CONFIGURATION.md`.
 const EXAMPLE_SECRET: &str = "replace-with-your-own-random-secret";
 
-#[derive(Deserialize, Serialize, Debug, Clone)]
+#[derive(Deserialize, Serialize, Clone)]
 pub struct TelegramConfig {
     pub name: String,
     pub token: String,
 }
 
-#[derive(Deserialize, Serialize, Debug, Clone)]
+#[derive(Deserialize, Serialize, Clone)]
 pub struct PushoverConfig {
     pub application_key: String,
 }
@@ -32,13 +32,13 @@ pub struct GotifyConfig {
     pub base_url: String,
 }
 
-#[derive(Deserialize, Serialize, Debug, Clone)]
+#[derive(Deserialize, Serialize, Clone)]
 pub struct MyAnimeListConfig {
     pub client_id: String,
     pub client_secret: String,
 }
 
-#[derive(Deserialize, Serialize, Debug, Clone)]
+#[derive(Deserialize, Serialize, Clone)]
 pub struct AniListConfig {
     pub client_id: String,
     pub client_secret: String,
@@ -77,7 +77,9 @@ impl Default for ExtensionConfig {
     }
 }
 
-#[derive(Deserialize, Serialize, Debug, Clone)]
+/// Has no `Debug`, like every type with a secret, so that it can't end up in a
+/// log. [`Config::summary`] is for that.
+#[derive(Deserialize, Serialize, Clone)]
 pub struct Config {
     #[serde(skip)]
     path: PathBuf,
@@ -296,11 +298,44 @@ impl Config {
         Ok(config)
     }
 
+    /// The settings that help to find a problem, without any secret.
+    pub fn summary(&self) -> String {
+        let integrations = [
+            ("telegram", self.telegram.is_some()),
+            ("pushover", self.pushover.is_some()),
+            ("gotify", self.gotify.is_some()),
+            ("myanimelist", self.myanimelist.is_some()),
+            ("anilist", self.anilist.is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(name, is_set)| is_set.then_some(name))
+        .collect::<Vec<_>>();
+
+        format!(
+            "port={} database_path={:?} plugin_path={:?} local_path={:?} download_path={:?} \
+             cache_path={:?} update_interval={} max_concurrent_update_sources={} \
+             auto_download_chapters={} enable_playground={} extension={:?} integrations={:?}",
+            self.port,
+            self.database_path,
+            self.plugin_path,
+            self.local_path,
+            self.download_path,
+            self.cache_path,
+            self.update_interval,
+            self.max_concurrent_update_sources,
+            self.auto_download_chapters,
+            self.enable_playground,
+            self.extension,
+            integrations,
+        )
+    }
+
     /// The secret is empty if there is none.
     fn parse(contents: &str) -> Result<Self> {
         // Windows editors may add a mark that would become part of the first key.
         let contents = contents.trim_start_matches('\u{feff}');
-        let config: Self = serde_yaml2::from_str(contents)?;
+        let config: Self = serde_yaml2::from_str(contents)
+            .map_err(|error| anyhow!(without_value(&error.to_string(), contents)))?;
         if !config.secret.is_empty() {
             ensure!(
                 config.secret.chars().count() >= MIN_SECRET_LEN,
@@ -355,6 +390,30 @@ impl Config {
     }
 }
 
+/// A parser error without the misplaced value, which can be a token.
+fn without_value(error: &str, contents: &str) -> String {
+    let Some(value) = error
+        .strip_prefix("Error while parsing scalar ")
+        .and_then(|error| error.strip_suffix(" into number"))
+    else {
+        return error
+            .split(", got: ")
+            .next()
+            .unwrap_or_default()
+            .to_string();
+    };
+    // This error has no position, so look for the value.
+    let line = contents.lines().position(|line| {
+        let found = line.split_once(": ").map(|(_, value)| value);
+        let found = found.and_then(|value| value.split(" #").next());
+        found.is_some_and(|found| found.trim().trim_matches(['"', '\'']) == value)
+    });
+    match line {
+        Some(line) => format!("Expected a number at Line: {}", line + 1),
+        None => "Expected a number".to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,6 +455,10 @@ cache_path: /data/cache";
 
     fn open(dir: &Dir) -> Result<Config> {
         Config::open(Some(dir.path()))
+    }
+
+    fn open_error(dir: &Dir) -> String {
+        format!("{:#}", open(dir).err().unwrap())
     }
 
     #[test]
@@ -457,7 +520,7 @@ cache_path: /data/cache";
             let dir = Dir::new();
             let settings = format!("{SETTINGS}\nsecret:{secret}\n");
             fs::write(dir.path(), &settings).unwrap();
-            let error = format!("{:#}", open(&dir).unwrap_err());
+            let error = open_error(&dir);
             assert!(error.contains("at least 16 characters"), "{error}");
             assert!(error.contains("config.yml"), "{error}");
             assert_eq!(fs::read_to_string(dir.path()).unwrap(), settings);
@@ -470,7 +533,7 @@ cache_path: /data/cache";
         }
         let example = format!("{SETTINGS}\nsecret: {EXAMPLE_SECRET}\n");
         fs::write(dir.path(), example).unwrap();
-        let error = format!("{:#}", open(&dir).unwrap_err());
+        let error = open_error(&dir);
         assert!(error.contains("documentation"), "{error}");
     }
 
@@ -484,7 +547,7 @@ cache_path: /data/cache";
         ] {
             let dir = Dir::new();
             fs::write(dir.path(), contents).unwrap();
-            let error = format!("{:#}", open(&dir).unwrap_err());
+            let error = open_error(&dir);
             assert!(error.contains("config.yml"), "{error}");
             assert_eq!(fs::read(dir.path()).unwrap(), contents);
             assert_eq!(dir.files(), 1);
@@ -492,13 +555,47 @@ cache_path: /data/cache";
 
         let dir = Dir::new();
         fs::create_dir(dir.path()).unwrap();
-        open(&dir).unwrap_err();
+        open_error(&dir);
         assert!(dir.path().is_dir());
         assert_eq!(dir.files(), 1);
 
         let missing = dir.0.join("missing/config.yml");
-        let error = format!("{:#}", Config::open(Some(&missing)).unwrap_err());
+        let error = format!("{:#}", Config::open(Some(&missing)).err().unwrap());
         assert!(error.contains("can't write"), "{error}");
         assert!(!missing.exists());
+    }
+
+    #[test]
+    fn errors_show_no_secrets() {
+        for mistake in [
+            "telegram: marker",
+            "telegram:\n  name: bot\n  token:marker",
+            "telegram:\n  - marker",
+            "gotify: \"marker, got: marker\"",
+            "anilist:\n  client_id: 1\n  client_secret: [marker]",
+            "secret: marker marker marker\nsecret: marker marker marker",
+        ] {
+            let dir = Dir::new();
+            fs::write(dir.path(), format!("{SETTINGS}\n{mistake}\n")).unwrap();
+            let error = open_error(&dir);
+            assert!(!error.contains("marker"), "{error}");
+            assert!(
+                error.contains("Line: ") || error.contains("`secret`"),
+                "{error}"
+            );
+        }
+
+        // The parser gives no position for numbers.
+        for (settings, expected) in [
+            ("base_url: a\nport: marker # marker\n", "Line: 2"),
+            ("extension:\n  image_timeout_secs: \"marker\"\n", "Line: 2"),
+            ("{ port: marker, base_url: a }", "Expected a number"),
+        ] {
+            let dir = Dir::new();
+            fs::write(dir.path(), settings).unwrap();
+            let error = open_error(&dir);
+            assert!(!error.contains("marker"), "{error}");
+            assert!(error.contains(expected), "{error}");
+        }
     }
 }

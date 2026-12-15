@@ -1,4 +1,4 @@
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Token {
     pub token_type: String,
     pub access_token: String,
@@ -6,7 +6,7 @@ pub struct Token {
     pub expires_in: i64,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TrackingOauthSession {
     pub id: i64,
     pub user_id: i64,

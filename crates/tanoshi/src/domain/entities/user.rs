@@ -1,6 +1,6 @@
 use chrono::NaiveDateTime;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct User {
     pub id: i64,
     pub username: String,

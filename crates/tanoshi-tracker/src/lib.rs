@@ -42,14 +42,13 @@ pub enum Error {
     Other(#[from] anyhow::Error),
 }
 
-#[derive(Debug)]
 pub struct Session {
     pub authorize_url: String,
     pub csrf_state: CsrfToken,
     pub pkce_code_verifier: Option<PkceCodeVerifier>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Clone, Deserialize)]
 pub struct Token {
     pub token_type: String,
     pub expires_in: i64,

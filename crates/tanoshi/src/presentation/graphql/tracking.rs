@@ -96,10 +96,10 @@ impl TrackingRoot {
     async fn myanimelist_login_end(
         &self,
         ctx: &Context<'_>,
-        code: String,
-        state: String,
-        csrf_state: String,
-        pkce_code_verifier: String,
+        #[graphql(secret)] code: String,
+        #[graphql(secret)] state: String,
+        #[graphql(secret)] csrf_state: String,
+        #[graphql(secret)] pkce_code_verifier: String,
     ) -> Result<String> {
         let claim = ctx
             .data::<Claims>()
@@ -133,7 +133,11 @@ impl TrackingRoot {
         })
     }
 
-    async fn anilist_login_end(&self, ctx: &Context<'_>, code: String) -> Result<String> {
+    async fn anilist_login_end(
+        &self,
+        ctx: &Context<'_>,
+        #[graphql(secret)] code: String,
+    ) -> Result<String> {
         let claim = ctx
             .data::<Claims>()
             .map_err(|_| "token not exists, please login")?;

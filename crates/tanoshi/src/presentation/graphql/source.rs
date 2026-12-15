@@ -170,7 +170,8 @@ impl SourceMutationRoot {
         &self,
         ctx: &Context<'_>,
         source_id: i64,
-        preferences: InputList,
+        // May hold the login of a source.
+        #[graphql(secret)] preferences: InputList,
     ) -> Result<i64> {
         ctx.data::<ExtensionManager>()?
             .set_preferences(source_id, preferences.0)

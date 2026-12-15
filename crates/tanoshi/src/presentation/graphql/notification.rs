@@ -24,7 +24,7 @@ impl NotificationRoot {
     async fn test_pushover(
         &self,
         ctx: &Context<'_>,
-        #[graphql(desc = "pushover user key")] user_key: String,
+        #[graphql(desc = "pushover user key", secret)] user_key: String,
     ) -> Result<bool> {
         ctx.data::<Notification<UserRepositoryImpl>>()?
             .send_message_to_pushover(&user_key, None, "Test Notification")
@@ -36,7 +36,7 @@ impl NotificationRoot {
     async fn test_gotify(
         &self,
         ctx: &Context<'_>,
-        #[graphql(desc = "gotify app token")] token: String,
+        #[graphql(desc = "gotify app token", secret)] token: String,
     ) -> Result<bool> {
         ctx.data::<Notification<UserRepositoryImpl>>()?
             .send_message_to_gotify(&token, None, "Test Notification")

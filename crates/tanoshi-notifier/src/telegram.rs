@@ -4,7 +4,7 @@ use teloxide::{adaptors::DefaultParseMode, prelude::*, utils::command::BotComman
 
 use crate::Notifier;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Telegram(DefaultParseMode<Bot>);
 
 impl Telegram {
