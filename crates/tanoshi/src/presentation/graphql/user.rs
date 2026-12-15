@@ -148,6 +148,7 @@ impl UserRoot {
         Ok(token)
     }
 
+    /// Leaves out notification keys, which only their owner gets from `me`.
     #[graphql(guard = "AdminGuard")]
     async fn users(&self, ctx: &Context<'_>) -> Result<Vec<User>> {
         let users = ctx
@@ -155,7 +156,15 @@ impl UserRoot {
             .fetch_all_users()
             .await?;
 
-        Ok(users.into_iter().map(Into::into).collect())
+        Ok(users
+            .into_iter()
+            .map(|user| User {
+                telegram_chat_id: None,
+                pushover_user_key: None,
+                gotify_token: None,
+                ..user.into()
+            })
+            .collect())
     }
 
     async fn me(&self, ctx: &Context<'_>) -> Result<User> {

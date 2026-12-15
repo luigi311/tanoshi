@@ -143,7 +143,9 @@ async fn repository_writers_wait_without_consuming_reader_capacity() {
             // Mutations returning rows and a multi-statement transaction are writes too.
             let category = library.create_category(1, "Before rename").await?;
             let category_id = category.id.expect("created categories have an ID");
-            library.rename_category(category_id, "After rename").await?;
+            library
+                .rename_category(1, category_id, "After rename")
+                .await?;
             library
                 .insert_manga_to_library(1, 1, &[category_id])
                 .await?;

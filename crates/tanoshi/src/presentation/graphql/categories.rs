@@ -74,13 +74,13 @@ impl CategoryRoot {
     }
 
     async fn get_category(&self, ctx: &Context<'_>, id: Option<i64>) -> Result<Category> {
-        let _ = ctx
+        let claims = ctx
             .data::<Claims>()
             .map_err(|_| "token not exists, please login")?;
 
         let category = ctx
             .data::<LibraryService<LibraryRepositoryImpl>>()?
-            .get_category_by_id(id)
+            .get_category_by_id(claims.sub, id)
             .await?
             .into();
 
@@ -117,13 +117,13 @@ impl CategoryMutationRoot {
         #[graphql(desc = "category id")] id: i64,
         #[graphql(desc = "category name")] name: String,
     ) -> Result<Category> {
-        let _ = ctx
+        let claims = ctx
             .data::<Claims>()
             .map_err(|_| "token not exists, please login")?;
 
         let category = ctx
             .data::<LibraryService<LibraryRepositoryImpl>>()?
-            .rename_category(id, &name)
+            .rename_category(claims.sub, id, &name)
             .await?
             .into();
 
@@ -135,12 +135,12 @@ impl CategoryMutationRoot {
         ctx: &Context<'_>,
         #[graphql(desc = "category id")] id: i64,
     ) -> Result<u64> {
-        let _ = ctx
+        let claims = ctx
             .data::<Claims>()
             .map_err(|_| "token not exists, please login")?;
 
         ctx.data::<LibraryService<LibraryRepositoryImpl>>()?
-            .delete_category(id)
+            .delete_category(claims.sub, id)
             .await?;
 
         Ok(1)

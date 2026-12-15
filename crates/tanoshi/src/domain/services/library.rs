@@ -14,12 +14,15 @@ pub enum LibraryError {
     RepositoryError(LibraryRepositoryError),
     #[error("the selected manga has no chapters, so nothing was changed")]
     EmptyDestination,
+    #[error("category not found")]
+    CategoryNotFound,
 }
 
 impl From<LibraryRepositoryError> for LibraryError {
     fn from(error: LibraryRepositoryError) -> Self {
         match error {
             LibraryRepositoryError::EmptyDestination => Self::EmptyDestination,
+            LibraryRepositoryError::CategoryNotFound => Self::CategoryNotFound,
             error => Self::RepositoryError(error),
         }
     }
@@ -63,9 +66,13 @@ where
         Ok(categories)
     }
 
-    pub async fn get_category_by_id(&self, id: Option<i64>) -> Result<Category, LibraryError> {
+    pub async fn get_category_by_id(
+        &self,
+        user_id: i64,
+        id: Option<i64>,
+    ) -> Result<Category, LibraryError> {
         let category = if let Some(id) = id {
-            self.repo.get_category_by_id(id).await?
+            self.repo.get_category_by_id(user_id, id).await?
         } else {
             Category {
                 id: None,
@@ -86,14 +93,19 @@ where
         Ok(category)
     }
 
-    pub async fn rename_category(&self, id: i64, name: &str) -> Result<Category, LibraryError> {
-        let category = self.repo.rename_category(id, name).await?;
+    pub async fn rename_category(
+        &self,
+        user_id: i64,
+        id: i64,
+        name: &str,
+    ) -> Result<Category, LibraryError> {
+        let category = self.repo.rename_category(user_id, id, name).await?;
 
         Ok(category)
     }
 
-    pub async fn delete_category(&self, id: i64) -> Result<(), LibraryError> {
-        self.repo.delete_category(id).await?;
+    pub async fn delete_category(&self, user_id: i64, id: i64) -> Result<(), LibraryError> {
+        self.repo.delete_category(user_id, id).await?;
 
         Ok(())
     }

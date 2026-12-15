@@ -55,18 +55,24 @@ impl LibraryRepository for LibraryRepositoryImpl {
         Ok(categories)
     }
 
-    async fn get_category_by_id(&self, id: i64) -> Result<Category, LibraryRepositoryError> {
+    async fn get_category_by_id(
+        &self,
+        user_id: i64,
+        id: i64,
+    ) -> Result<Category, LibraryRepositoryError> {
         let row = sqlx::query(
             r#"
         SELECT
             id,
             name
         FROM user_category
-        WHERE id = ?"#,
+        WHERE id = ? AND user_id = ?"#,
         )
         .bind(id)
-        .fetch_one(self.pool.read())
-        .await?;
+        .bind(user_id)
+        .fetch_optional(self.pool.read())
+        .await?
+        .ok_or(LibraryRepositoryError::CategoryNotFound)?;
 
         Ok(Category {
             id: row.get(0),
@@ -95,14 +101,19 @@ impl LibraryRepository for LibraryRepositoryImpl {
 
     async fn rename_category(
         &self,
+        user_id: i64,
         id: i64,
         name: &str,
     ) -> Result<Category, LibraryRepositoryError> {
-        let row = sqlx::query("UPDATE user_category SET name = ? WHERE id = ? RETURNING id, name")
-            .bind(name)
-            .bind(id)
-            .fetch_one(self.pool.write())
-            .await?;
+        let row = sqlx::query(
+            "UPDATE user_category SET name = ? WHERE id = ? AND user_id = ? RETURNING id, name",
+        )
+        .bind(name)
+        .bind(id)
+        .bind(user_id)
+        .fetch_optional(self.pool.write())
+        .await?
+        .ok_or(LibraryRepositoryError::CategoryNotFound)?;
 
         Ok(Category {
             id: row.get(0),
@@ -110,11 +121,16 @@ impl LibraryRepository for LibraryRepositoryImpl {
         })
     }
 
-    async fn delete_category(&self, id: i64) -> Result<(), LibraryRepositoryError> {
-        sqlx::query("DELETE FROM user_category WHERE id = ?")
+    async fn delete_category(&self, user_id: i64, id: i64) -> Result<(), LibraryRepositoryError> {
+        let deleted = sqlx::query("DELETE FROM user_category WHERE id = ? AND user_id = ?")
             .bind(id)
+            .bind(user_id)
             .execute(self.pool.write())
-            .await?;
+            .await?
+            .rows_affected();
+        if deleted == 0 {
+            return Err(LibraryRepositoryError::CategoryNotFound);
+        }
 
         Ok(())
     }
@@ -410,17 +426,20 @@ impl LibraryRepository for LibraryRepositoryImpl {
             .await
             .map(|res| res.last_insert_rowid())?;
 
-        if !category_ids.is_empty() {
-            let query_str = format!(
-                "INSERT INTO library_category(library_id, category_id) VALUES {}",
-                vec!["(?,?)".to_string(); category_ids.len()].join(",")
-            );
-
-            let mut query = sqlx::query(AssertSqlSafe(query_str));
-            for category_id in category_ids {
-                query = query.bind(library_id).bind(category_id);
+        for category_id in category_ids {
+            let added = sqlx::query(
+                "INSERT INTO library_category(library_id, category_id)
+                SELECT ?, id FROM user_category WHERE id = ? AND user_id = ?",
+            )
+            .bind(library_id)
+            .bind(category_id)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if added == 0 {
+                return Err(LibraryRepositoryError::CategoryNotFound);
             }
-            query.execute(&mut *tx).await?;
         }
 
         tx.commit().await?;

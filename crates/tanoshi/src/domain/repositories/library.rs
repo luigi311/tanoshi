@@ -17,6 +17,8 @@ pub enum LibraryRepositoryError {
     DbError(#[from] sqlx::Error),
     #[error("the destination manga has no chapters")]
     EmptyDestination,
+    #[error("category not found")]
+    CategoryNotFound,
 }
 
 #[async_trait]
@@ -26,7 +28,11 @@ pub trait LibraryRepository: Clone + Send + Sync {
         user_id: i64,
     ) -> Result<Vec<Category>, LibraryRepositoryError>;
 
-    async fn get_category_by_id(&self, id: i64) -> Result<Category, LibraryRepositoryError>;
+    async fn get_category_by_id(
+        &self,
+        user_id: i64,
+        id: i64,
+    ) -> Result<Category, LibraryRepositoryError>;
 
     async fn create_category(
         &self,
@@ -36,11 +42,12 @@ pub trait LibraryRepository: Clone + Send + Sync {
 
     async fn rename_category(
         &self,
+        user_id: i64,
         id: i64,
         name: &str,
     ) -> Result<Category, LibraryRepositoryError>;
 
-    async fn delete_category(&self, id: i64) -> Result<(), LibraryRepositoryError>;
+    async fn delete_category(&self, user_id: i64, id: i64) -> Result<(), LibraryRepositoryError>;
 
     async fn get_category_count(
         &self,
@@ -85,6 +92,7 @@ pub trait LibraryRepository: Clone + Send + Sync {
         paths: &[String],
     ) -> Result<HashSet<String>, LibraryRepositoryError>;
 
+    /// Changes nothing if a category isn't the user's.
     async fn insert_manga_to_library(
         &self,
         user_id: i64,
