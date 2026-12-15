@@ -11,7 +11,7 @@ use wasm_bindgen::{JsCast, prelude::*};
 use wasm_bindgen_futures::JsFuture;
 
 use crate::{
-    common::{Cover, DownloadQueue, DownloadQueueUpdate, Input},
+    common::{Cover, DownloadQueue, DownloadQueueUpdate, Input, LibrarySettings},
     utils::{graphql_ws_host, local_storage, parse_date, with_graphql_host},
 };
 
@@ -230,6 +230,13 @@ pub fn prefetch_initial_route() {
         return;
     };
     match loc.pathname().unwrap_or_default().as_str() {
+        // Opening the default category checks that it still exists.
+        "/" if LibrarySettings::load()
+            .default_category
+            .is_some_and(|category| category.id.is_some()) =>
+        {
+            prefetch_graphql::<FetchCategories>(fetch_categories::Variables {});
+        }
         "/library" => {
             prefetch_graphql::<FetchCategories>(fetch_categories::Variables {});
             let var = browse_favorites::Variables { category_id: None };

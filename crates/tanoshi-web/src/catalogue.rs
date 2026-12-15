@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use wasm_bindgen::JsCast;
 use web_sys::Element as WebElement;
 
+use crate::account;
 use crate::common::{Cover, Input, InputListSheet, Spinner, build_cover_nodes, icons, snackbar};
 use crate::fast_dom;
 use crate::migration;
@@ -18,6 +19,9 @@ pub const STORAGE_KEY: &str = "catalogue";
 /// the same page of results.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 struct CatalogueState {
+    /// Whose favorites the covers show. The catalogue is not kept for anyone
+    /// else.
+    user_id: Option<i64>,
     source_id: i64,
     source_name: String,
     keyword: Option<String>,
@@ -36,6 +40,7 @@ struct CatalogueState {
 impl Default for CatalogueState {
     fn default() -> Self {
         Self {
+            user_id: account::user_id(),
             source_id: 0,
             source_name: "Catalogue".to_string(),
             keyword: None,
@@ -50,6 +55,19 @@ impl Default for CatalogueState {
 }
 
 impl CatalogueState {
+    fn load() -> Self {
+        load_json::<Self>(STORAGE_KEY)
+            .filter(|state| account::is_current(state.user_id))
+            .unwrap_or_default()
+    }
+
+    /// Does nothing if the account changed while the page was open.
+    fn save(&self) {
+        if account::is_current(self.user_id) {
+            save_json(STORAGE_KEY, self);
+        }
+    }
+
     fn url(&self) -> String {
         let query = CatalogueQuery(self.keyword.clone());
         let route = if self.latest {
@@ -161,17 +179,11 @@ struct CatalogueGridState {
 
 #[component]
 fn CataloguePage(source_id: i64, latest: bool, query: Option<String>) -> Element {
-    let mut migration_state = use_signal(|| {
-        let ms = migration::get().filter(|s| s.to_source_id == source_id);
-        if ms.is_some() {
-            migration::clear();
-        }
-        ms
-    });
+    let mut migration_state = use_signal(|| migration::take(source_id));
     // Plain CopyValue holds the cover list and filter draft without cloning
     // hundreds of covers on every signal update.
     let mut state = use_hook(|| {
-        let mut st = load_json::<CatalogueState>(STORAGE_KEY).unwrap_or_default();
+        let mut st = CatalogueState::load();
         if st.source_id != source_id || migration_state.peek().is_some() {
             st = CatalogueState {
                 filters: if st.source_id == source_id {
@@ -214,7 +226,7 @@ fn CataloguePage(source_id: i64, latest: bool, query: Option<String>) -> Element
         spawn(async move {
             TimeoutFuture::new(0).await;
             if dirty_save.try_write().is_ok_and(|mut d| std::mem::take(&mut *d)) {
-                save_json(STORAGE_KEY, &*state.peek());
+                state.peek().save();
             }
         });
     };
@@ -292,7 +304,7 @@ fn CataloguePage(source_id: i64, latest: bool, query: Option<String>) -> Element
 
     use_drop(move || {
         if dirty_save.replace(false) {
-            save_json(STORAGE_KEY, &*state.peek());
+            state.peek().save();
         }
     });
 
@@ -319,7 +331,6 @@ fn CataloguePage(source_id: i64, latest: bool, query: Option<String>) -> Element
                 result.read_chapters,
                 &result.replaced_trackers,
             ));
-            migration::clear();
             migration_state.set(None);
             navigator().push(Route::Manga {
                 manga_id: result.manga_id,
@@ -417,10 +428,7 @@ fn CataloguePage(source_id: i64, latest: bool, query: Option<String>) -> Element
                     button {
                         opacity: if migrate.pending() { "0.5" },
                         disabled: migrate.pending(),
-                        onclick: move |_| {
-                            migration::clear();
-                            migration_state.set(None);
-                        },
+                        onclick: move |_| migration_state.set(None),
                         "Cancel"
                     }
                 }

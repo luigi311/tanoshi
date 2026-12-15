@@ -15,7 +15,7 @@ use crate::utils::{
     SessionSaveError, is_tauri, load_session_json, local_storage, monotonic_now_ms, report,
     save_session_json, session_storage, use_window_listener,
 };
-use crate::{catalogue, query};
+use crate::{account, catalogue, query};
 
 const STORAGE_KEY: &str = "catalogue_list";
 const MAX_CONCURRENT_SOURCE_SEARCHES: usize = 4;
@@ -34,7 +34,11 @@ fn current_save_epoch() -> u64 {
 /// Persists `state` to `sessionStorage`. If the combined payload exceeds
 /// storage quota, drops the results taking the most space until the rest fits.
 /// Dropped sources are saved as unfinished, so a reload searches them again.
+/// Does nothing if the account changed while the page was open.
 fn save_search_state(state: &SearchState) {
+    if !account::is_current(state.user_id) {
+        return;
+    }
     if !matches!(
         save_session_json(STORAGE_KEY, state),
         Err(SessionSaveError::WriteFailed)
@@ -81,6 +85,9 @@ struct SourceManga {
 /// shows the same results, without tabs replacing each other's.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 struct SearchState {
+    /// Who searched. The results show their favorites, so they are not kept
+    /// for anyone else.
+    user_id: Option<i64>,
     /// The submitted search, which the results are for.
     keyword: String,
     is_search: bool,
@@ -89,6 +96,21 @@ struct SearchState {
     unfinished: BTreeSet<i64>,
     /// Sources whose search failed, which their Retry searches again.
     failed: BTreeSet<i64>,
+}
+
+impl SearchState {
+    fn new() -> Self {
+        Self {
+            user_id: account::user_id(),
+            ..Default::default()
+        }
+    }
+
+    fn load() -> Self {
+        load_session_json::<Self>(STORAGE_KEY)
+            .filter(|state| account::is_current(state.user_id))
+            .unwrap_or_else(Self::new)
+    }
 }
 
 /// Forgets the saved search and invalidates any pending teardown save.
@@ -128,7 +150,7 @@ pub fn CatalogueList() -> Element {
     // Plain CopyValue holds all source results; each source row has its own
     // version signal so finishing one source only updates that single row.
     let mut state = use_hook(|| {
-        let mut st = load_session_json::<SearchState>(STORAGE_KEY).unwrap_or_default();
+        let mut st = SearchState::load();
         for source in st.cover_list_map.values_mut() {
             Cover::dedup(&mut source.covers);
         }
@@ -435,7 +457,7 @@ pub fn CatalogueList() -> Element {
                             queued.set(None);
                             draft.set(String::new());
                             dirty_save.set(None);
-                            state.set(SearchState::default());
+                            state.set(SearchState::new());
                             is_search.set(false);
                             source_rows.set(Vec::new());
                             clear_saved();

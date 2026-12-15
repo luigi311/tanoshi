@@ -2,6 +2,7 @@ use dioxus::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{Notification, NotificationPermission};
 
+use crate::account;
 use crate::app::AppState;
 use crate::common::snackbar;
 use crate::query;
@@ -65,6 +66,7 @@ pub fn Profile() -> Element {
                 style: "max-width: 1024px; margin-left: auto; margin-right: auto;",
                 onclick: move |_| {
                     let _ = local_storage().delete("token");
+                    account::clear_page_data();
                     snackbar::clear();
                     // Signed out, which closes this account's recent updates
                     // subscription; the next sign in opens its own.

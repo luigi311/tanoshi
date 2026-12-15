@@ -3,6 +3,7 @@ use gloo_timers::future::TimeoutFuture;
 use wasm_bindgen::{JsCast, UnwrapThrowExt};
 
 use crate::{
+    account,
     common::{Bottombar, LibrarySettings, ServerStatus, Snackbar, snackbar},
     query,
     route::Route,
@@ -44,6 +45,8 @@ impl AppState {
     pub fn signed_in(mut self) {
         if let Some(mut status) = self.server_status() {
             status.loggedin = true;
+            // This may still be the previous account's status.
+            status.is_admin = false;
             self.last_status.set(Some(status.clone()));
             self.server_status.set(Some(Some(status)));
         }
@@ -114,6 +117,7 @@ pub fn AppShell() -> Element {
             local_storage().delete("token").unwrap_throw();
         }
         query::clear_prefetched();
+        account::clear_page_data();
         if !on_login {
             snackbar::clear();
             // Replaces the closed page, so going back does not return to it.
@@ -199,15 +203,25 @@ fn RecentUpdatesSubscription(token: String) -> Element {
     rsx! {}
 }
 
-/// `/` opens the default library category, or the category list.
+/// `/` opens the default library category, or the category list if none was
+/// picked or it is gone.
 #[component]
 pub fn Home() -> Element {
-    use_effect(|| {
+    use_future(|| async {
         let route = match LibrarySettings::load().default_category {
-            Some(category) => Route::library(category.id),
-            None => Route::LibraryList {},
+            Some(category) if category.id.is_none() || category_exists(category.id).await => {
+                Route::library(category.id)
+            }
+            _ => Route::LibraryList {},
         };
         navigator().replace(route);
     });
     rsx! {}
+}
+
+/// A failed check says nothing about the category, whose page reports errors.
+async fn category_exists(id: Option<i64>) -> bool {
+    query::fetch_categories()
+        .await
+        .map_or(true, |categories| categories.iter().any(|c| c.id == id))
 }
