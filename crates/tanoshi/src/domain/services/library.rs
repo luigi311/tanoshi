@@ -1,6 +1,6 @@
 use crate::domain::{
     entities::{
-        library::{Category, LibraryUpdate},
+        library::{Category, LibraryUpdate, MangaMigration},
         manga::Manga,
     },
     repositories::library::{LibraryRepository, LibraryRepositoryError},
@@ -141,12 +141,13 @@ where
         user_id: i64,
         from_manga_id: i64,
         to_manga_id: i64,
-    ) -> Result<(), LibraryError> {
-        self.repo
+    ) -> Result<MangaMigration, LibraryError> {
+        let migration = self
+            .repo
             .migrate_manga(user_id, from_manga_id, to_manga_id)
             .await?;
 
-        Ok(())
+        Ok(migration)
     }
 
     pub async fn get_library_recent_updates(

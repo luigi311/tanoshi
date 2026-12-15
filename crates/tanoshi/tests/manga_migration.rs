@@ -3,7 +3,10 @@
 use std::{fs, path::PathBuf};
 
 use tanoshi::{
-    domain::services::library::{LibraryError, LibraryService},
+    domain::{
+        entities::library::MangaMigration,
+        services::library::{LibraryError, LibraryService},
+    },
     infrastructure::{
         database::{Pool, establish_connection},
         domain::repositories::library::LibraryRepositoryImpl,
@@ -151,5 +154,46 @@ async fn categories_merge_when_the_destination_is_already_in_the_library() {
     assert_eq!(fixture.library().await, merged);
     fixture.service.migrate_manga(1, 1, 2).await.unwrap();
     assert_eq!(fixture.library().await, merged);
+    fixture.pool.close().await;
+}
+
+#[tokio::test]
+async fn the_result_counts_matches_and_replaced_trackers() {
+    // Chapter 1 matches by number and 3 by title; 4 has no match and 5 is
+    // unread. MyAnimeList has the same entry on both manga, AniList doesn't.
+    let fixture = Fixture::new(
+        "INSERT INTO chapter (id, source_id, manga_id, title, path, number, uploaded, date_added) VALUES
+             (3, 1, 1, 'Side story', '/old/3', 3, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+             (4, 1, 1, 'Only here', '/old/4', 4, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+             (5, 1, 1, 'Unread', '/old/5', 5, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+             (6, 2, 2, 'SIDE STORY', '/new/6', 30, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+         INSERT INTO user_history (user_id, chapter_id, last_page) VALUES (1, 3, 1), (1, 4, 1), (2, 5, 1);
+         INSERT INTO tracker_manga (user_id, manga_id, tracker, tracker_manga_id) VALUES
+             (1, 2, 'anilist', '88'), (1, 1, 'myanimelist', '9'), (1, 2, 'myanimelist', '9');",
+    )
+    .await;
+    let migration = fixture.service.migrate_manga(1, 1, 2).await.unwrap();
+    assert_eq!(
+        migration,
+        MangaMigration {
+            read_chapters: 3,
+            matched_chapters: 2,
+            replaced_trackers: vec!["anilist".into()],
+        }
+    );
+    // The count agrees with what was copied, and the destination's links stay.
+    let copied: Vec<i64> = sqlx::query_scalar(
+        "SELECT chapter_id FROM user_history WHERE user_id = 1 AND manga_id = 2 ORDER BY 1",
+    )
+    .fetch_all(fixture.pool.read())
+    .await
+    .unwrap();
+    assert_eq!(copied, [2, 6]);
+    let links: Vec<(i64, String)> =
+        sqlx::query_as("SELECT manga_id, tracker_manga_id FROM tracker_manga ORDER BY 2")
+            .fetch_all(fixture.pool.read())
+            .await
+            .unwrap();
+    assert_eq!(links, [(2, "88".to_string()), (2, "9".to_string())]);
     fixture.pool.close().await;
 }

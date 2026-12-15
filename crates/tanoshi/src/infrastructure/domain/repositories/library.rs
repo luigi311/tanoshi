@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use crate::{
     domain::{
         entities::{
-            library::{Category, LibraryUpdate},
+            library::{Category, LibraryUpdate, MangaMigration},
             manga::Manga,
             user::User,
         },
@@ -447,7 +447,7 @@ impl LibraryRepository for LibraryRepositoryImpl {
         user_id: i64,
         from_manga_id: i64,
         to_manga_id: i64,
-    ) -> Result<(), LibraryRepositoryError> {
+    ) -> Result<MangaMigration, LibraryRepositoryError> {
         let mut tx = self.pool.write().begin().await?;
 
         let has_chapters: bool = sqlx::query_scalar(
@@ -573,7 +573,44 @@ impl LibraryRepository for LibraryRepositoryImpl {
         .await?;
 
         // The old manga keeps its history, which may include chapters the
-        // destination doesn't have.
+        // destination doesn't have. Count those with a match by the same rules
+        // as the two copies above.
+        let (read_chapters, matched_chapters) = sqlx::query_as(
+            r#"
+        SELECT COUNT(*), COUNT(CASE WHEN EXISTS (
+            SELECT 1 FROM chapter tc
+            WHERE tc.manga_id = ?
+                AND (tc.number = fc.number OR tc.title = fc.title COLLATE NOCASE)
+        ) THEN 1 END)
+        FROM user_history uh
+            JOIN chapter fc
+                ON fc.id = uh.chapter_id
+                AND fc.manga_id = ?
+        WHERE uh.user_id = ?"#,
+        )
+        .bind(to_manga_id)
+        .bind(from_manga_id)
+        .bind(user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        let replaced_trackers = sqlx::query_scalar(
+            r#"
+        SELECT old.tracker
+        FROM tracker_manga old
+            JOIN tracker_manga destination
+                ON destination.user_id = old.user_id
+                AND destination.tracker = old.tracker
+                AND destination.manga_id = ?
+        WHERE old.user_id = ? AND old.manga_id = ?
+            AND old.tracker_manga_id <> destination.tracker_manga_id
+        ORDER BY old.tracker"#,
+        )
+        .bind(to_manga_id)
+        .bind(user_id)
+        .bind(from_manga_id)
+        .fetch_all(&mut *tx)
+        .await?;
 
         // Move trackers. OR IGNORE skips trackers already attached to the
         // destination; leftovers on the old manga are removed after.
@@ -594,7 +631,11 @@ impl LibraryRepository for LibraryRepositoryImpl {
 
         tx.commit().await?;
 
-        Ok(())
+        Ok(MangaMigration {
+            read_chapters,
+            matched_chapters,
+            replaced_trackers,
+        })
     }
 
     async fn get_first_library_updates(

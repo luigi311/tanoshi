@@ -31,3 +31,29 @@ pub fn get() -> Option<MigrationState> {
 pub fn clear() {
     let _ = local_storage().delete(MIGRATION_KEY);
 }
+
+/// The message shown after a migration. A tracker is only mentioned when the old
+/// manga's link was dropped for a different one.
+pub fn summary(matched: i64, read: i64, replaced_trackers: &[String]) -> String {
+    let mut message = "Migration complete.".to_string();
+    if read > 0 {
+        let chapters = if read == 1 { "chapter" } else { "chapters" };
+        message.push_str(&format!(" {matched} of {read} read {chapters} matched."));
+    }
+    if !replaced_trackers.is_empty() {
+        let names: Vec<_> = replaced_trackers
+            .iter()
+            .map(|tracker| match tracker.as_str() {
+                "anilist" => "AniList",
+                "myanimelist" => "MyAnimeList",
+                other => other,
+            })
+            .collect();
+        message.push_str(&format!(
+            " Kept this manga's own {} {}.",
+            names.join(" and "),
+            if names.len() == 1 { "link" } else { "links" }
+        ));
+    }
+    message
+}

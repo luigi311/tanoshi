@@ -31,7 +31,7 @@ use crate::{
 };
 use async_graphql::{Context, Object, Result};
 use async_graphql::{
-    Error, Subscription,
+    Error, SimpleObject, Subscription,
     connection::{Connection, Edge, EmptyFields, query},
 };
 use chrono::Utc;
@@ -39,6 +39,20 @@ use chrono::Utc;
 use flume::TrySendError;
 use futures::{Stream, StreamExt};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
+
+/// What carried over when a library entry moved to another manga.
+#[derive(Debug, SimpleObject)]
+pub struct MangaMigration {
+    /// Destination manga id.
+    pub manga_id: i64,
+    /// Chapters the user had progress on in the old manga.
+    pub read_chapters: i64,
+    /// How many of those the destination also has.
+    pub matched_chapters: i64,
+    /// Trackers linked to a different entry on each manga. The destination's
+    /// link was kept.
+    pub replaced_trackers: Vec<String>,
+}
 
 #[derive(Default)]
 pub struct LibraryRoot;
@@ -256,14 +270,14 @@ impl LibraryMutationRoot {
     /// categories and trackers to the manga at `to_path` on `to_source_id`, and
     /// copies read progress to matching chapters. The old manga leaves the
     /// library but keeps its reading history. Fails without changing anything
-    /// if the destination has no chapters. Returns the destination manga id.
+    /// if the destination has no chapters.
     async fn migrate_manga(
         &self,
         ctx: &Context<'_>,
         #[graphql(desc = "manga id to migrate from")] manga_id: i64,
         #[graphql(desc = "destination source id")] to_source_id: i64,
         #[graphql(desc = "destination manga path")] to_path: String,
-    ) -> Result<i64> {
+    ) -> Result<MangaMigration> {
         let claims = ctx
             .data::<Claims>()
             .map_err(|_| "token not exists, please login")?;
@@ -291,11 +305,17 @@ impl LibraryMutationRoot {
             )
             .await?;
 
-        ctx.data::<LibraryService<LibraryRepositoryImpl>>()?
+        let migration = ctx
+            .data::<LibraryService<LibraryRepositoryImpl>>()?
             .migrate_manga(claims.sub, manga_id, to_manga.id)
             .await?;
 
-        Ok(to_manga.id)
+        Ok(MangaMigration {
+            manga_id: to_manga.id,
+            read_chapters: migration.read_chapters,
+            matched_chapters: migration.matched_chapters,
+            replaced_trackers: migration.replaced_trackers,
+        })
     }
 
     async fn update_page_read_at(

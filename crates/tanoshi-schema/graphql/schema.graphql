@@ -4,6 +4,22 @@ schema {
   subscription: SubscriptionRoot
 }
 
+# What carried over when a library entry moved to another manga.
+type MangaMigration {
+  # Destination manga id.
+  mangaId: Int!
+
+  # Chapters the user had progress on in the old manga.
+  readChapters: Int!
+
+  # How many of those the destination also has.
+  matchedChapters: Int!
+
+  # Trackers linked to a different entry on each manga. The destination's
+  # link was kept.
+  replacedTrackers: [String!]!
+}
+
 type Category {
   id: Int
   name: String!
@@ -137,7 +153,7 @@ type MutationRoot {
   # categories and trackers to the manga at `to_path` on `to_source_id`, and
   # copies read progress to matching chapters. The old manga leaves the
   # library but keeps its reading history. Fails without changing anything
-  # if the destination has no chapters. Returns the destination manga id.
+  # if the destination has no chapters.
   migrateManga(
     # manga id to migrate from
     mangaId: Int!
@@ -147,7 +163,7 @@ type MutationRoot {
 
     # destination manga path
     toPath: String!
-  ): Int!
+  ): MangaMigration!
   updatePageReadAt(
     # chapter id
     chapterId: Int!

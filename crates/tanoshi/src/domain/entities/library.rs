@@ -25,3 +25,15 @@ pub struct LibraryUpdate {
     pub uploaded: NaiveDateTime,
     pub source_id: i64,
 }
+
+/// What carried over when a library entry moved to another manga.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MangaMigration {
+    /// Chapters the user had progress on in the old manga.
+    pub read_chapters: i64,
+    /// How many of those the destination also has.
+    pub matched_chapters: i64,
+    /// Trackers linked to a different entry on each manga. The destination's
+    /// link was kept.
+    pub replaced_trackers: Vec<String>,
+}

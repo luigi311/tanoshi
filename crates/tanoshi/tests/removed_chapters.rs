@@ -42,6 +42,7 @@ use tanoshi_vm::prelude::{ExtensionManager, Source};
 
 const DETAIL: &str = include_str!("../../tanoshi-schema/graphql/fetch_manga_detail.graphql");
 const HISTORY: &str = include_str!("../../tanoshi-schema/graphql/fetch_histories.graphql");
+const MIGRATE: &str = include_str!("../../tanoshi-schema/graphql/migrate_manga.graphql");
 const UPDATES: &str = include_str!("../../tanoshi-schema/graphql/fetch_recent_updates.graphql");
 
 /// Chapters 2 and 4 to 6 are removed: 2 was read by user 1, 4 is downloaded,
@@ -97,8 +98,16 @@ impl Extension for TestExtension {
     fn get_manga_detail(&self, _: String) -> Result<MangaInfo> {
         unreachable!()
     }
-    fn get_chapters(&self, _: String) -> Result<Vec<ChapterInfo>> {
-        unreachable!()
+    fn get_chapters(&self, path: String) -> Result<Vec<ChapterInfo>> {
+        assert_eq!(path, "/destination");
+        Ok(vec![ChapterInfo {
+            source_id: 1,
+            title: "Five".into(),
+            path: "/21".into(),
+            number: 5.0,
+            scanlator: None,
+            uploaded: 1_767_225_600,
+        }])
     }
     fn get_pages(&self, _: String) -> Result<Vec<String>> {
         self.0.fetch_add(1, Ordering::SeqCst);
@@ -345,5 +354,22 @@ async fn a_migrated_manga_leaves_the_library_but_keeps_its_history() {
     assert_eq!(after["isFavorite"], false);
     assert_eq!(after["chapters"], before["chapters"]);
     assert_eq!(fixture.detail(2).await, other_user);
+    fixture.pool.close().await;
+}
+
+#[tokio::test]
+async fn migrating_reports_how_much_of_the_reading_matched() {
+    let fixture = Fixture::new().await;
+    let data = fixture
+        .query(
+            1,
+            MIGRATE,
+            json!({"mangaId": 1, "toSourceId": 1, "toPath": "/destination"}),
+        )
+        .await;
+    assert_eq!(
+        data["migrateManga"],
+        json!({"mangaId": 2, "readChapters": 2, "matchedChapters": 1, "replacedTrackers": []})
+    );
     fixture.pool.close().await;
 }

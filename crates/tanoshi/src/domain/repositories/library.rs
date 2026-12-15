@@ -6,7 +6,7 @@ use futures::stream::BoxStream;
 use thiserror::Error;
 
 use crate::domain::entities::{
-    library::{Category, LibraryUpdate},
+    library::{Category, LibraryUpdate, MangaMigration},
     manga::Manga,
     user::User,
 };
@@ -108,7 +108,7 @@ pub trait LibraryRepository: Clone + Send + Sync {
         user_id: i64,
         from_manga_id: i64,
         to_manga_id: i64,
-    ) -> Result<(), LibraryRepositoryError>;
+    ) -> Result<MangaMigration, LibraryRepositoryError>;
 
     async fn get_first_library_updates(
         &self,
