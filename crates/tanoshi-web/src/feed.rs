@@ -32,8 +32,8 @@ struct FeedEntry {
     cover_url: String,
     chapter_id: i64,
     chapter_title: String,
-    /// 0-based page the chapter opens at.
-    page: i64,
+    /// 0-based page the chapter opens at, or `None` if it can't be opened.
+    page: Option<i64>,
     detail: String,
     cursor: String,
 }
@@ -57,7 +57,7 @@ async fn fetch(feed: Feed, cursor: Option<String>) -> Result<(Vec<FeedEntry>, bo
                         cover_url: proxied_image_url(&node.cover_url, node.source_id),
                         chapter_id: node.chapter_id,
                         chapter_title: node.chapter_title,
-                        page: 0,
+                        page: Some(0),
                         detail: parse_date(&node.uploaded)
                             .map(|dt| days_ago_from(today, dt))
                             .unwrap_or_default(),
@@ -86,8 +86,12 @@ async fn fetch(feed: Feed, cursor: Option<String>) -> Result<(Vec<FeedEntry>, bo
                         cover_url: proxied_image_url(&node.cover_url, node.source_id),
                         chapter_id: node.chapter_id,
                         chapter_title: node.chapter_title,
-                        page: node.last_page_read,
-                        detail: format!("Page: {} • {read_at}", node.last_page_read + 1),
+                        page: (!node.is_unavailable).then_some(node.last_page_read),
+                        detail: if node.is_unavailable {
+                            format!("No longer available • {read_at}")
+                        } else {
+                            format!("Page: {} • {read_at}", node.last_page_read + 1)
+                        },
                         cursor: edge.cursor,
                     }
                 })
@@ -129,7 +133,10 @@ fn append_feed_slice(ul: &WebElement, slice: &[FeedEntry]) {
         if i > 0 {
             packed.push('\0');
         }
-        let _ = write!(&mut packed, "/chapter/{}#{}", entry.chapter_id, entry.page.max(0) + 1);
+        let _ = match entry.page {
+            Some(page) => write!(&mut packed, "/chapter/{}#{}", entry.chapter_id, page.max(0) + 1),
+            None => write!(&mut packed, "/manga/{}", entry.manga_id),
+        };
         packed.push('\0');
         fast_dom::push_packed(&mut packed, &entry.cover_url);
         packed.push('\0');

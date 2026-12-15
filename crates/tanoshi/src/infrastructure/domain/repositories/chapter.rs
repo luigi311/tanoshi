@@ -2,8 +2,7 @@ use std::collections::HashSet;
 
 use async_trait::async_trait;
 use chrono::Utc;
-use rayon::iter::{IntoParallelIterator, ParallelIterator};
-use sqlx::{AssertSqlSafe, Row};
+use sqlx::{AssertSqlSafe, Row, Sqlite, SqliteConnection, sqlite::SqliteRow};
 
 use crate::{
     domain::{
@@ -15,6 +14,94 @@ use crate::{
 
 // Leave headroom below SQLite's variable limit, including eight bindings per insert.
 const CHAPTER_CHUNK_SIZE: usize = 1_000;
+
+// Next and previous skip removed chapters that are not downloaded, since the
+// reader could not open them.
+const SELECT_CHAPTER: &str = r#"
+    SELECT
+        id, source_id, manga_id, title, path, number, scanlator, uploaded,
+        date_added, downloaded_path, removed_at,
+        (SELECT c.id FROM chapter c
+            WHERE c.manga_id = chapter.manga_id AND c.number > chapter.number
+                AND (c.removed_at IS NULL OR c.downloaded_path IS NOT NULL)
+            ORDER BY c.number ASC LIMIT 1) AS next,
+        (SELECT c.id FROM chapter c
+            WHERE c.manga_id = chapter.manga_id AND c.number < chapter.number
+                AND (c.removed_at IS NULL OR c.downloaded_path IS NOT NULL)
+            ORDER BY c.number DESC LIMIT 1) AS prev
+    FROM chapter"#;
+
+fn chapter_from_row(row: &SqliteRow) -> Chapter {
+    Chapter {
+        id: row.get("id"),
+        source_id: row.get("source_id"),
+        manga_id: row.get("manga_id"),
+        title: row.get("title"),
+        path: row.get("path"),
+        number: row.get("number"),
+        scanlator: row.get("scanlator"),
+        uploaded: row.get("uploaded"),
+        date_added: row.get("date_added"),
+        downloaded_path: row.get("downloaded_path"),
+        removed_at: row.get("removed_at"),
+        next: row.get("next"),
+        prev: row.get("prev"),
+    }
+}
+
+/// `condition` must be a constant; values belong in bindings.
+fn select_chapters(
+    condition: &'static str,
+) -> sqlx::query::Query<'static, Sqlite, sqlx::sqlite::SqliteArguments> {
+    sqlx::query(AssertSqlSafe(format!("{SELECT_CHAPTER} {condition}")))
+}
+
+async fn upsert_chapters(
+    conn: &mut SqliteConnection,
+    chapters: &[Chapter],
+) -> Result<(), sqlx::Error> {
+    let date_added = Utc::now().naive_utc();
+    for chunk in chapters.chunks(CHAPTER_CHUNK_SIZE) {
+        let query_str = format!(
+            r#"INSERT INTO chapter(
+                source_id,
+                manga_id,
+                title,
+                path,
+                number,
+                scanlator,
+                uploaded,
+                date_added
+            ) VALUES {} ON CONFLICT(source_id, path) DO UPDATE SET
+                manga_id=excluded.manga_id,
+                title=excluded.title,
+                number=excluded.number,
+                scanlator=excluded.scanlator,
+                uploaded=excluded.uploaded,
+                removed_at=NULL
+            WHERE (chapter.title, chapter.number, chapter.scanlator, chapter.uploaded, chapter.manga_id, chapter.removed_at)
+                IS NOT (excluded.title, excluded.number, excluded.scanlator, excluded.uploaded, excluded.manga_id, NULL)
+            "#,
+            vec!["(?, ?, ?, ?, ?, ?, ?, ?)"; chunk.len()].join(",")
+        );
+
+        let mut query = sqlx::query(AssertSqlSafe(query_str));
+        for chapter in chunk {
+            query = query
+                .bind(chapter.source_id)
+                .bind(chapter.manga_id)
+                .bind(&chapter.title)
+                .bind(&chapter.path)
+                .bind(chapter.number)
+                .bind(&chapter.scanlator)
+                .bind(chapter.uploaded)
+                .bind(date_added);
+        }
+        query.execute(&mut *conn).await?;
+    }
+
+    Ok(())
+}
 
 #[derive(Clone)]
 pub struct ChapterRepositoryImpl {
@@ -29,86 +116,67 @@ impl ChapterRepositoryImpl {
 
 #[async_trait]
 impl ChapterRepository for ChapterRepositoryImpl {
-    async fn insert_chapters(&self, chapters: &[Chapter]) -> Result<(), ChapterRepositoryError> {
+    async fn sync_chapters(
+        &self,
+        source_id: i64,
+        manga_id: i64,
+        chapters: &[Chapter],
+    ) -> Result<usize, ChapterRepositoryError> {
+        // Saving these could take over another source's chapter with the same path.
+        if let Some(chapter) = chapters.iter().find(|c| c.source_id != source_id) {
+            return Err(ChapterRepositoryError::SourceMismatch {
+                expected: source_id,
+                actual: chapter.source_id,
+            });
+        }
         if chapters.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
 
-        let date_added = Utc::now().naive_utc();
-
-        // Keep the whole refresh atomic even if a later chunk fails.
+        // Keep the whole list atomic even if a later chunk fails.
         let mut tx = self.pool.write().begin().await?;
-        for chunk in chapters.chunks(CHAPTER_CHUNK_SIZE) {
-            let values = vec!["(?, ?, ?, ?, ?, ?, ?, ?)"; chunk.len()];
+        upsert_chapters(&mut tx, chapters).await?;
 
+        // Compare against the complete path set: separate NOT IN queries would
+        // include chapters whose paths occur in a different chunk.
+        let listed: HashSet<&str> = chapters.iter().map(|c| c.path.as_str()).collect();
+        let removed: Vec<i64> = sqlx::query(
+            "SELECT id, path FROM chapter \
+             WHERE source_id = ? AND manga_id = ? AND removed_at IS NULL",
+        )
+        .bind(source_id)
+        .bind(manga_id)
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .filter(|row| !listed.contains(row.get::<&str, _>("path")))
+        .map(|row| row.get("id"))
+        .collect();
+
+        let removed_at = Utc::now().naive_utc();
+        for chunk in removed.chunks(CHAPTER_CHUNK_SIZE) {
             let query_str = format!(
-                r#"INSERT INTO chapter(
-                    source_id,
-                    manga_id,
-                    title,
-                    path,
-                    number,
-                    scanlator,
-                    uploaded,
-                    date_added
-                ) VALUES {} ON CONFLICT(source_id, path) DO UPDATE SET
-                    manga_id=excluded.manga_id,
-                    title=excluded.title,
-                    number=excluded.number,
-                    scanlator=excluded.scanlator,
-                    uploaded=excluded.uploaded
-                WHERE (chapter.title, chapter.number, chapter.scanlator, chapter.uploaded, chapter.manga_id)
-                    IS NOT (excluded.title, excluded.number, excluded.scanlator, excluded.uploaded, excluded.manga_id)
-                "#,
-                values.join(",")
+                "UPDATE chapter SET removed_at = ? WHERE id IN ({})",
+                vec!["?"; chunk.len()].join(",")
             );
-
-            let mut query = sqlx::query(AssertSqlSafe(query_str));
-            for chapter in chunk {
-                query = query
-                    .bind(chapter.source_id)
-                    .bind(chapter.manga_id)
-                    .bind(&chapter.title)
-                    .bind(&chapter.path)
-                    .bind(chapter.number)
-                    .bind(&chapter.scanlator)
-                    .bind(chapter.uploaded)
-                    .bind(date_added);
+            let mut query = sqlx::query(AssertSqlSafe(query_str)).bind(removed_at);
+            for chapter_id in chunk {
+                query = query.bind(chapter_id);
             }
-
             query.execute(&mut *tx).await?;
         }
         tx.commit().await?;
 
-        Ok(())
+        Ok(removed.len())
     }
 
     async fn get_chapter_by_id(&self, id: i64) -> Result<Chapter, ChapterRepositoryError> {
-        let row = sqlx::query(
-            r#"SELECT 
-                        chapter.*,
-                        (SELECT c.id FROM chapter c WHERE c.manga_id = chapter.manga_id AND c.number > chapter.number ORDER BY c.number ASC LIMIT 1) next,
-                        (SELECT c.id FROM chapter c WHERE c.manga_id = chapter.manga_id AND c.number < chapter.number ORDER BY c.number DESC LIMIT 1) prev
-                    FROM chapter WHERE id = ?"#,
-        )
-        .bind(id)
-        .fetch_one(self.pool.read())
-        .await?;
+        let row = select_chapters("WHERE id = ?")
+            .bind(id)
+            .fetch_one(self.pool.read())
+            .await?;
 
-        Ok(Chapter {
-            id: row.get(0),
-            source_id: row.get(1),
-            manga_id: row.get(2),
-            title: row.get(3),
-            path: row.get(4),
-            number: row.get(5),
-            scanlator: row.get(6),
-            uploaded: row.get(7),
-            date_added: row.get(8),
-            downloaded_path: row.get(9),
-            next: row.get(10),
-            prev: row.get(11),
-        })
+        Ok(chapter_from_row(&row))
     }
 
     async fn get_chapter_by_source_id_path(
@@ -116,77 +184,63 @@ impl ChapterRepository for ChapterRepositoryImpl {
         source_id: i64,
         path: &str,
     ) -> Result<Chapter, ChapterRepositoryError> {
-        let row = sqlx::query(
-            r#"SELECT 
-                        chapter.*,
-                        (SELECT c.id FROM chapter c WHERE c.manga_id = chapter.manga_id AND c.number > chapter.number ORDER BY c.number ASC LIMIT 1) next,
-                        (SELECT c.id FROM chapter c WHERE c.manga_id = chapter.manga_id AND c.number < chapter.number ORDER BY c.number DESC LIMIT 1) prev
-                    FROM chapter WHERE source_id = ? AND path = ?"#,
-        )
-        .bind(source_id)
-        .bind(path)
-        .fetch_one(self.pool.read())
-        .await?;
+        let row = select_chapters("WHERE source_id = ? AND path = ?")
+            .bind(source_id)
+            .bind(path.to_owned())
+            .fetch_one(self.pool.read())
+            .await?;
 
-        Ok(Chapter {
-            id: row.get(0),
-            source_id: row.get(1),
-            manga_id: row.get(2),
-            title: row.get(3),
-            path: row.get(4),
-            number: row.get(5),
-            scanlator: row.get(6),
-            uploaded: row.get(7),
-            date_added: row.get(8),
-            downloaded_path: row.get(9),
-            next: row.get(10),
-            prev: row.get(11),
-        })
+        Ok(chapter_from_row(&row))
     }
 
     async fn get_chapters_by_manga_id(
         &self,
         manga_id: i64,
-        limit: Option<i64>,
-        order_by: Option<&'static str>,
-        asc: bool,
     ) -> Result<Vec<Chapter>, ChapterRepositoryError> {
-        let limit = limit
-            .map(|limit| format!("LIMIT {limit}"))
-            .unwrap_or_default();
-        let order_by = order_by.unwrap_or("number");
-        let order = if asc { "ASC" } else { "DESC" };
-
-        let query_str = format!(
-            r#"SELECT
-                        chapter.*,
-                        (SELECT c.id FROM chapter c WHERE c.manga_id = chapter.manga_id AND c.number > chapter.number ORDER BY c.number ASC LIMIT 1) next,
-                        (SELECT c.id FROM chapter c WHERE c.manga_id = chapter.manga_id AND c.number < chapter.number ORDER BY c.number DESC LIMIT 1) prev
-                    FROM chapter WHERE manga_id = ? ORDER BY {order_by} {order} {limit}"#,
-        );
-        // The column name is static, the direction is fixed, and the limit is an integer.
-        let chapters = sqlx::query(AssertSqlSafe(query_str))
+        let rows = select_chapters("WHERE manga_id = ? ORDER BY number DESC")
             .bind(manga_id)
             .fetch_all(self.pool.read())
-            .await?
-            .into_par_iter()
-            .map(|row| Chapter {
-                id: row.get(0),
-                source_id: row.get(1),
-                manga_id: row.get(2),
-                title: row.get(3),
-                path: row.get(4),
-                number: row.get(5),
-                scanlator: row.get(6),
-                uploaded: row.get(7),
-                date_added: row.get(8),
-                downloaded_path: row.get(9),
-                next: row.get(10),
-                prev: row.get(11),
-            })
-            .collect();
+            .await?;
 
-        Ok(chapters)
+        Ok(rows.iter().map(chapter_from_row).collect())
+    }
+
+    async fn get_visible_chapters_by_manga_id(
+        &self,
+        manga_id: i64,
+        user_id: Option<i64>,
+    ) -> Result<Vec<Chapter>, ChapterRepositoryError> {
+        let rows = select_chapters(
+            "WHERE manga_id = ? AND (
+                removed_at IS NULL
+                OR downloaded_path IS NOT NULL
+                OR EXISTS (
+                    SELECT 1 FROM user_history
+                    WHERE user_history.user_id = ? AND user_history.chapter_id = chapter.id
+                )
+            ) ORDER BY number DESC",
+        )
+        .bind(manga_id)
+        .bind(user_id)
+        .fetch_all(self.pool.read())
+        .await?;
+
+        Ok(rows.iter().map(chapter_from_row).collect())
+    }
+
+    async fn get_first_readable_chapter(
+        &self,
+        manga_id: i64,
+    ) -> Result<Option<Chapter>, ChapterRepositoryError> {
+        let row = select_chapters(
+            "WHERE manga_id = ? AND (removed_at IS NULL OR downloaded_path IS NOT NULL)
+            ORDER BY number ASC LIMIT 1",
+        )
+        .bind(manga_id)
+        .fetch_optional(self.pool.read())
+        .await?;
+
+        Ok(row.as_ref().map(chapter_from_row))
     }
 
     async fn delete_chapter_by_id(&self, chapter_id: i64) -> Result<(), ChapterRepositoryError> {
@@ -196,101 +250,6 @@ impl ChapterRepository for ChapterRepositoryImpl {
             .await?;
 
         Ok(())
-    }
-
-    async fn delete_chapter_by_ids(
-        &self,
-        chapter_ids: &[i64],
-    ) -> Result<(), ChapterRepositoryError> {
-        if chapter_ids.is_empty() {
-            return Err(ChapterRepositoryError::BadArgsError(
-                "chapter_ids should at least be 1".to_string(),
-            ));
-        }
-
-        let mut tx = self.pool.write().begin().await?;
-        for chunk in chapter_ids.chunks(CHAPTER_CHUNK_SIZE) {
-            let query_str = format!(
-                "DELETE FROM chapter WHERE id IN ({})",
-                vec!["?"; chunk.len()].join(",")
-            );
-
-            let mut query = sqlx::query(AssertSqlSafe(query_str));
-
-            for chapter_id in chunk {
-                query = query.bind(chapter_id);
-            }
-
-            query.execute(&mut *tx).await?;
-        }
-        tx.commit().await?;
-
-        Ok(())
-    }
-
-    async fn get_chapters_not_in_source(
-        &self,
-        source_id: i64,
-        manga_id: i64,
-        paths: &[String],
-    ) -> Result<Vec<Chapter>, ChapterRepositoryError> {
-        if paths.is_empty() {
-            return Err(ChapterRepositoryError::BadArgsError(
-                "paths should at least be 1".to_string(),
-            ));
-        }
-
-        // Compare against the complete path set: separate NOT IN queries would
-        // include chapters whose paths occur in a different chunk.
-        let paths: HashSet<&str> = paths.iter().map(String::as_str).collect();
-        // Both reads use one snapshot so chapters cannot change between them.
-        let mut tx = self.pool.read().begin().await?;
-        let chapter_ids: Vec<i64> =
-            sqlx::query("SELECT id, path FROM chapter WHERE source_id = ? AND manga_id = ?")
-                .bind(source_id)
-                .bind(manga_id)
-                .fetch_all(&mut *tx)
-                .await?
-                .into_iter()
-                .filter(|row| !paths.contains(row.get::<&str, _>("path")))
-                .map(|row| row.get("id"))
-                .collect();
-
-        let mut chapters = Vec::new();
-        for chunk in chapter_ids.chunks(CHAPTER_CHUNK_SIZE) {
-            let query_str = format!(
-                "SELECT * FROM chapter WHERE id IN ({})",
-                vec!["?"; chunk.len()].join(",")
-            );
-            let mut query = sqlx::query(AssertSqlSafe(query_str));
-            for chapter_id in chunk {
-                query = query.bind(chapter_id);
-            }
-            chapters.extend(
-                query
-                    .fetch_all(&mut *tx)
-                    .await?
-                    .into_par_iter()
-                    .map(|row| Chapter {
-                        id: row.get(0),
-                        source_id: row.get(1),
-                        manga_id: row.get(2),
-                        title: row.get(3),
-                        path: row.get(4),
-                        number: row.get(5),
-                        scanlator: row.get(6),
-                        uploaded: row.get(7),
-                        date_added: row.get(8),
-                        downloaded_path: row.get(9),
-                        next: None,
-                        prev: None,
-                    })
-                    .collect::<Vec<_>>(),
-            );
-        }
-        tx.commit().await?;
-
-        Ok(chapters)
     }
 }
 

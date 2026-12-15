@@ -4,6 +4,22 @@ schema {
   subscription: SubscriptionRoot
 }
 
+# What carried over when a library entry moved to another manga.
+type MangaMigration {
+  # Destination manga id.
+  mangaId: Int!
+
+  # Chapters the user had progress on in the old manga.
+  readChapters: Int!
+
+  # How many of those the destination also has.
+  matchedChapters: Int!
+
+  # Trackers linked to a different entry on each manga. The destination's
+  # link was kept.
+  replacedTrackers: [String!]!
+}
+
 type Category {
   id: Int
   name: String!
@@ -36,6 +52,10 @@ type Chapter {
     encrypt: Boolean! = true
   ): [String!]!
   downloadedPath: String
+
+  # The source no longer lists this chapter. It can only be read if it is
+  # downloaded.
+  isRemoved: Boolean!
   downloadStatus: DownloadQueueEntry
 }
 
@@ -130,8 +150,10 @@ type MutationRoot {
   ): Int!
 
   # Migrate a manga to another source: moves the library entry with its
-  # categories, read progress and trackers to the manga at `to_path` on
-  # `to_source_id`. Returns the destination manga id.
+  # categories and trackers to the manga at `to_path` on `to_source_id`, and
+  # copies read progress to matching chapters. The old manga leaves the
+  # library but keeps its reading history. Fails without changing anything
+  # if the destination has no chapters.
   migrateManga(
     # manga id to migrate from
     mangaId: Int!
@@ -141,7 +163,7 @@ type MutationRoot {
 
     # destination manga path
     toPath: String!
-  ): Int!
+  ): MangaMigration!
   updatePageReadAt(
     # chapter id
     chapterId: Int!
@@ -363,6 +385,10 @@ type RecentChapter {
   readAt: NaiveDateTime!
   lastPageRead: Int!
   sourceId: Int!
+
+  # The source no longer lists this chapter and it is not downloaded, so it
+  # cannot be opened.
+  isUnavailable: Boolean!
 }
 
 type RecentChapterConnection {

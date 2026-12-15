@@ -71,6 +71,7 @@ impl DownloadRepository for DownloadRepositoryImpl {
             uploaded: row.get(7),
             date_added: row.get(8),
             downloaded_path: row.get(9),
+            removed_at: row.get("removed_at"),
         })
         .collect();
 
@@ -116,6 +117,7 @@ impl DownloadRepository for DownloadRepositoryImpl {
             uploaded: row.get(7),
             date_added: row.get(8),
             downloaded_path: row.get(9),
+            removed_at: row.get("removed_at"),
         })
         .collect();
 
@@ -156,6 +158,7 @@ impl DownloadRepository for DownloadRepositoryImpl {
             uploaded: row.get(7),
             date_added: row.get(8),
             downloaded_path: row.get(9),
+            removed_at: row.get("removed_at"),
         })
         .collect();
 
@@ -165,17 +168,31 @@ impl DownloadRepository for DownloadRepositoryImpl {
     async fn get_chapter_downloaded_path(
         &self,
         chapter_id: i64,
-    ) -> Result<String, DownloadRepositoryError> {
-        let downloaded_path = sqlx::query(
-            r#"
-            SELECT downloaded_path FROM chapter WHERE id = ?"#,
+    ) -> Result<Option<String>, DownloadRepositoryError> {
+        let downloaded_path = sqlx::query_scalar(
+            "SELECT downloaded_path FROM chapter WHERE id = ? AND downloaded_path IS NOT NULL",
         )
         .bind(chapter_id)
-        .fetch_one(self.pool.read())
-        .await?
-        .try_get(0)?;
+        .fetch_optional(self.pool.read())
+        .await?;
 
         Ok(downloaded_path)
+    }
+
+    async fn is_archive_shared(
+        &self,
+        chapter_id: i64,
+        path: &str,
+    ) -> Result<bool, DownloadRepositoryError> {
+        let shared = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM chapter WHERE downloaded_path = ? AND id <> ?)",
+        )
+        .bind(path)
+        .bind(chapter_id)
+        .fetch_one(self.pool.read())
+        .await?;
+
+        Ok(shared)
     }
 
     async fn update_chapter_downloaded_path(
@@ -205,7 +222,7 @@ impl DownloadRepository for DownloadRepositoryImpl {
         values.resize(items.len(), "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
 
         let query_str = format!(
-            r#"INSERT OR IGNORE INTO download_queue(
+            r#"INSERT INTO download_queue(
                 source_id,
                 source_name,
                 manga_id,
@@ -235,12 +252,8 @@ impl DownloadRepository for DownloadRepositoryImpl {
                 .bind(item.date_added.and_utc().timestamp());
         }
 
-        let result = query.execute(self.pool.write()).await?;
-        if result.rows_affected() > 0 {
-            mutation.complete(items.iter().map(|item| item.chapter_id));
-        } else {
-            mutation.unchanged();
-        }
+        query.execute(self.pool.write()).await?;
+        mutation.complete(items.iter().map(|item| item.chapter_id));
 
         Ok(())
     }

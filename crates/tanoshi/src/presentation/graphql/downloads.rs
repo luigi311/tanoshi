@@ -200,6 +200,7 @@ impl DownloadRoot {
                             date_added: e.date_added,
                             read_progress: None,
                             downloaded_path: e.downloaded_path,
+                            removed_at: e.removed_at,
                             next: None,
                             prev: None,
                         },

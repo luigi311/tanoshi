@@ -43,7 +43,15 @@ pub trait DownloadRepository: Send + Sync {
     async fn get_chapter_downloaded_path(
         &self,
         chapter_id: i64,
-    ) -> Result<String, DownloadRepositoryError>;
+    ) -> Result<Option<String>, DownloadRepositoryError>;
+
+    /// Whether another chapter's download is the same file. Chapters with the
+    /// same name used to be saved to one archive.
+    async fn is_archive_shared(
+        &self,
+        chapter_id: i64,
+        path: &str,
+    ) -> Result<bool, DownloadRepositoryError>;
 
     async fn update_chapter_downloaded_path(
         &self,

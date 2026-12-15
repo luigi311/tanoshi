@@ -1,4 +1,7 @@
-use std::path::{Path, PathBuf};
+use std::{
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 use crate::{
     application::worker::downloads::{Command as DownloadCommand, DownloadSender},
@@ -14,6 +17,11 @@ use thiserror::Error;
 pub enum DownloadError {
     #[error("repository error: {0}")]
     RepositoryError(#[from] DownloadRepositoryError),
+    #[error("failed to delete {path}: {source}")]
+    RemoveFile {
+        path: String,
+        source: std::io::Error,
+    },
     #[error("other error: {0}")]
     OtherError(#[from] anyhow::Error),
 }
@@ -167,11 +175,20 @@ where
         &self,
         chapter_ids: Vec<i64>,
     ) -> Result<(), DownloadError> {
+        let mut result = Ok(());
         for chapter_id in chapter_ids {
-            if let Ok(downloaded_path) = self.repo.get_chapter_downloaded_path(chapter_id).await
-                && let Err(e) = tokio::fs::remove_file(&downloaded_path).await
+            let Some(path) = self.repo.get_chapter_downloaded_path(chapter_id).await? else {
+                continue;
+            };
+            if !self.repo.is_archive_shared(chapter_id, &path).await?
+                && let Err(source) = tokio::fs::remove_file(&path).await
+                && source.kind() != ErrorKind::NotFound
             {
-                error!("error removing downloaded file {}: {e}", downloaded_path);
+                // Keep the record of a file that is still there, and go on
+                // with the other chapters.
+                error!("error removing downloaded file {path}: {source}");
+                result = result.and(Err(DownloadError::RemoveFile { path, source }));
+                continue;
             }
 
             self.repo
@@ -179,7 +196,7 @@ where
                 .await?;
         }
 
-        Ok(())
+        result
     }
 }
 

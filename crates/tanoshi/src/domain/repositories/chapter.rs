@@ -8,13 +8,23 @@ use crate::domain::entities::chapter::Chapter;
 pub enum ChapterRepositoryError {
     #[error("database error: {0}")]
     DbError(#[from] sqlx::Error),
-    #[error("bad argument error: {0}")]
-    BadArgsError(String),
+    #[error("source {expected} returned a chapter of source {actual}")]
+    SourceMismatch { expected: i64, actual: i64 },
 }
 
 #[async_trait]
 pub trait ChapterRepository: Send + Sync {
-    async fn insert_chapters(&self, chapters: &[Chapter]) -> Result<(), ChapterRepositoryError>;
+    /// Saves a source's chapter list and marks the manga's other chapters as
+    /// removed, keeping their history and downloads. A chapter that is listed
+    /// again is restored. Returns how many chapters were newly marked. An empty
+    /// list is more likely a source problem than a real change, so it does nothing.
+    /// A list containing another source's chapters is refused.
+    async fn sync_chapters(
+        &self,
+        source_id: i64,
+        manga_id: i64,
+        chapters: &[Chapter],
+    ) -> Result<usize, ChapterRepositoryError>;
 
     async fn get_chapter_by_id(&self, id: i64) -> Result<Chapter, ChapterRepositoryError>;
 
@@ -24,25 +34,26 @@ pub trait ChapterRepository: Send + Sync {
         path: &str,
     ) -> Result<Chapter, ChapterRepositoryError>;
 
+    /// Every chapter, including removed ones.
     async fn get_chapters_by_manga_id(
         &self,
         manga_id: i64,
-        limit: Option<i64>,
-        order_by: Option<&'static str>,
-        asc: bool,
     ) -> Result<Vec<Chapter>, ChapterRepositoryError>;
 
-    async fn delete_chapter_by_id(&self, chapter_id: i64) -> Result<(), ChapterRepositoryError>;
-
-    async fn delete_chapter_by_ids(
+    /// Chapters to show a user: those the source lists, and removed ones that
+    /// are downloaded or that the user has read.
+    async fn get_visible_chapters_by_manga_id(
         &self,
-        chapter_ids: &[i64],
-    ) -> Result<(), ChapterRepositoryError>;
-
-    async fn get_chapters_not_in_source(
-        &self,
-        source_id: i64,
         manga_id: i64,
-        paths: &[String],
+        user_id: Option<i64>,
     ) -> Result<Vec<Chapter>, ChapterRepositoryError>;
+
+    /// The lowest-numbered chapter that can be opened.
+    async fn get_first_readable_chapter(
+        &self,
+        manga_id: i64,
+    ) -> Result<Option<Chapter>, ChapterRepositoryError>;
+
+    /// Permanently deletes a chapter along with its reading history.
+    async fn delete_chapter_by_id(&self, chapter_id: i64) -> Result<(), ChapterRepositoryError>;
 }

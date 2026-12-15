@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt::Display,
-    path::{Path, PathBuf},
+    path::Path,
     str::FromStr,
     time::Duration,
 };
@@ -22,12 +22,19 @@ use crate::{
             manga::MangaRepository,
         },
     },
-    infrastructure::{domain::repositories::user::UserRepositoryImpl, notification::Notification},
+    infrastructure::{
+        domain::repositories::{image_cache::ImageCacheRepositoryImpl, user::UserRepositoryImpl},
+        notification::Notification,
+    },
 };
 use tokio::{
     task::JoinHandle,
     time::{self, Instant},
 };
+
+#[cfg(test)]
+#[path = "updates_tests.rs"]
+mod tests;
 
 const SOURCE_UPDATE_FAILURE_THRESHOLD: usize = 3;
 const UPDATE_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -165,7 +172,7 @@ where
     extensions: ExtensionManager,
     notifier: Notification<UserRepositoryImpl>,
     extension_repository: String,
-    cache_path: PathBuf,
+    image_cache: ImageCacheRepositoryImpl,
     broadcast_tx: ChapterUpdateSender,
     command_rx: ChapterUpdateCommandReceiver,
 }
@@ -217,7 +224,7 @@ where
                 extensions,
                 notifier,
                 extension_repository,
-                cache_path: PathBuf::new().join(cache_path),
+                image_cache: ImageCacheRepositoryImpl::new(cache_path),
                 broadcast_tx,
                 command_rx,
             },
@@ -407,52 +414,24 @@ where
             }
         };
 
-        if let Err(error) = self.chapter_repo.insert_chapters(&chapters).await {
-            return handle_chapter_repository_error(&manga, "insert_chapters", error);
-        }
-
-        let chapter_paths: Vec<String> = chapters.into_par_iter().map(|c| c.path).collect();
-
-        if !chapter_paths.is_empty() {
-            let chapters_not_in_source = match self
-                .chapter_repo
-                .get_chapters_not_in_source(manga.source_id, manga.id, &chapter_paths)
-                .await
-            {
-                Ok(chapters) => chapters,
-                Err(error) => {
-                    return handle_chapter_repository_error(
-                        &manga,
-                        "get_chapters_not_in_source",
-                        error,
-                    );
-                }
-            };
-            let chapters_to_delete: Vec<i64> = chapters_not_in_source
-                .iter()
-                .map(|c| c.id)
-                .collect();
-
-            if !chapters_to_delete.is_empty() {
-                if let Err(error) = self
-                    .chapter_repo
-                    .delete_chapter_by_ids(&chapters_to_delete)
-                    .await
-                {
-                    return handle_chapter_repository_error(
-                        &manga,
-                        "delete_chapter_by_ids",
-                        error,
-                    );
-                }
-            }
+        match self
+            .chapter_repo
+            .sync_chapters(manga.source_id, manga.id, &chapters)
+            .await
+        {
+            Ok(0) => {}
+            Ok(removed) => info!(
+                "{removed} chapters of {} are no longer listed by source {}",
+                manga.title, manga.source_id
+            ),
+            Err(error) => return handle_chapter_repository_error(&manga, "sync_chapters", error),
         }
 
         let last_uploaded_chapter = manga.last_uploaded_at.unwrap_or_default();
 
         let chapters = match self
             .chapter_repo
-            .get_chapters_by_manga_id(manga.id, None, None, false)
+            .get_chapters_by_manga_id(manga.id)
             .await
         {
             Ok(chapters) => chapters,
@@ -466,7 +445,9 @@ where
         };
         let chapters: Vec<Chapter> = chapters
             .into_par_iter()
-            .filter(|chapter| chapter.uploaded > last_uploaded_chapter)
+            .filter(|chapter| {
+                chapter.removed_at.is_none() && chapter.uploaded > last_uploaded_chapter
+            })
             .collect();
 
         if chapters.is_empty() {
@@ -582,36 +563,6 @@ where
         Ok(())
     }
 
-    async fn clear_cache(&self) -> Result<(), anyhow::Error> {
-        let mut read_dir = tokio::fs::read_dir(&self.cache_path).await?;
-        while let Some(entry) = read_dir.next_entry().await? {
-            let meta = match entry.metadata().await {
-                Ok(meta) => meta,
-                Err(e) => {
-                    error!("failed to read metadata of {}: {e}", entry.path().display());
-                    continue;
-                }
-            };
-
-            let age = meta
-                .created()
-                .ok()
-                .and_then(|created| created.elapsed().ok())
-                .map(|elapsed| {
-                    chrono::Duration::from_std(elapsed).unwrap_or(chrono::Duration::MAX)
-                });
-
-            if age.is_some_and(|age| age.num_days() >= 10) {
-                info!("removing {}", entry.path().display());
-                if let Err(e) = tokio::fs::remove_file(entry.path()).await {
-                    error!("failed to remove {}: {e}", entry.path().display());
-                }
-            }
-        }
-
-        Ok(())
-    }
-
     async fn run(self) {
         let period = if self.period == 0 { 3600 } else { self.period };
         let mut chapter_update_interval = time::interval(time::Duration::from_secs(period));
@@ -691,7 +642,7 @@ where
                     }
                 }
                 _ = clear_cache_interval.tick() => {
-                    let clear_result = self.clear_cache().await;
+                    let clear_result = self.image_cache.remove_expired().await;
                     if let Err(e) = clear_result {
                         error!("failed clear cache: {e}");
                     }

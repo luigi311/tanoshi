@@ -1,6 +1,6 @@
 use crate::domain::{
     entities::{
-        library::{Category, LibraryUpdate},
+        library::{Category, LibraryUpdate, MangaMigration},
         manga::Manga,
     },
     repositories::library::{LibraryRepository, LibraryRepositoryError},
@@ -11,7 +11,18 @@ use thiserror::Error;
 #[derive(Debug, Error)]
 pub enum LibraryError {
     #[error("repository error: {0}")]
-    RepositoryError(#[from] LibraryRepositoryError),
+    RepositoryError(LibraryRepositoryError),
+    #[error("the selected manga has no chapters, so nothing was changed")]
+    EmptyDestination,
+}
+
+impl From<LibraryRepositoryError> for LibraryError {
+    fn from(error: LibraryRepositoryError) -> Self {
+        match error {
+            LibraryRepositoryError::EmptyDestination => Self::EmptyDestination,
+            error => Self::RepositoryError(error),
+        }
+    }
 }
 
 /// Cursor window for paginating recent library updates, keyed by
@@ -130,12 +141,13 @@ where
         user_id: i64,
         from_manga_id: i64,
         to_manga_id: i64,
-    ) -> Result<(), LibraryError> {
-        self.repo
+    ) -> Result<MangaMigration, LibraryError> {
+        let migration = self
+            .repo
             .migrate_manga(user_id, from_manga_id, to_manga_id)
             .await?;
 
-        Ok(())
+        Ok(migration)
     }
 
     pub async fn get_library_recent_updates(

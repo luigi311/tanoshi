@@ -185,9 +185,10 @@ impl Manga {
         ctx: &Context<'_>,
         #[graphql(desc = "refresh data from source", default = false)] refresh: bool,
     ) -> Result<Vec<Chapter>> {
+        let user_id = ctx.data_opt::<Claims>().map(|claims| claims.sub);
         let chapters = ctx
             .data::<ChapterService<ChapterRepositoryImpl>>()?
-            .fetch_chapters_by_manga_id(self.source_id, &self.path, self.id, refresh)
+            .fetch_chapters_by_manga_id(self.source_id, &self.path, self.id, user_id, refresh)
             .await?
             .into_par_iter()
             .map(Into::into)

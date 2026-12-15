@@ -7036,6 +7036,7 @@ dependencies = [
  "serde_json",
  "serde_yaml2",
  "sevenz-rust2",
+ "sha2 0.11.1",
  "sqlx",
  "sqlx-macros",
  "tanoshi-lib",

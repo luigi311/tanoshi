@@ -78,14 +78,14 @@ impl MangaRepository for MangaRepositoryImpl {
         &self,
         source_id: i64,
         path: &str,
-    ) -> Result<Manga, MangaRepositoryError> {
+    ) -> Result<Option<Manga>, MangaRepositoryError> {
         let row = sqlx::query(r#"SELECT * FROM manga WHERE source_id = ? AND path = ?"#)
             .bind(source_id)
             .bind(path)
-            .fetch_one(self.pool.read())
+            .fetch_optional(self.pool.read())
             .await?;
 
-        Ok(Manga {
+        Ok(row.map(|row| Manga {
             id: row.get(0),
             source_id: row.get(1),
             title: row.get(2),
@@ -97,11 +97,13 @@ impl MangaRepository for MangaRepositoryImpl {
             cover_url: row.get(8),
             date_added: row.get(9),
             last_uploaded_at: None,
-        })
+        }))
     }
 
     async fn insert_manga(&self, manga: &mut Manga) -> Result<(), MangaRepositoryError> {
-        let row_id = sqlx::query(
+        // last_insert_rowid() is stale when the conflict branch runs, so let the
+        // statement report the row it actually wrote.
+        let row = sqlx::query(
             r#"
             INSERT INTO manga(
                 source_id,
@@ -121,8 +123,8 @@ impl MangaRepository for MangaRepositoryImpl {
                 genre=excluded.genre,
                 status=excluded.status,
                 description=excluded.description,
-                date_added=excluded.date_added,
                 cover_url=excluded.cover_url
+            RETURNING id, date_added
         "#,
         )
         .bind(manga.source_id)
@@ -134,14 +136,15 @@ impl MangaRepository for MangaRepositoryImpl {
         .bind(&manga.path)
         .bind(&manga.cover_url)
         .bind(Utc::now().naive_utc())
-        .execute(self.pool.write())
-        .await?
-        .last_insert_rowid();
+        .fetch_one(self.pool.write())
+        .await?;
 
-        if manga.id == 0 {
-            manga.id = row_id;
-        }
+        manga.id = row.get(0);
+        manga.date_added = row.get(1);
 
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests;

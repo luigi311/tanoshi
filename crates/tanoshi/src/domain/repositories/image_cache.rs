@@ -9,8 +9,6 @@ pub enum ImageCacheRepositoryError {
     FileError(#[from] std::io::Error),
     #[error("serialization error: {0}")]
     CodecError(#[from] postcard::Error),
-    #[error("other error: {0}")]
-    Other(String),
 }
 
 #[async_trait]

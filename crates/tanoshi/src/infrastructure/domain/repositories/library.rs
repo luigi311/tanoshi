@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use crate::{
     domain::{
         entities::{
-            library::{Category, LibraryUpdate},
+            library::{Category, LibraryUpdate, MangaMigration},
             manga::Manga,
             user::User,
         },
@@ -447,12 +447,42 @@ impl LibraryRepository for LibraryRepositoryImpl {
         user_id: i64,
         from_manga_id: i64,
         to_manga_id: i64,
-    ) -> Result<(), LibraryRepositoryError> {
+    ) -> Result<MangaMigration, LibraryRepositoryError> {
         let mut tx = self.pool.write().begin().await?;
+
+        let has_chapters: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM chapter WHERE manga_id = ?
+                AND (removed_at IS NULL OR downloaded_path IS NOT NULL))",
+        )
+        .bind(to_manga_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !has_chapters {
+            return Err(LibraryRepositoryError::EmptyDestination);
+        }
+
+        // When the destination is already in the library, add the old entry's
+        // categories to it before that entry is deleted.
+        sqlx::query(
+            r#"
+        INSERT OR IGNORE INTO library_category(library_id, category_id)
+        SELECT destination.id, library_category.category_id
+        FROM user_library old
+            JOIN library_category ON library_category.library_id = old.id
+            JOIN user_library destination
+                ON destination.user_id = old.user_id
+                AND destination.manga_id = ?
+        WHERE old.user_id = ? AND old.manga_id = ?"#,
+        )
+        .bind(to_manga_id)
+        .bind(user_id)
+        .bind(from_manga_id)
+        .execute(&mut *tx)
+        .await?;
 
         // Move the library entry. Keeping the user_library row id carries its
         // library_category rows along. OR IGNORE skips the move when the
-        // destination is already in the library (it keeps its own categories).
+        // destination is already in the library.
         sqlx::query(
             "UPDATE OR IGNORE user_library SET manga_id = ? WHERE user_id = ? AND manga_id = ?",
         )
@@ -468,21 +498,37 @@ impl LibraryRepository for LibraryRepositoryImpl {
             .execute(&mut *tx)
             .await?;
 
-        // Copy read progress onto destination chapters matched by chapter
-        // number, preserving the original read_at. The scalar subquery
-        // (ORDER BY id LIMIT 1) picks exactly one destination chapter even
-        // when the destination has duplicate chapter numbers; unmatched
-        // chapters resolve to NULL and are filtered out. On conflict keep the
-        // furthest progress.
-        sqlx::query(
+        let read_chapters = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM user_history uh JOIN chapter fc ON fc.id = uh.chapter_id
+            WHERE uh.user_id = ? AND fc.manga_id = ?",
+        )
+        .bind(user_id)
+        .bind(from_manga_id)
+        .fetch_one(&mut *tx)
+        .await?;
+
+        // Copy read progress, with its original date, onto the readable
+        // destination chapter with the same number, or else the same title.
+        // Prefer one the source still lists if there are several. Separate
+        // lookups by number and title can each use an index. Chapters
+        // without a match keep their progress on the old manga only. On
+        // conflict keep the furthest progress.
+        let matched_chapters = sqlx::query(
             r#"
         INSERT INTO user_history(user_id, chapter_id, last_page, read_at, is_complete)
         SELECT user_id, to_chapter_id, last_page, read_at, is_complete
         FROM (
             SELECT uh.user_id AS user_id,
-                   (SELECT tc.id FROM chapter tc
-                    WHERE tc.manga_id = ? AND tc.number = fc.number
-                    ORDER BY tc.id LIMIT 1) AS to_chapter_id,
+                   COALESCE(
+                       (SELECT tc.id FROM chapter tc
+                        WHERE tc.manga_id = ? AND tc.number = fc.number
+                            AND (tc.removed_at IS NULL OR tc.downloaded_path IS NOT NULL)
+                        ORDER BY tc.removed_at IS NOT NULL, tc.id LIMIT 1),
+                       (SELECT tc.id FROM chapter tc
+                        WHERE tc.manga_id = ? AND tc.title = fc.title COLLATE NOCASE
+                            AND (tc.removed_at IS NULL OR tc.downloaded_path IS NOT NULL)
+                        ORDER BY tc.removed_at IS NOT NULL, tc.id LIMIT 1)
+                   ) AS to_chapter_id,
                    uh.last_page AS last_page,
                    uh.read_at AS read_at,
                    uh.is_complete AS is_complete
@@ -499,59 +545,29 @@ impl LibraryRepository for LibraryRepositoryImpl {
             is_complete = MAX(user_history.is_complete, excluded.is_complete)"#,
         )
         .bind(to_manga_id)
-        .bind(from_manga_id)
-        .bind(user_id)
-        .execute(&mut *tx)
-        .await?;
-
-        // Fall back to title matching for chapters whose number has no
-        // counterpart in the destination. Same single-match + NULL-filter
-        // scheme as above.
-        sqlx::query(
-            r#"
-        INSERT INTO user_history(user_id, chapter_id, last_page, read_at, is_complete)
-        SELECT user_id, to_chapter_id, last_page, read_at, is_complete
-        FROM (
-            SELECT uh.user_id AS user_id,
-                   (SELECT tc.id FROM chapter tc
-                    WHERE tc.manga_id = ? AND tc.title = fc.title COLLATE NOCASE
-                    ORDER BY tc.id LIMIT 1) AS to_chapter_id,
-                   uh.last_page AS last_page,
-                   uh.read_at AS read_at,
-                   uh.is_complete AS is_complete
-            FROM user_history uh
-                JOIN chapter fc
-                    ON fc.id = uh.chapter_id
-                    AND fc.manga_id = ?
-            WHERE uh.user_id = ?
-                AND NOT EXISTS (
-                    SELECT 1 FROM chapter t2 WHERE t2.manga_id = ? AND t2.number = fc.number
-                )
-        )
-        WHERE to_chapter_id IS NOT NULL
-        ON CONFLICT(user_id, chapter_id) DO UPDATE SET
-            last_page = MAX(user_history.last_page, excluded.last_page),
-            read_at = MAX(user_history.read_at, excluded.read_at),
-            is_complete = MAX(user_history.is_complete, excluded.is_complete)"#,
-        )
         .bind(to_manga_id)
         .bind(from_manga_id)
         .bind(user_id)
-        .bind(to_manga_id)
         .execute(&mut *tx)
-        .await?;
+        .await?
+        .rows_affected() as i64;
 
-        // Remove the old history so the migrated manga doesn't show up twice
-        // in reading history.
-        sqlx::query(
+        let replaced_trackers = sqlx::query_scalar(
             r#"
-        DELETE FROM user_history
-        WHERE user_id = ?
-            AND chapter_id IN (SELECT id FROM chapter WHERE manga_id = ?)"#,
+        SELECT old.tracker
+        FROM tracker_manga old
+            JOIN tracker_manga destination
+                ON destination.user_id = old.user_id
+                AND destination.tracker = old.tracker
+                AND destination.manga_id = ?
+        WHERE old.user_id = ? AND old.manga_id = ?
+            AND old.tracker_manga_id <> destination.tracker_manga_id
+        ORDER BY old.tracker"#,
         )
+        .bind(to_manga_id)
         .bind(user_id)
         .bind(from_manga_id)
-        .execute(&mut *tx)
+        .fetch_all(&mut *tx)
         .await?;
 
         // Move trackers. OR IGNORE skips trackers already attached to the
@@ -573,7 +589,11 @@ impl LibraryRepository for LibraryRepositoryImpl {
 
         tx.commit().await?;
 
-        Ok(())
+        Ok(MangaMigration {
+            read_chapters,
+            matched_chapters,
+            replaced_trackers,
+        })
     }
 
     async fn get_first_library_updates(
@@ -602,7 +622,8 @@ impl LibraryRepository for LibraryRepositoryImpl {
             AND user_library.user_id = ?
         WHERE
             (uploaded, chapter.id) < (datetime(?, 'unixepoch'), ?) AND
-            (uploaded, chapter.id) > (datetime(?, 'unixepoch'), ?)
+            (uploaded, chapter.id) > (datetime(?, 'unixepoch'), ?) AND
+            (chapter.removed_at IS NULL OR chapter.downloaded_path IS NOT NULL)
         ORDER BY chapter.uploaded DESC, chapter.number DESC
         LIMIT ?"#,
         )
@@ -657,7 +678,8 @@ impl LibraryRepository for LibraryRepositoryImpl {
                 AND user_library.user_id = ?
             WHERE
                 (uploaded, chapter.id) < (datetime(?, 'unixepoch'), ?) AND
-                (uploaded, chapter.id) > (datetime(?, 'unixepoch'), ?)
+                (uploaded, chapter.id) > (datetime(?, 'unixepoch'), ?) AND
+                (chapter.removed_at IS NULL OR chapter.downloaded_path IS NOT NULL)
             ORDER BY chapter.uploaded ASC, chapter.number DESC
             LIMIT ?) c
         ORDER BY c.uploaded DESC, c.number DESC"#,
@@ -710,7 +732,8 @@ impl LibraryRepository for LibraryRepositoryImpl {
             AND user_library.user_id = ?
         WHERE
             (uploaded, chapter.id) < (datetime(?, 'unixepoch'), ?) AND
-            (uploaded, chapter.id) > (datetime(?, 'unixepoch'), ?)
+            (uploaded, chapter.id) > (datetime(?, 'unixepoch'), ?) AND
+            (chapter.removed_at IS NULL OR chapter.downloaded_path IS NOT NULL)
         ORDER BY chapter.uploaded DESC, chapter.number DESC"#,
         )
         .bind(user_id)

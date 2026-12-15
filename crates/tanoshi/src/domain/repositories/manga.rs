@@ -16,6 +16,8 @@ pub trait MangaRepository: Send + Sync {
         &self,
         source_id: i64,
         path: &str,
-    ) -> Result<Manga, MangaRepositoryError>;
+    ) -> Result<Option<Manga>, MangaRepositoryError>;
+    /// Inserts the manga, or updates the row with the same source and path.
+    /// Sets `id` and `date_added` to the stored row's values.
     async fn insert_manga(&self, manga: &mut Manga) -> Result<(), MangaRepositoryError>;
 }

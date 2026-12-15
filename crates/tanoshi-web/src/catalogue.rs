@@ -313,11 +313,17 @@ fn CataloguePage(source_id: i64, latest: bool, query: Option<String>) -> Element
 
     let mut migrate = use_action(move |from_manga_id: i64, to_cover: Cover| async move {
         let write = query::migrate_manga(from_manga_id, source_id, to_cover.path);
-        if let Some(manga_id) = detach_report(write, "Migration failed").await {
-            snackbar::show("Migration complete".to_string());
+        if let Some(result) = detach_report(write, "Migration failed").await {
+            snackbar::show(migration::summary(
+                result.matched_chapters,
+                result.read_chapters,
+                &result.replaced_trackers,
+            ));
             migration::clear();
             migration_state.set(None);
-            navigator().push(Route::Manga { manga_id });
+            navigator().push(Route::Manga {
+                manga_id: result.manga_id,
+            });
         }
         dioxus::Ok(())
     });

@@ -112,13 +112,16 @@ impl SourceRepository for SourceRepositoryImpl {
         }
 
         self.extension_manager
-            .install(repo_url, &source.name)
+            .install(repo_url, &source.name, id)
             .await?;
 
         Ok(())
     }
 
     async fn update_source(&self, repo_url: &str, id: i64) -> Result<(), SourceRepositoryError> {
+        if !self.extension_manager.exists(id).await? {
+            return Err(SourceRepositoryError::NotFound);
+        }
         let installed_source = self.extension_manager.get_source_info(id)?;
 
         let source_indexes: Vec<SourceDto> = reqwest::get(format!("{repo_url}/index.json"))
@@ -130,7 +133,7 @@ impl SourceRepository for SourceRepositoryImpl {
             .find(|index| index.id == id)
             .ok_or(SourceRepositoryError::NotFound)?;
 
-        if Version::from_str(installed_source.version)? == Version::from_str(&source.version)? {
+        if Version::from_str(&source.version)? <= Version::from_str(installed_source.version)? {
             return Err(SourceRepositoryError::Other("No new version".to_string()));
         }
 
@@ -142,9 +145,8 @@ impl SourceRepository for SourceRepositoryImpl {
             ));
         }
 
-        self.extension_manager.remove(id).await?;
         self.extension_manager
-            .install(repo_url, &source.name)
+            .update(repo_url, &source.name, id)
             .await?;
 
         Ok(())

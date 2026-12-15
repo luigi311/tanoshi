@@ -44,6 +44,7 @@ pub struct Chapter {
     pub date_added: chrono::NaiveDateTime,
     pub read_progress: Option<ReadProgress>,
     pub downloaded_path: Option<String>,
+    pub removed_at: Option<chrono::NaiveDateTime>,
     pub next: Option<i64>,
     pub prev: Option<i64>,
 }
@@ -63,6 +64,7 @@ impl From<tanoshi_lib::models::ChapterInfo> for Chapter {
             date_added: Utc::now().naive_utc(),
             read_progress: None,
             downloaded_path: None,
+            removed_at: None,
             next: None,
             prev: None,
         }
@@ -83,6 +85,7 @@ impl From<crate::domain::entities::chapter::Chapter> for Chapter {
             date_added: val.date_added,
             read_progress: None,
             downloaded_path: val.downloaded_path,
+            removed_at: val.removed_at,
             next: val.next,
             prev: val.prev,
         }
@@ -102,6 +105,7 @@ impl From<Chapter> for crate::domain::entities::chapter::Chapter {
             uploaded: val.uploaded,
             date_added: val.date_added,
             downloaded_path: val.downloaded_path,
+            removed_at: val.removed_at,
             next: val.next,
             prev: val.prev,
         }
@@ -181,7 +185,12 @@ impl Chapter {
     ) -> Result<Vec<String>> {
         let mut pages = ctx
             .data::<ChapterService<ChapterRepositoryImpl>>()?
-            .fetch_chapter_pages(self.source_id, &self.path, &self.downloaded_path)
+            .fetch_chapter_pages(
+                self.source_id,
+                &self.path,
+                &self.downloaded_path,
+                self.removed_at.is_some(),
+            )
             .await?;
 
         let image_svc =
@@ -200,6 +209,12 @@ impl Chapter {
 
     async fn downloaded_path(&self) -> Option<String> {
         self.downloaded_path.clone()
+    }
+
+    /// The source no longer lists this chapter. It can only be read if it is
+    /// downloaded.
+    async fn is_removed(&self) -> bool {
+        self.removed_at.is_some()
     }
 
     async fn download_status(&self, ctx: &Context<'_>) -> Result<Option<DownloadQueueEntry>> {

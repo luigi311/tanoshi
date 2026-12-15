@@ -66,4 +66,5 @@ pub struct DownloadedChapter {
     pub uploaded: NaiveDateTime,
     pub date_added: NaiveDateTime,
     pub downloaded_path: Option<String>,
+    pub removed_at: Option<NaiveDateTime>,
 }

@@ -29,4 +29,6 @@ pub struct HistoryChapter {
     pub last_page_read: i64,
     pub is_complete: bool,
     pub source_id: i64,
+    /// The source no longer lists the chapter and it is not downloaded.
+    pub is_unavailable: bool,
 }

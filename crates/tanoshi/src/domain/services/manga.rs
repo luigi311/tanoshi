@@ -93,19 +93,17 @@ where
         source_id: i64,
         path: &str,
     ) -> Result<Manga, MangaError> {
-        let manga = if let Ok(manga) = self.repo.get_manga_by_source_path(source_id, path).await {
-            manga
-        } else {
-            let mut manga = self
-                .sources
-                .get_manga_detail(source_id, path.to_string())
-                .await?
-                .into();
+        if let Some(manga) = self.repo.get_manga_by_source_path(source_id, path).await? {
+            return Ok(manga);
+        }
 
-            self.repo.insert_manga(&mut manga).await?;
+        let mut manga = self
+            .sources
+            .get_manga_detail(source_id, path.to_string())
+            .await?
+            .into();
 
-            manga
-        };
+        self.repo.insert_manga(&mut manga).await?;
 
         Ok(manga)
     }

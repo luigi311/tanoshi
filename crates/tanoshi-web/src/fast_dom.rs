@@ -86,6 +86,11 @@ function chStat(li,o,c,pg,fl){
   const w=(fl&4)!==0;
   if(w&&!li._dl){const dl=chDlT.cloneNode(true);li.appendChild(dl);li._dl=dl}
   else if(!w&&li._dl){li._dl.remove();li._dl=null}
+  let r=li._rm;
+  if(fl&8){
+    if(!r){r=E("span",0,"font-size:smaller;font-weight:500;");c.appendChild(r);li._rm=r}
+    r.textContent=w?"Removed from source":"No longer available";if(!w)o.style.opacity="0.5";
+  }else if(r){r.remove();li._rm=null}
 }
 export function chapters_build(ul,packed,pages,flags,order,editing){
   chInit();
@@ -93,7 +98,7 @@ export function chapters_build(ul,packed,pages,flags,order,editing){
   for(let i=0,j=0;i<n;i++,j+=3){
     const li=chT.cloneNode(true),o=li.firstChild,c=o.firstChild.firstChild,m=c.children[1];
     c.firstChild.textContent=p[j];m.firstChild.textContent=p[j+1];m.lastChild.textContent=p[j+2];
-    li._idx=i;li._o=o;li._c=c;li._pg=null;li._dl=null;li._cb=null;
+    li._idx=i;li._o=o;li._c=c;li._pg=null;li._dl=null;li._rm=null;li._cb=null;
     chStat(li,o,c,pages[i],flags[i]);
     if(editing){const cb=chCbT.cloneNode(false);li.insertBefore(cb,o);li._cb=cb}
     ns[i]=li;

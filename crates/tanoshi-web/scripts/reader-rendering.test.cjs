@@ -74,7 +74,7 @@ test("image updates preserve unrelated reader pages", { timeout: 60000 }, async 
             chapters: [
               { id: 101, title: "Opening", number: 1, scanlator: "Scan", uploaded: "2026-01-01T00:00:00",
                 readProgress: { at: "2026-01-02T00:00:00", lastPage: 2, isComplete: false },
-                downloadedPath: null, downloadStatus: null },
+                downloadedPath: null, isRemoved: false, downloadStatus: null },
             ],
           } },
           UpdatePageReadAt: { updatePageReadAt: 1 },

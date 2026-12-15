@@ -1,7 +1,6 @@
-use sqlx::{
-    migrate::MigrateError,
-    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions},
-};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
+
+mod migrations;
 
 const SQLITE_READ_CONNECTIONS: u32 = 4;
 const SQLITE_WRITE_CONNECTIONS: u32 = 1;
@@ -24,16 +23,33 @@ impl Pool {
         &self.write
     }
 
+    /// Closes both pools and leaves all data in the main database file.
     pub async fn close(&self) {
-        // sqlx 0.8 can return from close() after a connection finishes its
-        // return-to-pool ping and lands in the idle queue, leaving the file
-        // open (which blocks deletion on Windows). Repeat until none remain;
-        // checked-out connections make close() wait, so this does not spin.
-        loop {
-            tokio::join!(self.read.close(), self.write.close());
-            if self.read.size() == 0 && self.write.size() == 0 {
-                break;
-            }
+        // SQLite merges the WAL when the last connection closes, but a
+        // read-only connection cannot, so the readers have to go first.
+        close_completely(&self.read).await;
+        // The writer may have been dropped while idle. Checkpointing reopens it
+        // if so; when the pool is already closed there is nothing left to do.
+        match sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .execute(&self.write)
+            .await
+        {
+            Ok(_) | Err(sqlx::Error::PoolClosed) => {}
+            Err(e) => warn!("failed to merge the write-ahead log into the database: {e}"),
+        }
+        close_completely(&self.write).await;
+    }
+}
+
+async fn close_completely(pool: &SqlitePool) {
+    // sqlx 0.8 can return from close() after a connection finishes its
+    // return-to-pool ping and lands in the idle queue, leaving the file
+    // open (which blocks deletion on Windows). Repeat until none remain;
+    // checked-out connections make close() wait, so this does not spin.
+    loop {
+        pool.close().await;
+        if pool.size() == 0 {
+            break;
         }
     }
 }
@@ -59,19 +75,12 @@ pub async fn establish_connection(
         .connect_with(opts)
         .await?;
 
-    match sqlx_macros::migrate!("./migrations").run(&write).await {
-        Err(MigrateError::VersionMismatch(version)) => {
-            warn!("migration {version} was previously applied but has been modified");
-        }
-        Err(e) => {
-            error!("database migration failed: {e}");
-            write.close().await;
-            return Err(e.into());
-        }
-        _ => {
-            info!("database migrations applied successfully");
-        }
+    if let Err(e) = migrations::run(&write).await {
+        error!("database migration failed: {e:#}");
+        write.close().await;
+        return Err(e);
     }
+    info!("database migrations applied successfully");
 
     // Open readers after migrations. They inherit the database's WAL mode;
     // setting journal_mode on a read-only connection could require a write.

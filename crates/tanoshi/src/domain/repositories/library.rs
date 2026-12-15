@@ -6,7 +6,7 @@ use futures::stream::BoxStream;
 use thiserror::Error;
 
 use crate::domain::entities::{
-    library::{Category, LibraryUpdate},
+    library::{Category, LibraryUpdate, MangaMigration},
     manga::Manga,
     user::User,
 };
@@ -15,6 +15,8 @@ use crate::domain::entities::{
 pub enum LibraryRepositoryError {
     #[error("database error: {0}")]
     DbError(#[from] sqlx::Error),
+    #[error("the destination manga has no chapters")]
+    EmptyDestination,
 }
 
 #[async_trait]
@@ -96,12 +98,17 @@ pub trait LibraryRepository: Clone + Send + Sync {
         manga_id: i64,
     ) -> Result<(), LibraryRepositoryError>;
 
+    /// Replaces a manga in the user's library with another one, moving its
+    /// categories and trackers and copying read progress to matching chapters.
+    /// The old manga leaves the library but keeps its reading history. If both
+    /// are in the library, the destination gains the old manga's categories.
+    /// Changes nothing if the destination has no chapters to read.
     async fn migrate_manga(
         &self,
         user_id: i64,
         from_manga_id: i64,
         to_manga_id: i64,
-    ) -> Result<(), LibraryRepositoryError>;
+    ) -> Result<MangaMigration, LibraryRepositoryError>;
 
     async fn get_first_library_updates(
         &self,

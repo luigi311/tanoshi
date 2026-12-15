@@ -2,6 +2,7 @@ use std::{
     future::Future,
     panic::AssertUnwindSafe,
     path::{Path, PathBuf},
+    str::FromStr,
     sync::{
         Arc, Mutex as StdMutex, RwLock, RwLockReadGuard, RwLockWriteGuard,
         atomic::{AtomicU8, AtomicU64, Ordering},
@@ -9,11 +10,11 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail, ensure};
 use bytes::Bytes;
 use fnv::FnvHashMap;
-use tanoshi_lib::prelude::{ChapterInfo, Input, Lang, MangaInfo, SourceInfo};
-use tokio::sync::Mutex as AsyncMutex;
+use tanoshi_lib::prelude::{ChapterInfo, Input, Lang, MangaInfo, SourceInfo, Version};
+use tokio::{io::AsyncWriteExt, sync::Mutex as AsyncMutex};
 
 use crate::{
     PLUGIN_EXTENSION,
@@ -28,6 +29,7 @@ use super::worker::{
 
 const STAGED_LIBRARY_PREFIX: &str = ".tanoshi-staged-";
 const INSTALL_TEMP_PREFIX: &str = ".tanoshi-install-";
+// Left by earlier versions; they must not be loaded as plugins.
 const INSTALL_BACKUP_PREFIX: &str = ".tanoshi-backup-";
 const CALL_RUNNING: u8 = 0;
 const CALL_ABANDONED: u8 = 1;
@@ -206,8 +208,20 @@ fn cleanup_managed_libraries(dir: &Path) {
     }
 }
 
-struct PluginFileReplacement {
-    backup_path: Option<PathBuf>,
+/// A downloaded plugin, deleted unless it was moved into place.
+struct TemporaryPlugin(PathBuf);
+
+impl Drop for TemporaryPlugin {
+    fn drop(&mut self) {
+        if let Err(error) = std::fs::remove_file(&self.0)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!(
+                "failed to remove downloaded extension {}: {error}",
+                self.0.display()
+            );
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -384,64 +398,6 @@ impl ExtensionManager {
             return Err(error.into());
         }
         Ok(staged_path)
-    }
-
-    fn cleanup_managed_file(path: &Path) {
-        if let Err(error) = std::fs::remove_file(path)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            warn!(
-                "failed to remove managed extension file {}: {error}",
-                path.display()
-            );
-        }
-    }
-
-    async fn replace_plugin_file(
-        &self,
-        temporary_path: &Path,
-        plugin_path: &Path,
-    ) -> Result<PluginFileReplacement> {
-        let backup_path = match tokio::fs::metadata(plugin_path).await {
-            Ok(_) => {
-                let backup_path = self.unique_managed_path(plugin_path, INSTALL_BACKUP_PREFIX)?;
-                tokio::fs::rename(plugin_path, &backup_path).await?;
-                Some(backup_path)
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
-        };
-
-        if let Err(error) = tokio::fs::rename(temporary_path, plugin_path).await {
-            if let Some(backup_path) = backup_path.as_ref()
-                && let Err(restore_error) = tokio::fs::rename(backup_path, plugin_path).await
-            {
-                return Err(anyhow!(
-                    "failed to replace extension {}: {error}; failed to restore the previous file: {restore_error}",
-                    plugin_path.display()
-                ));
-            }
-            return Err(error.into());
-        }
-
-        Ok(PluginFileReplacement { backup_path })
-    }
-
-    async fn rollback_plugin_file(
-        &self,
-        plugin_path: &Path,
-        replacement: PluginFileReplacement,
-    ) -> Result<()> {
-        match tokio::fs::remove_file(plugin_path).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-
-        if let Some(backup_path) = replacement.backup_path {
-            tokio::fs::rename(backup_path, plugin_path).await?;
-        }
-        Ok(())
     }
 
     fn read(&self) -> Result<RwLockReadGuard<'_, FnvHashMap<i64, Arc<SourceEntry>>>> {
@@ -976,132 +932,148 @@ impl ExtensionManager {
             .collect())
     }
 
-    pub async fn install(&self, repo_url: &str, name: &str) -> Result<()> {
-        let plugin_name = normalize_plugin_name(name);
+    /// Install a source that isn't installed yet.
+    pub async fn install(&self, repo_url: &str, name: &str, source_id: i64) -> Result<()> {
+        self.install_plugin(repo_url, name, source_id, None).await
+    }
+
+    /// Replace an installed source with a newer version. The installed one
+    /// answers calls until then, and is kept if the new one can't be used.
+    pub async fn update(&self, repo_url: &str, name: &str, source_id: i64) -> Result<()> {
+        let installed = self.entry(source_id)?;
+        self.install_plugin(repo_url, name, source_id, Some(installed))
+            .await
+    }
+
+    async fn install_plugin(
+        &self,
+        repo_url: &str,
+        name: &str,
+        source_id: i64,
+        installed: Option<Arc<SourceEntry>>,
+    ) -> Result<()> {
         let source_file_url = format!(
             "{}/{}/{}.{}",
             repo_url,
             env!("TARGET"),
-            plugin_name,
+            normalize_plugin_name(name),
             PLUGIN_EXTENSION
         );
+        // An update keeps the installed file's name even if the source was
+        // renamed, so the old version can't be loaded next to the new one.
+        let plugin_name = installed
+            .as_deref()
+            .map_or_else(|| normalize_plugin_name(name), entry_plugin_name);
+        let plugin_path = self.dir.join(&plugin_name).with_extension(PLUGIN_EXTENSION);
 
         info!("downloading {source_file_url}");
 
-        let contents = reqwest::get(&source_file_url).await?.bytes().await?;
-        let plugin_path = self.dir.join(&plugin_name).with_extension(PLUGIN_EXTENSION);
-        let temporary_path = self.unique_managed_path(&plugin_path, INSTALL_TEMP_PREFIX)?;
+        let contents = reqwest::get(&source_file_url)
+            .await?
+            .error_for_status()?
+            .bytes()
+            .await?;
+        let temporary =
+            TemporaryPlugin(self.unique_managed_path(&plugin_path, INSTALL_TEMP_PREFIX)?);
+        let mut file = tokio::fs::File::create(&temporary.0).await?;
+        file.write_all(&contents).await?;
+        // The content must be on disk before the file replaces a working one.
+        file.sync_all().await?;
+        drop(file);
 
-        if let Err(error) = tokio::fs::write(&temporary_path, contents).await {
-            Self::cleanup_managed_file(&temporary_path);
-            return Err(error.into());
-        }
         let lifecycle_lock = self.lifecycle_lock(&plugin_name)?;
         let _lifecycle_guard = lifecycle_lock.lock_owned().await;
 
-        let validation_entry = match self
-            .load_worker_from_path(&temporary_path, plugin_path.clone())
+        let entry = self
+            .load_worker_from_path(&temporary.0, plugin_path.clone())
+            .await?;
+        let replaced = match self
+            .check_and_register(&entry, source_id, installed.as_ref(), &temporary.0)
             .await
         {
-            Ok(entry) => entry,
-            Err(error) => {
-                Self::cleanup_managed_file(&temporary_path);
-                return Err(error);
-            }
-        };
-        if let Some(worker) = validation_entry.worker() {
-            worker.shutdown().await;
-        }
-        drop(validation_entry);
-
-        // Resolve the current registration before mutating the plugin file.
-        // Keep its staged worker serving until the replacement is ready, then
-        // pause it only for the map swap below.
-        let previous = self.entry_for_plugin(&plugin_name)?;
-        let previous_worker = previous.as_ref().and_then(|entry| entry.worker());
-
-        let replacement = match self
-            .replace_plugin_file(&temporary_path, &plugin_path)
-            .await
-        {
-            Ok(replacement) => replacement,
-            Err(error) => {
-                Self::cleanup_managed_file(&temporary_path);
-                return Err(error);
-            }
-        };
-
-        let entry = match self
-            .load_worker_from_path(&plugin_path, plugin_path.clone())
-            .await
-        {
-            Ok(entry) => entry,
-            Err(error) => {
-                if let Err(rollback_error) =
-                    self.rollback_plugin_file(&plugin_path, replacement).await
-                {
-                    return Err(anyhow!(
-                        "failed to load the installed extension: {error}; failed to restore the previous file: {rollback_error}"
-                    ));
-                }
-                return Err(error);
-            }
-        };
-
-        if let Err(error) = self.apply_saved_preferences(&entry).await {
-            if let Some(worker) = entry.worker() {
-                worker.shutdown().await;
-            }
-            if let Err(rollback_error) = self.rollback_plugin_file(&plugin_path, replacement).await
-            {
-                return Err(anyhow!(
-                    "failed to apply saved preferences to the installed extension: {error}; failed to restore the previous file: {rollback_error}"
-                ));
-            }
-            return Err(error);
-        }
-
-        // Only pause the previous worker for this plugin right before the
-        // atomic map swap below, so it keeps serving calls through the new
-        // worker's spawn, validation, and preference replay above. A
-        // failure past this point resumes the same staged worker,
-        // preserving the previous registration.
-        if let Some(worker) = previous_worker.as_ref() {
-            worker.pause().await;
-        }
-
-        let retired = match self.replace_plugin_entry(entry.clone(), previous.as_ref()) {
-            Ok(retired) => retired,
+            Ok(replaced) => replaced,
             Err(error) => {
                 if let Some(worker) = entry.worker() {
                     worker.shutdown().await;
                 }
-                if let Some(worker) = previous_worker.as_ref() {
-                    worker.resume();
-                }
-                if let Err(rollback_error) =
-                    self.rollback_plugin_file(&plugin_path, replacement).await
-                {
-                    return Err(anyhow!(
-                        "failed to register extension: {error}; failed to restore the previous file: {rollback_error}"
-                    ));
-                }
                 return Err(error);
             }
         };
-        for entry in retired {
-            if let Some(worker) = entry.worker() {
-                worker.shutdown().await;
-            }
-        }
-
-        if let Some(backup_path) = replacement.backup_path {
-            Self::cleanup_managed_file(&backup_path);
+        if let Some(worker) = replaced.as_ref().and_then(|entry| entry.worker()) {
+            worker.shutdown().await;
         }
 
         info!("installed extension {name}");
 
         Ok(())
+    }
+
+    /// Check that nothing else changed the source, or took its file, while the
+    /// new plugin was prepared.
+    fn ensure_unchanged(
+        sources: &FnvHashMap<i64, Arc<SourceEntry>>,
+        source_id: i64,
+        installed: Option<&Arc<SourceEntry>>,
+        plugin_path: &Path,
+    ) -> Result<()> {
+        match (installed, sources.get(&source_id)) {
+            (None, None) => {}
+            (Some(installed), Some(current)) if Arc::ptr_eq(installed, current) => {}
+            (None, Some(_)) => bail!("source {source_id} is already installed"),
+            (Some(_), _) => bail!("source {source_id} was changed by another request"),
+        }
+        if let Some(other) = sources
+            .values()
+            .find(|entry| entry.source_id != source_id && entry.plugin_path() == Some(plugin_path))
+        {
+            bail!(
+                "{} is already used by {} ({})",
+                plugin_path.display(),
+                other.source_name(),
+                other.source_id
+            );
+        }
+        Ok(())
+    }
+
+    /// Replace the installed version with a loaded plugin, if it is the expected
+    /// one and accepts the saved preferences.
+    async fn check_and_register(
+        &self,
+        entry: &Arc<SourceEntry>,
+        source_id: i64,
+        installed: Option<&Arc<SourceEntry>>,
+        temporary_path: &Path,
+    ) -> Result<Option<Arc<SourceEntry>>> {
+        ensure!(
+            entry.source_id == source_id,
+            "expected source {source_id}, but the downloaded extension is {} ({})",
+            entry.source_name(),
+            entry.source_id
+        );
+        if let Some(installed) = installed {
+            let (new, old) = (entry.source_info.version, installed.source_info.version);
+            ensure!(
+                Version::from_str(new)? > Version::from_str(old)?,
+                "the downloaded version {new} is not newer than the installed version {old}"
+            );
+        }
+        self.apply_saved_preferences(entry).await?;
+
+        let plugin_path = entry
+            .plugin_path()
+            .ok_or_else(|| anyhow!("extension has no file"))?;
+        let mut sources = self.write()?;
+        Self::ensure_unchanged(&sources, source_id, installed, plugin_path)?;
+        // This either replaces the file or leaves it alone, and nothing after it
+        // can fail. The running workers use their own copies of the plugins.
+        std::fs::rename(temporary_path, plugin_path)?;
+        let replaced = sources.insert(source_id, entry.clone());
+        drop(sources);
+        if let Some(replaced) = &replaced {
+            replaced.queue.close();
+        }
+        Ok(replaced)
     }
 
     async fn load_worker_from_path(
@@ -1237,35 +1209,6 @@ impl ExtensionManager {
             .values()
             .find(|entry| entry_plugin_name(entry) == plugin_name)
             .cloned())
-    }
-
-    fn replace_plugin_entry(
-        &self,
-        entry: Arc<SourceEntry>,
-        previous: Option<&Arc<SourceEntry>>,
-    ) -> Result<Vec<Arc<SourceEntry>>> {
-        let mut retired = Vec::new();
-        let mut sources = self.write()?;
-
-        if let Some(previous) = previous
-            && sources
-                .get(&previous.source_id)
-                .is_some_and(|current| Arc::ptr_eq(current, previous))
-            && let Some(previous) = sources.remove(&previous.source_id)
-        {
-            retired.push(previous);
-        }
-
-        if let Some(replaced) = sources.insert(entry.source_id, entry)
-            && !retired.iter().any(|entry| Arc::ptr_eq(entry, &replaced))
-        {
-            retired.push(replaced);
-        }
-
-        for entry in &retired {
-            entry.queue.close();
-        }
-        Ok(retired)
     }
 
     pub async fn unload(&self, source_id: i64) -> Result<()> {
@@ -1748,7 +1691,7 @@ mod tests {
         let plugin_path = dir.join("race.so");
         let old_calls = Arc::new(AtomicUsize::new(0));
         let old_entry = preference_entry(1, old_calls.clone(), &plugin_path);
-        manager.insert_entry(old_entry.clone()).unwrap();
+        manager.insert_entry(old_entry).unwrap();
 
         let lifecycle_lock = manager.lifecycle_lock("race").unwrap();
         let lifecycle_guard = lifecycle_lock.lock_owned().await;
@@ -1764,10 +1707,8 @@ mod tests {
         );
 
         let new_calls = Arc::new(AtomicUsize::new(0));
-        let new_entry = preference_entry(2, new_calls.clone(), &plugin_path);
-        manager
-            .replace_plugin_entry(new_entry, Some(&old_entry))
-            .unwrap();
+        let new_entry = preference_entry(1, new_calls.clone(), &plugin_path);
+        manager.insert_entry(new_entry).unwrap();
         drop(lifecycle_guard);
 
         preference_save.await.unwrap();

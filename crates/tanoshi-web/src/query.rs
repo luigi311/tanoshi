@@ -1185,13 +1185,12 @@ pub async fn refresh_chapters(manga_id: Option<i64>, wait: bool) -> Result<(), B
 
 /// Migrate a library manga to another source: the server moves the library
 /// entry (with categories), read progress, and trackers to the manga at
-/// `to_path` on `to_source_id` in one transaction. Returns the destination
-/// manga id.
+/// `to_path` on `to_source_id` in one transaction. Returns what carried over.
 pub async fn migrate_manga(
     from_manga_id: i64,
     to_source_id: i64,
     to_path: String,
-) -> Result<i64, Box<dyn Error>> {
+) -> Result<migrate_manga::MigrateMangaMigrateManga, Box<dyn Error>> {
     Ok(post_graphql::<MigrateManga>(migrate_manga::Variables {
         manga_id: from_manga_id,
         to_source_id,

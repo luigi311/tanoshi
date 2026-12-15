@@ -19,6 +19,7 @@ use anyhow::{Result, anyhow};
 use bytes::Bytes;
 use chrono::Utc;
 use reqwest::Url;
+use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
     fs::{self, File},
@@ -47,10 +48,47 @@ type DownloadReceiver = UnboundedReceiver<Command>;
 const MAX_RETRIES: usize = 3;
 const RETRY_DELAY_SECS: u64 = 3;
 const QUEUE_RETRY_DELAY: Duration = Duration::from_secs(30);
+/// In bytes, the limit on most filesystems.
+const MAX_FILENAME_LEN: usize = 255;
 
 /// Strip characters that are invalid in file names on common filesystems.
 fn sanitize_filename(name: &str) -> String {
     name.replace(&['\\', '/', ':', '*', '?', '\"', '<', '>', '|'][..], "")
+}
+
+/// The archive's file name, or the name used until it is complete. The chapter
+/// ID keeps apart chapters with the same number and title, and those whose
+/// titles only differ in characters that were stripped.
+fn archive_name(chapter_title: &str, chapter_id: i64, temporary: bool) -> String {
+    let suffix = format!(
+        " [{chapter_id}]{}.cbz",
+        if temporary { ".temp" } else { "" }
+    );
+    // Shorten by the longest suffix, so both names are cut at the same place.
+    let mut end = MAX_FILENAME_LEN - format!(" [{chapter_id}].temp.cbz").len();
+    end = chapter_title.floor_char_boundary(end);
+    format!("{}{suffix}", &chapter_title[..end])
+}
+
+/// What the names of all versions of a page start with.
+fn page_prefix(rank: i64) -> String {
+    format!("{rank:04}_")
+}
+
+/// A page's name in the archive. Browsers cache pages by name, so it identifies
+/// the image: downloading a chapter again reuses the pages that are the same
+/// and shows the ones that changed.
+fn page_name(rank: i64, url: &Url, data: &[u8]) -> String {
+    let hash = Sha256::digest(data);
+    let hash = u64::from_be_bytes(hash[..8].try_into().expect("a SHA-256 hash has 32 bytes"));
+    // The reader recognizes images by their extension.
+    let extension = url
+        .path_segments()
+        .and_then(Iterator::last)
+        .and_then(|name| name.rsplit_once('.'))
+        .map(|(_, extension)| format!(".{extension}"))
+        .unwrap_or_default();
+    format!("{}{hash:016x}{extension}", page_prefix(rank))
 }
 
 #[derive(Debug)]
@@ -124,46 +162,23 @@ where
             anyhow::bail!("local source can't be downloaded");
         }
 
-        if self.validated_chapter == Some(chapter.id) {
-            self.validated_chapter = None;
+        if chapter.removed_at.is_some() {
+            anyhow::bail!(
+                "chapter {} is no longer available from its source",
+                chapter.id
+            );
         }
 
-        let existing_path = self
-            .download_repo
-            .get_chapter_downloaded_path(chapter.id)
-            .await
-            .unwrap_or_default();
-
-        if !existing_path.is_empty() {
-            // Remove the old archive file
-            let old_archive = Path::new(&existing_path);
-            if async_fs::try_exists(old_archive).await.unwrap_or(false) {
-                async_fs::remove_file(old_archive).await?;
-            }
-
-            // Clear the downloaded path in the DB
-            self.download_repo
-                .update_chapter_downloaded_path(chapter.id, None)
-                .await?;
-        }
-
-        // Also clear any stale queue entries for this chapter
-        self.download_repo
-            .delete_single_chapter_download_queue(chapter.id)
-            .await
-            .ok(); // ignore if nothing to delete
-
-        let priority = self
-            .download_repo
-            .get_download_queue_last_priority()
-            .await?
-            .map_or(0, |p| p + 1);
-
+        // Get the new pages before touching an earlier attempt. A finished
+        // download stays readable until `finish_chapter` replaces it.
         let manga = self.manga_repo.get_manga_by_id(chapter.manga_id).await?;
         let pages = self
             .ext
             .get_pages(manga.source_id, chapter.path.clone())
             .await?;
+        if pages.is_empty() {
+            anyhow::bail!("source returned no pages for chapter {}", chapter.id);
+        }
 
         let source = self.ext.get_source_info(manga.source_id)?;
         let source_name = sanitize_filename(&source.name);
@@ -175,12 +190,27 @@ where
         self.save_manga_info_if_not_exists(&manga_path, &manga)
             .await?;
 
+        if self.validated_chapter == Some(chapter.id) {
+            self.validated_chapter = None;
+        }
+
         // Remove any leftover temp file from a previous interrupted download
-        let temp_archive = manga_path.join(format!("{}.temp.cbz", chapter_title));
-        if async_fs::try_exists(&temp_archive).await.unwrap_or(false) {
+        let temp_archive = manga_path.join(archive_name(&chapter_title, chapter.id, true));
+        if async_fs::try_exists(&temp_archive).await? {
             debug!("removing leftover temp archive {}", temp_archive.display());
             async_fs::remove_file(temp_archive).await?;
         }
+
+        // Also clear any stale queue entries for this chapter
+        self.download_repo
+            .delete_single_chapter_download_queue(chapter.id)
+            .await?;
+
+        let priority = self
+            .download_repo
+            .get_download_queue_last_priority()
+            .await?
+            .map_or(0, |p| p + 1);
 
         let mut queue = vec![];
         let date_added = Utc::now().naive_utc();
@@ -229,7 +259,11 @@ where
             .download_dir
             .join(&chapter.source_name)
             .join(&chapter.manga_title)
-            .join(format!("{}.temp.cbz", chapter.chapter_title));
+            .join(archive_name(
+                &chapter.chapter_title,
+                chapter.chapter_id,
+                true,
+            ));
         match async_fs::remove_file(tmp).await {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
@@ -296,15 +330,35 @@ where
         tmp: &Path,
         archive_path: &Path,
     ) -> Result<()> {
-        if async_fs::try_exists(tmp).await.unwrap_or(false) {
+        if async_fs::try_exists(tmp).await? {
             async_fs::rename(tmp, archive_path).await?;
         }
+        let previous = self
+            .download_repo
+            .get_chapter_downloaded_path(queue.chapter_id)
+            .await?;
         self.download_repo
             .update_chapter_downloaded_path(
                 queue.chapter_id,
                 Some(archive_path.display().to_string()),
             )
             .await?;
+        // An earlier download may have a different name. Compare the files, as
+        // the download directory may have been reached by another path then.
+        // Failing to delete it only leaves a file behind, so the new one still
+        // counts as finished.
+        if let Some(previous) = previous
+            && let Ok(previous_file) = async_fs::canonicalize(&previous).await
+            && previous_file != async_fs::canonicalize(archive_path).await?
+            && !self
+                .download_repo
+                .is_archive_shared(queue.chapter_id, &previous)
+                .await?
+            && let Err(error) = async_fs::remove_file(&previous).await
+            && error.kind() != ErrorKind::NotFound
+        {
+            warn!("failed to delete replaced download {previous}: {error}");
+        }
         self.download_repo
             .delete_single_chapter_download_queue(queue.chapter_id)
             .await?;
@@ -351,13 +405,14 @@ where
     async fn write_page(
         manga_path: &Path,
         tmp: &Path,
-        filename: &str,
+        rank: i64,
+        url: &Url,
         data: Bytes,
         append: bool,
     ) -> Result<()> {
         let manga_path = manga_path.to_owned();
         let tmp = tmp.to_owned();
-        let filename = filename.to_owned();
+        let url = url.clone();
         spawn_blocking(move || {
             #[cfg(test)]
             tests::before_archive_write(&tmp);
@@ -368,7 +423,7 @@ where
                 ZipWriter::new(File::create(tmp)?)
             };
             zip.start_file(
-                filename,
+                page_name(rank, &url, &data),
                 SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
             )?;
             zip.write_all(&data)?;
@@ -470,8 +525,9 @@ where
             .download_dir
             .join(&queue.source_name)
             .join(&queue.manga_title);
-        let archive_path = manga_path.join(format!("{}.cbz", queue.chapter_title));
-        let tmp = manga_path.join(format!("{}.temp.cbz", queue.chapter_title));
+        let archive_path =
+            manga_path.join(archive_name(&queue.chapter_title, queue.chapter_id, false));
+        let tmp = manga_path.join(archive_name(&queue.chapter_title, queue.chapter_id, true));
 
         // A completed queue may have been interrupted before or after the rename.
         // Never use an older final archive to resume a partially downloaded chapter.
@@ -505,18 +561,14 @@ where
         }
 
         let url = Url::parse(&queue.url)?;
-        let filename = format!(
-            "{:04}_{}",
-            queue.rank,
-            url.path_segments()
-                .and_then(Iterator::last)
-                .ok_or_else(|| anyhow!("no filename"))?
-        );
         // If the app stopped after writing the page but before updating SQLite,
         // keep the existing entry instead of appending a duplicate.
-        let already_written = archive
-            .as_ref()
-            .is_some_and(|archive| archive.index_for_name(&filename).is_some());
+        let prefix = page_prefix(queue.rank);
+        let already_written = archive.as_ref().is_some_and(|archive| {
+            archive
+                .file_names()
+                .any(|name| name.is_ok_and(|name| name.starts_with(&prefix)))
+        });
         let append = archive.is_some();
         drop(archive);
         if !already_written {
@@ -527,7 +579,7 @@ where
             // Finish and flush in one blocking task, awaiting it before progress
             // updates or cleanup commands can run. A hard exit during this write
             // is handled by archive recovery on the next run.
-            Self::write_page(&manga_path, &tmp, &filename, data, append).await?;
+            Self::write_page(&manga_path, &tmp, queue.rank, &url, data, append).await?;
         }
 
         self.download_repo
@@ -575,12 +627,11 @@ where
                         let manga_title = manga.map(|m| m.title).unwrap_or_default();
                         // Check if chapter is already downloaded
                         match self.download_repo.get_chapter_downloaded_path(chapter.chapter.id).await {
-                            Ok(path) => {
-                                if !path.is_empty() {
-                                    debug!("chapter {} for manga {} already downloaded, skipping", chapter.chapter.title, manga_title);
-                                    continue;
-                                }
+                            Ok(Some(_)) => {
+                                debug!("chapter {} for manga {} already downloaded, skipping", chapter.chapter.title, manga_title);
+                                continue;
                             }
+                            Ok(None) => {}
                             Err(e) => {
                                 error!("failed to get downloaded path for chapter {}, reason: {:?}", chapter.chapter.id, e);
                             }
