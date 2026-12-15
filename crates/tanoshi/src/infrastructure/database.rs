@@ -1,7 +1,6 @@
-use sqlx::{
-    migrate::MigrateError,
-    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions},
-};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
+
+mod migrations;
 
 const SQLITE_READ_CONNECTIONS: u32 = 4;
 const SQLITE_WRITE_CONNECTIONS: u32 = 1;
@@ -59,19 +58,12 @@ pub async fn establish_connection(
         .connect_with(opts)
         .await?;
 
-    match sqlx_macros::migrate!("./migrations").run(&write).await {
-        Err(MigrateError::VersionMismatch(version)) => {
-            warn!("migration {version} was previously applied but has been modified");
-        }
-        Err(e) => {
-            error!("database migration failed: {e}");
-            write.close().await;
-            return Err(e.into());
-        }
-        _ => {
-            info!("database migrations applied successfully");
-        }
+    if let Err(e) = migrations::run(&write).await {
+        error!("database migration failed: {e:#}");
+        write.close().await;
+        return Err(e);
     }
+    info!("database migrations applied successfully");
 
     // Open readers after migrations. They inherit the database's WAL mode;
     // setting journal_mode on a read-only connection could require a write.

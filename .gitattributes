@@ -1,0 +1,3 @@
+# sqlx records a checksum of each migration's raw bytes, so every platform must
+# check these out with the same line endings.
+*.sql text eol=lf
