@@ -323,6 +323,47 @@ async fn opening_an_unavailable_chapter_fails_without_asking_the_source() {
 }
 
 #[tokio::test]
+async fn pages_of_a_downloaded_chapter_are_read_from_its_archive() {
+    let fixture = Fixture::new().await;
+    let archive = fixture.dir.join("5.cbz");
+    fs::copy(
+        "../../test/data/manga/Space_Adventures_004__c2c__diff_ver.cbz",
+        &archive,
+    )
+    .unwrap();
+    sqlx::query("UPDATE chapter SET downloaded_path = ? WHERE id = 5")
+        .bind(archive.display().to_string())
+        .execute(fixture.pool.write())
+        .await
+        .unwrap();
+    let data = fixture
+        .query(1, "{ chapter(id: 5) { pages source { id } } }", json!({}))
+        .await;
+    let chapter = &data["chapter"];
+    let source_id = chapter["source"]["id"].as_i64().unwrap();
+    let pages = chapter["pages"].as_array().unwrap();
+    assert_eq!(pages.len(), 36);
+
+    // The source is not installed here, as it has no part in this.
+    let images = ImageService::new(
+        ImageRepositoryImpl::new(ExtensionManager::new(&fixture.dir)),
+        ImageCacheRepositoryImpl::new(&fixture.dir),
+    );
+    let secret = "removed-test-key";
+    let image = images
+        .fetch_image(secret, pages[0].as_str().unwrap(), source_id)
+        .await
+        .unwrap();
+    assert_eq!(image.content_type, "image/jpeg");
+    assert!(image.data.starts_with(&[0xff, 0xd8]));
+    // A source can't pass off the same file as one of its images.
+    let path = archive.join("SPA00401.JPG").display().to_string();
+    let link = images.link(secret, source_id, &path).unwrap();
+    assert!(images.fetch_image(secret, &link, source_id).await.is_err());
+    fixture.pool.close().await;
+}
+
+#[tokio::test]
 async fn a_migrated_manga_leaves_the_library_but_keeps_its_history() {
     let fixture = Fixture::new().await;
     let before = fixture.detail(1).await;

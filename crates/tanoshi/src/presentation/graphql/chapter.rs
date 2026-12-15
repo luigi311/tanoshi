@@ -198,8 +198,13 @@ impl Chapter {
 
         if encrypt {
             let secret = &ctx.data::<Config>()?.secret;
+            let is_downloaded = self.downloaded_path.is_some();
             pages.par_iter_mut().try_for_each(|p| -> std::result::Result<(), ImageError> {
-                *p = image_svc.encrypt_image_url(secret, p)?;
+                *p = if is_downloaded {
+                    image_svc.downloaded_link(secret, self.source_id, p)?
+                } else {
+                    image_svc.link(secret, self.source_id, p)?
+                };
                 Ok(())
             })?;
         }

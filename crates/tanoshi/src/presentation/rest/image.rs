@@ -8,7 +8,7 @@ use axum::{
 use serde::Deserialize;
 
 use crate::{
-    domain::services::image::ImageService,
+    domain::services::image::{ImageError, ImageService},
     infrastructure::{
         config::Config,
         domain::repositories::{image::ImageRepositoryImpl, image_cache::ImageCacheRepositoryImpl},
@@ -21,20 +21,31 @@ pub struct Params {
 }
 
 pub async fn fetch_image(
-    Path(encrypted_url): Path<String>,
+    Path(link): Path<String>,
     Query(params): Query<Params>,
     Extension(config): Extension<Config>,
     Extension(svc): Extension<ImageService<ImageCacheRepositoryImpl, ImageRepositoryImpl>>,
 ) -> Result<impl IntoResponse, StatusCode> {
     let image = svc
-        .fetch_image(&config.secret, &encrypted_url, params.source_id)
+        .fetch_image(&config.secret, &link, params.source_id)
         .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        .map_err(|error| {
+            debug!(
+                "cannot open an image of source {}: {error}",
+                params.source_id
+            );
+            match error {
+                ImageError::InvalidLink(_) => StatusCode::NOT_FOUND,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            }
+        })?;
 
     Response::builder()
         .header("Content-Type", image.content_type)
         .header("Content-Length", image.data.len())
         .header("Cache-Control", "max-age=864000")
+        // An SVG opened on its own must not run scripts with access to the app.
+        .header("Content-Security-Policy", "sandbox")
         .body(Body::from(image.data))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }

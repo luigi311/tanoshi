@@ -7018,6 +7018,7 @@ dependencies = [
  "flume",
  "futures",
  "headers",
+ "hmac 0.13.0",
  "http",
  "human-sort",
  "itertools 0.15.0",

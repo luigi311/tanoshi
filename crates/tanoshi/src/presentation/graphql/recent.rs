@@ -55,7 +55,7 @@ impl RecentChapter {
 
         let cover_url = ctx
             .data::<ImageService<ImageCacheRepositoryImpl, ImageRepositoryImpl>>()?
-            .encrypt_image_url(secret, &self.cover_url)?;
+            .link(secret, self.source_id, &self.cover_url)?;
 
         Ok(cover_url)
     }
@@ -127,7 +127,7 @@ impl RecentUpdate {
 
         let cover_url = ctx
             .data::<ImageService<ImageCacheRepositoryImpl, ImageRepositoryImpl>>()?
-            .encrypt_image_url(secret, &self.cover_url)?;
+            .link(secret, self.source_id, &self.cover_url)?;
 
         Ok(cover_url)
     }

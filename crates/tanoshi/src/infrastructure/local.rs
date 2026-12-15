@@ -183,6 +183,27 @@ fn find_details(path: &Path) -> Option<Vec<u8>> {
     }
 }
 
+/// Splits the path of an archive's entry, as made by joining the two.
+fn split_archive_path(path: &str) -> Option<(&str, &str)> {
+    path.match_indices(['/', '\\']).find_map(|(index, _)| {
+        let archive = Path::new(&path[..index]);
+        let is_archive = archive
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| SUPPORTED_FILES.contains(extension))
+            && archive.is_file();
+        is_archive.then(|| (&path[..index], &path[index + 1..]))
+    })
+}
+
+/// Reads an entry from an archive, given a path from [`get_pages_from_archive`].
+pub fn read_from_archive(path: &str) -> Result<Vec<u8>> {
+    let (archive, entry) =
+        split_archive_path(path).ok_or_else(|| anyhow!("{path} is not in an archive"))?;
+
+    ArchiveReader::open(archive)?.read_file(entry)
+}
+
 pub fn get_pages_from_archive(path: &Path) -> Result<Vec<String>, anyhow::Error> {
     let mut archive = ArchiveReader::open(path)?;
     match archive.list_files() {
@@ -430,8 +451,16 @@ impl Extension for Local {
         Ok(pages)
     }
 
-    fn get_image_bytes(&self, _url: String) -> Result<Bytes> {
-        Err(anyhow!("not implemented"))
+    fn get_image_bytes(&self, path: String) -> Result<Bytes> {
+        // Covers come from details.json too, which can name any file.
+        let file = self.resolve(path.clone())?;
+        let data = if file.is_file() {
+            std::fs::read(file)?
+        } else {
+            read_from_archive(&path)?
+        };
+
+        Ok(data.into())
     }
 }
 
@@ -470,6 +499,49 @@ mod test {
             PathBuf::new(),
         ] {
             assert_eq!(read(&outside), [false; 3], "{}", outside.display());
+        }
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_images_in_the_folder_are_read() {
+        let dir = std::env::temp_dir().join(format!("tanoshi-local-{:016x}", rand::random::<u64>()));
+        // A folder can be named like an archive.
+        let title = dir.join("manga/Title.cbz");
+        std::fs::create_dir_all(&title).unwrap();
+        std::fs::write(title.join("1.jpg"), "page").unwrap();
+        let secret = dir.join("config.yml");
+        std::fs::write(&secret, "secret").unwrap();
+        let archive = Path::new("../../test/data/manga/Space_Adventures_004__c2c__diff_ver.cbz");
+        for folder in [&title, &dir] {
+            std::fs::copy(archive, folder.join("2.cbz")).unwrap();
+        }
+        let local = Local::new(1, "Local".to_string(), dir.join("manga"));
+        let read = |path: &Path| local.get_image_bytes(path.display().to_string());
+
+        assert_eq!(read(&title.join("1.jpg")).unwrap(), "page");
+        let page = title.join("2.cbz").join("SPA00401.JPG");
+        assert!(read(&page).unwrap().starts_with(&[0xff, 0xd8]));
+        for refused in [
+            secret.clone(),
+            title.join("../../config.yml"),
+            dir.join("2.cbz").join("SPA00401.JPG"),
+            title.join("2.cbz").join("missing.jpg"),
+            title.join("missing.jpg"),
+            title.clone(),
+            PathBuf::from("/images/cover-placeholder.jpg"),
+            PathBuf::new(),
+        ] {
+            assert!(read(&refused).is_err(), "{}", refused.display());
+        }
+
+        // A book from elsewhere can't make another file its cover.
+        for cover in [secret.display().to_string(), "../../config.yml".into()] {
+            let details = serde_json::json!({ "cover_path": cover }).to_string();
+            std::fs::write(title.join("details.json"), details).unwrap();
+            let manga = local.get_manga_detail(title.display().to_string()).unwrap();
+            assert!(read(Path::new(&manga.cover_url)).is_err(), "{cover}");
         }
 
         std::fs::remove_dir_all(dir).unwrap();

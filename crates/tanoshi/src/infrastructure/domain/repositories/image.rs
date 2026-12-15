@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use async_trait::async_trait;
 
 use tanoshi_vm::extension::ExtensionManager;
@@ -8,7 +6,7 @@ use crate::domain::{
     entities::image::Image,
     repositories::image::{ImageRepository, ImageRepositoryError},
 };
-use crate::infrastructure::archive::ArchiveReader;
+use crate::infrastructure::local;
 
 #[derive(Clone)]
 pub struct ImageRepositoryImpl {
@@ -23,7 +21,7 @@ impl ImageRepositoryImpl {
 
 #[async_trait]
 impl ImageRepository for ImageRepositoryImpl {
-    async fn fetch_image_from_url(
+    async fn fetch_image_from_source(
         &self,
         url: &str,
         source_id: i64,
@@ -34,8 +32,11 @@ impl ImageRepository for ImageRepositoryImpl {
             ));
         }
 
-        // determine content type from the URL
-        let content_type = extract_image_type_from_url(url);
+        let content_type = if url.starts_with("http") {
+            extract_image_type_from_url(url)
+        } else {
+            image_type_from_path(url)
+        };
 
         let bytes = self
             .extension
@@ -44,51 +45,21 @@ impl ImageRepository for ImageRepositoryImpl {
             .map_err(|e| ImageRepositoryError::Other(format!("{e}")))?;
 
         // url.get avoids panicking when byte 80 is not a char boundary
-        debug!("fetched image from extension source_id={source_id}, url='{}...', content_type={content_type}, size={} bytes", url.get(..80).unwrap_or(url), bytes.len());
+        debug!(
+            "fetched image from extension source_id={source_id}, url='{}...', content_type={content_type}, size={} bytes",
+            url.get(..80).unwrap_or(url),
+            bytes.len()
+        );
         Ok(Image {
             content_type,
             data: bytes,
         })
     }
 
-    async fn fetch_image_from_file<P>(&self, path: P) -> Result<Image, ImageRepositoryError>
-    where
-        P: AsRef<Path> + std::marker::Send,
-    {
-        let content_type = mime_guess::from_path(&path)
-            .first_or_octet_stream()
-            .to_string();
-        let data = tokio::fs::read(path)
-            .await
-            .map_err(|e| ImageRepositoryError::Other(format!("{e}")))?;
-
-        Ok(Image {
-            content_type,
-            data: data.into(),
-        })
-    }
-
-    async fn fetch_image_from_archive<P>(
-        &self,
-        archive: P,
-        filename: &str,
-    ) -> Result<Image, ImageRepositoryError>
-    where
-        P: AsRef<Path> + std::marker::Send,
-    {
-        let filename = filename.to_owned();
-        let content_type = mime_guess::from_path(&filename)
-            .first_or_octet_stream()
-            .to_string();
-
-        let archive = archive.as_ref().to_path_buf();
-        let (content_type, data) =
-            tokio::task::spawn_blocking(move || -> Result<(String, Vec<u8>), anyhow::Error> {
-                let mut archive = ArchiveReader::open(archive)?;
-                let data = archive.read_file(&filename)?;
-
-                Ok((content_type, data))
-            })
+    async fn fetch_downloaded_image(&self, path: &str) -> Result<Image, ImageRepositoryError> {
+        let content_type = image_type_from_path(path);
+        let path = path.to_string();
+        let data = tokio::task::spawn_blocking(move || local::read_from_archive(&path))
             .await
             .map_err(|e| ImageRepositoryError::Other(format!("{e}")))?
             .map_err(|e| ImageRepositoryError::Other(format!("{e}")))?;
@@ -98,7 +69,16 @@ impl ImageRepository for ImageRepositoryImpl {
             data: data.into(),
         })
     }
+}
 
+/// Files can have any name, so leave out types that a browser would open as a
+/// page.
+fn image_type_from_path(path: &str) -> String {
+    mime_guess::from_path(path)
+        .first()
+        .filter(|mime| mime.type_() == mime_guess::mime::IMAGE)
+        .unwrap_or(mime_guess::mime::APPLICATION_OCTET_STREAM)
+        .to_string()
 }
 
 fn extract_image_type_from_url(url: &str) -> String {

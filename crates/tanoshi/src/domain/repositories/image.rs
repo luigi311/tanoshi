@@ -1,5 +1,3 @@
-use std::path::Path;
-
 use async_trait::async_trait;
 
 use thiserror::Error;
@@ -16,19 +14,14 @@ pub enum ImageRepositoryError {
 
 #[async_trait]
 pub trait ImageRepository: Send + Sync {
-    async fn fetch_image_from_url(
+    /// Gets an image from the source. Only a local source reads files, and
+    /// only those in its folder.
+    async fn fetch_image_from_source(
         &self,
         url: &str,
         source_id: i64,
     ) -> Result<Image, ImageRepositoryError>;
-    async fn fetch_image_from_file<P>(&self, path: P) -> Result<Image, ImageRepositoryError>
-    where
-        P: AsRef<Path> + std::marker::Send;
-    async fn fetch_image_from_archive<P>(
-        &self,
-        archive: P,
-        filename: &str,
-    ) -> Result<Image, ImageRepositoryError>
-    where
-        P: AsRef<Path> + std::marker::Send;
+
+    /// Reads a page from the archive of a downloaded chapter.
+    async fn fetch_downloaded_image(&self, path: &str) -> Result<Image, ImageRepositoryError>;
 }
