@@ -109,7 +109,8 @@ sevenz-rust2 = { version = "0.24", features = ["ppmd"], default-features = false
 phf = { version = "0.14", features = ["macros"], default-features = false }
 human-sort = "0.2"
 aes = "0.9"
-cbc = "0.2"
+cbc = { version = "0.2", features = ["alloc"] }
+hmac = "0.13"
 once_cell = { version = "1", default-features = false }
 async-trait = "0.1"
 itertools = { version = "0.15", features = [
@@ -117,3 +118,6 @@ itertools = { version = "0.15", features = [
 ], default-features = false }
 rayon = "1.12"
 flume = { version = "0.12", default-features = false, features = ["async"] }
+
+[dev-dependencies]
+tokio-tungstenite = "0.29"

@@ -2,6 +2,7 @@ use dioxus::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 use web_sys::{Notification, NotificationPermission};
 
+use crate::account;
 use crate::app::AppState;
 use crate::common::snackbar;
 use crate::query;
@@ -65,6 +66,7 @@ pub fn Profile() -> Element {
                 style: "max-width: 1024px; margin-left: auto; margin-right: auto;",
                 onclick: move |_| {
                     let _ = local_storage().delete("token");
+                    account::clear_page_data();
                     snackbar::clear();
                     // Signed out, which closes this account's recent updates
                     // subscription; the next sign in opens its own.
@@ -79,9 +81,12 @@ pub fn Profile() -> Element {
 
 #[component]
 fn ChangePassword() -> Element {
+    let app = use_context::<AppState>();
     let mut old_password = use_signal(String::new);
     let mut new_password = use_signal(String::new);
     let mut confirm_password = use_signal(String::new);
+    // A second click would fail, as the old password is wrong by then.
+    let mut saving = use_signal(|| false);
     let mismatch = confirm_password() != new_password();
     let too_short = new_password().len() < 8;
 
@@ -90,12 +95,27 @@ fn ChangePassword() -> Element {
             style: FORM_STYLE,
             onsubmit: move |e| {
                 e.prevent_default();
+                let start = !saving.replace(true);
                 let (old, new) = (old_password(), new_password());
-                detach(async move {
-                    if let Err(e) = query::change_password(old, new).await {
-                        snackbar::show(format!("change password error: {e}"));
+                let token = query::current_token();
+                async move {
+                    if !start {
+                        return;
                     }
-                })
+                    detach(async move {
+                        match query::change_password(old, new).await {
+                            // Unless someone signed out or in meanwhile.
+                            Ok(new_token) if query::current_token() == token => {
+                                let _ = local_storage().set("token", &new_token);
+                                app.refresh_server_status();
+                            }
+                            Ok(_) => {}
+                            Err(e) => snackbar::show(format!("change password error: {e}")),
+                        }
+                    })
+                    .await;
+                    saving.set(false);
+                }
             },
             span { style: TITLE_STYLE, "Change Password" }
             input {
@@ -131,7 +151,7 @@ fn ChangePassword() -> Element {
                 input {
                     r#type: "submit",
                     value: "Submit",
-                    disabled: mismatch || confirm_password().len() < 8,
+                    disabled: saving() || mismatch || confirm_password().len() < 8,
                 }
             }
         }

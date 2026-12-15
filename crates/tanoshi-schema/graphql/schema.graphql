@@ -204,6 +204,8 @@ type MutationRoot {
     # category id
     id: Int!
   ): Int!
+  # The first account needs no sign in and is always an admin. Later ones
+  # are created by an admin.
   register(
     login: LoginInput!
 
@@ -214,7 +216,9 @@ type MutationRoot {
     # user id
     userId: Int!
   ): Int!
-  changePassword(input: ChangePasswordInput!): Int!
+  # Signs out every session of the user, and returns a new token for the
+  # caller.
+  changePassword(input: ChangePasswordInput!): String!
   updateProfile(input: ProfileInput!): Int!
   trackerLogout(tracker: String!): Int!
   installSource(sourceId: Int!): Int!
@@ -358,14 +362,9 @@ type QueryRoot {
     last: Int
   ): ChapterConnection!
   myanimelistLoginStart: Session!
-  myanimelistLoginEnd(
-    code: String!
-    state: String!
-    csrfState: String!
-    pkceCodeVerifier: String!
-  ): String!
+  myanimelistLoginEnd(code: String!, state: String!): String!
   anilistLoginStart: Session!
-  anilistLoginEnd(code: String!): String!
+  anilistLoginEnd(code: String!, state: String!): String!
   searchTrackerManga(tracker: String!, title: String!): [TrackerManga!]!
   mangaTrackerStatus(mangaId: Int!): [TrackerStatus!]!
 }
@@ -443,8 +442,6 @@ type RecentUpdateEdge {
 
 type Session {
   authorizeUrl: String!
-  csrfState: String!
-  pkceCodeVerifier: String
 }
 
 type Source {
@@ -462,6 +459,9 @@ type Status {
   activated: Boolean!
   version: String!
   loggedin: Boolean!
+
+  # Whether the signed in user is an admin.
+  isAdmin: Boolean!
 }
 
 type SubscriptionRoot {

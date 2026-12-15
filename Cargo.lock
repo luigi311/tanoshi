@@ -7018,6 +7018,7 @@ dependencies = [
  "flume",
  "futures",
  "headers",
+ "hmac 0.13.0",
  "http",
  "human-sort",
  "itertools 0.15.0",
@@ -7046,6 +7047,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
+ "tokio-tungstenite",
  "tower-http 0.7.1",
  "zip",
 ]
@@ -7103,12 +7105,14 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "axum",
  "chrono",
  "log",
  "reqwest 0.13.5",
  "serde",
  "serde_json",
  "teloxide",
+ "tokio",
 ]
 
 [[package]]

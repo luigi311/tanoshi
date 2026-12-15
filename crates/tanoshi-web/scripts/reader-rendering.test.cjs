@@ -58,7 +58,7 @@ test("image updates preserve unrelated reader pages", { timeout: 60000 }, async 
         if (operationName === "UserLogin") lastLoginVariables = variables;
         const signedIn = request.headers.authorization === "Bearer new-token";
         const results = {
-          FetchServerStatus: { serverStatus: { activated: true, loggedin: loggedIn || signedIn, version: signedIn ? "signed-in" : "test" } },
+          FetchServerStatus: { serverStatus: { activated: true, loggedin: loggedIn || signedIn, isAdmin: true, version: signedIn ? "signed-in" : "test" } },
           UserLogin: { login: "new-token" },
           FetchChapter: { chapter: {
             title: "Reader fixture", number: 1, prev: null, next: null,

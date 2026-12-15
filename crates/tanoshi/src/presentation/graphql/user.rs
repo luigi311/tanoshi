@@ -1,4 +1,4 @@
-use super::guard::AdminGuard;
+use super::guard::{AdminGuard, PublicGuard, UserGuard};
 use crate::{
     domain::services::{tracker::TrackerService, user::UserService},
     infrastructure::{
@@ -10,7 +10,6 @@ use crate::{
 use async_graphql::{Context, InputObject, Object, Result};
 use tanoshi_tracker::{anilist, myanimelist};
 
-#[derive(Debug)]
 pub struct User {
     pub id: i64,
     pub username: String,
@@ -101,7 +100,9 @@ impl User {
 #[derive(InputObject)]
 struct ProfileInput {
     pub telegram_chat_id: Option<i64>,
+    #[graphql(secret)]
     pub pushover_user_key: Option<String>,
+    #[graphql(secret)]
     pub gotify_token: Option<String>,
 }
 
@@ -123,38 +124,35 @@ struct ChangePasswordInput {
 #[derive(Default)]
 pub struct UserRoot;
 
-#[Object]
+#[Object(guard = "UserGuard")]
 impl UserRoot {
+    #[graphql(guard = "PublicGuard")]
     async fn login(&self, ctx: &Context<'_>, login: LoginInput) -> Result<String> {
-        let user_svc = ctx.data::<UserService<UserRepositoryImpl>>()?;
-
-        user_svc
+        let user = ctx
+            .data::<UserService<UserRepositoryImpl>>()?
             .verify_password(&login.username, &login.password)
             .await?;
 
-        let user = user_svc.fetch_user_by_username(&login.username).await?;
-
-        let secret = &ctx.data::<Config>()?.secret;
-        let current_time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
-        let claims = Claims {
-            sub: user.id,
-            username: user.username,
-            is_admin: user.is_admin,
-            exp: (current_time + std::time::Duration::from_secs(2_678_400)).as_secs() as usize, // 31 days
-        };
-        let token = auth::encode_jwt(secret, &claims)?;
-
-        Ok(token)
+        Ok(auth::issue_token(&ctx.data::<Config>()?.secret, &user)?)
     }
 
-    #[graphql(guard = "AdminGuard::new()")]
+    /// Leaves out notification keys, which only their owner gets from `me`.
+    #[graphql(guard = "AdminGuard")]
     async fn users(&self, ctx: &Context<'_>) -> Result<Vec<User>> {
         let users = ctx
             .data::<UserService<UserRepositoryImpl>>()?
             .fetch_all_users()
             .await?;
 
-        Ok(users.into_iter().map(Into::into).collect())
+        Ok(users
+            .into_iter()
+            .map(|user| User {
+                telegram_chat_id: None,
+                pushover_user_key: None,
+                gotify_token: None,
+                ..user.into()
+            })
+            .collect())
     }
 
     async fn me(&self, ctx: &Context<'_>) -> Result<User> {
@@ -175,34 +173,28 @@ impl UserRoot {
 #[derive(Default)]
 pub struct UserMutationRoot;
 
-#[Object]
+#[Object(guard = "UserGuard")]
 impl UserMutationRoot {
+    /// The first account needs no sign in and is always an admin. Later ones
+    /// are created by an admin.
+    #[graphql(guard = "PublicGuard")]
     async fn register(
         &self,
         ctx: &Context<'_>,
         login: LoginInput,
         #[graphql(desc = "role", default = false)] is_admin: bool,
     ) -> Result<i64> {
-        let user_svc = ctx.data::<UserService<UserRepositoryImpl>>()?;
+        let by_admin = ctx
+            .data_opt::<Claims>()
+            .is_some_and(|claims| claims.is_admin);
 
-        let user_count = user_svc.fetch_all_users().await?.len();
-        // only the very first user may register unauthenticated; after that
-        // account creation requires an admin token
-        if user_count > 0
-            && !ctx
-                .data::<Claims>()
-                .map(|claim| claim.is_admin)
-                .unwrap_or(false)
-        {
-            return Err("Forbidden".into());
-        }
-
-        Ok(user_svc
-            .create_user(&login.username, &login.password, is_admin)
+        Ok(ctx
+            .data::<UserService<UserRepositoryImpl>>()?
+            .create_user(&login.username, &login.password, is_admin, by_admin)
             .await?)
     }
 
-    #[graphql(guard = "AdminGuard::new()")]
+    #[graphql(guard = "AdminGuard")]
     async fn delete_user(
         &self,
         ctx: &Context<'_>,
@@ -215,16 +207,23 @@ impl UserMutationRoot {
         Ok(1)
     }
 
-    async fn change_password(&self, ctx: &Context<'_>, input: ChangePasswordInput) -> Result<u64> {
+    /// Signs out every session of the user, and returns a new token for the
+    /// caller.
+    async fn change_password(
+        &self,
+        ctx: &Context<'_>,
+        input: ChangePasswordInput,
+    ) -> Result<String> {
         let claims = ctx
             .data::<Claims>()
             .map_err(|_| "token not exists, please login")?;
 
-        ctx.data::<UserService<UserRepositoryImpl>>()?
+        let user = ctx
+            .data::<UserService<UserRepositoryImpl>>()?
             .change_password(claims.sub, &input.old_password, &input.new_password)
             .await?;
 
-        Ok(1)
+        Ok(auth::issue_token(&ctx.data::<Config>()?.secret, &user)?)
     }
 
     async fn update_profile(&self, ctx: &Context<'_>, input: ProfileInput) -> Result<u64> {

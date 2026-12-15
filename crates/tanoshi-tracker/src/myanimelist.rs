@@ -112,20 +112,12 @@ impl Tracker for MyAnimeList {
     async fn exchange_code(
         &self,
         code: String,
-        state: Option<String>,
-        csrf_state: Option<String>,
-        pkce_code_verifier: Option<String>,
+        pkce_code_verifier: Option<PkceCodeVerifier>,
     ) -> Result<Token, Error> {
         let code = AuthorizationCode::new(code);
 
-        if let Some((state, csrf_state)) = state.zip(csrf_state) {
-            let _state = CsrfToken::new(state);
-            let _csrf_state = CsrfToken::new(csrf_state);
-        }
-
-        let pkce_code_verifier = PkceCodeVerifier::new(
-            pkce_code_verifier.ok_or_else(|| anyhow!("no pkce code verifier"))?,
-        );
+        let pkce_code_verifier =
+            pkce_code_verifier.ok_or_else(|| anyhow!("no pkce code verifier"))?;
 
         let token = self
             .oauth_client

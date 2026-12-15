@@ -2,12 +2,19 @@ use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::{
+    account,
     common::{Category, OptionButtons, SettingsSheet, SheetHeader},
     query,
     utils::{load_json, report, save_json},
 };
 
 const KEY: &str = "settings:library";
+
+/// Categories belong to an account, so each keeps its own default. The other
+/// settings are the browser's, like the reader's.
+fn default_category_key() -> Option<String> {
+    account::user_id().map(|user_id| format!("{KEY}:category:{user_id}"))
+}
 
 #[derive(Clone, Copy, PartialEq, Deserialize, Serialize)]
 pub enum LibrarySortBy {
@@ -47,6 +54,7 @@ pub enum LibraryFilter {
 #[derive(Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct LibrarySettings {
+    #[serde(skip)]
     pub default_category: Option<Category>,
     pub sort: LibrarySort,
     pub filter: LibraryFilter,
@@ -54,11 +62,17 @@ pub struct LibrarySettings {
 
 impl LibrarySettings {
     pub fn load() -> Self {
-        load_json(KEY).unwrap_or_default()
+        Self {
+            default_category: default_category_key().and_then(|key| load_json(&key)),
+            ..load_json(KEY).unwrap_or_default()
+        }
     }
 
     pub fn save(&self) {
         save_json(KEY, self);
+        if let Some(key) = default_category_key() {
+            save_json(&key, &self.default_category);
+        }
     }
 }
 

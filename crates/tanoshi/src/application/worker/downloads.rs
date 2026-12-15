@@ -99,6 +99,11 @@ pub enum Command {
     Download,
 }
 
+/// Downloads are paused while this file exists.
+pub fn pause_file(download_dir: impl AsRef<Path>) -> PathBuf {
+    download_dir.as_ref().join(".pause")
+}
+
 pub struct DownloadWorker<C, D, M, L>
 where
     C: ChapterRepository + 'static,
@@ -236,7 +241,7 @@ where
     }
 
     async fn paused(&self) -> bool {
-        async_fs::try_exists(self.download_dir.join(".pause"))
+        async_fs::try_exists(pause_file(&self.download_dir))
             .await
             .unwrap_or(false)
     }

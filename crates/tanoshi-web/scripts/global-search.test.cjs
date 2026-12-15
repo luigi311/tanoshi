@@ -30,7 +30,7 @@ test("global search bounds requests, shows completed sources, and cancels replac
       request.on("end", () => {
         const { operationName, variables } = JSON.parse(body);
         if (operationName === "FetchServerStatus") {
-          respond(response, { data: { serverStatus: { activated: true, loggedin: true, version: "test" } } });
+          respond(response, { data: { serverStatus: { activated: true, loggedin: true, isAdmin: true, version: "test" } } });
         } else if (operationName === "FetchSources") {
           respond(response, { data: { installedSources: sources } });
         } else if (operationName === "BrowseSource") {
@@ -164,7 +164,8 @@ test("global search bounds requests, shows completed sources, and cancels replac
   await rpc("Page.enable");
   await rpc("Page.addScriptToEvaluateOnNewDocument", {
     source: `
-      localStorage.setItem('token', 'test');
+      // For the user with id 1, as the saved search belongs to a user.
+      localStorage.setItem('token', 'header.' + btoa('{"sub":1}') + '.signature');
       window.__errors = [];
       addEventListener('error', event => __errors.push(String(event.message)));
       window.__searchRequests = [];

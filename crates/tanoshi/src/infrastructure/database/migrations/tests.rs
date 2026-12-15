@@ -282,3 +282,57 @@ async fn queued_pages_survive_the_move_to_chapter_positions() {
         .unwrap();
     pool.close().await;
 }
+
+#[tokio::test]
+async fn category_links_survive_the_move_to_names_per_user() {
+    let database = Database::new(
+        migrations_until(202612160000),
+        &[
+            "INSERT INTO user(id, username, password) VALUES (2, 'other', 'hash')",
+            "INSERT INTO manga(id, source_id, title, path, cover_url, date_added) \
+             VALUES (2, 2, 'Two', '/two', '', '2021-01-01 00:00:00')",
+            "INSERT INTO user_category(id, user_id, name) \
+             VALUES (3, 1, 'Action'), (5, 1, 'Weekly'), (8, 2, 'Reading')",
+            "INSERT INTO user_library(id, user_id, manga_id) \
+             VALUES (10, 1, 1), (11, 1, 2), (20, 2, 1)",
+            // Entry 11 is only in the other user's category.
+            "INSERT INTO library_category(library_id, category_id) \
+             VALUES (10, 3), (10, 5), (10, 8), (11, 8), (20, 8)",
+        ],
+    )
+    .await;
+
+    let pool = database.start().await.unwrap();
+
+    let categories: Vec<(i64, i64, String)> =
+        sqlx::query_as("SELECT id, user_id, name FROM user_category ORDER BY id")
+            .fetch_all(pool.read())
+            .await
+            .unwrap();
+    assert_eq!(
+        categories,
+        [
+            (3, 1, "Action".into()),
+            (5, 1, "Weekly".into()),
+            (8, 2, "Reading".into())
+        ]
+    );
+    let links = "SELECT user_library.id, category_id FROM user_library \
+         LEFT JOIN library_category ON library_id = user_library.id ORDER BY 1, 2";
+    let rows: Vec<(i64, Option<i64>)> = sqlx::query_as(links).fetch_all(pool.read()).await.unwrap();
+    assert_eq!(
+        rows,
+        [(10, Some(3)), (10, Some(5)), (11, None), (20, Some(8))]
+    );
+    // The links still follow their category.
+    sqlx::raw_sql(
+        "INSERT INTO user_category(user_id, name) VALUES (1, 'Reading'); \
+         DELETE FROM user_category WHERE id = 3",
+    )
+    .execute(pool.write())
+    .await
+    .unwrap();
+    let rows: Vec<(i64, Option<i64>)> = sqlx::query_as(links).fetch_all(pool.read()).await.unwrap();
+    assert_eq!(rows, [(10, Some(5)), (11, None), (20, Some(8))]);
+    pool.close().await;
+}

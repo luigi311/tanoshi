@@ -1,5 +1,6 @@
 use super::{
     common::Cursor,
+    guard::UserGuard,
     manga::Manga,
     recent::{RecentChapter, RecentUpdate},
 };
@@ -57,7 +58,7 @@ pub struct MangaMigration {
 #[derive(Default)]
 pub struct LibraryRoot;
 
-#[Object(cache_control(max_age = 30, private))]
+#[Object(guard = "UserGuard", cache_control(max_age = 30, private))]
 impl LibraryRoot {
     async fn library(
         &self,
@@ -231,7 +232,7 @@ impl LibraryRoot {
 #[derive(Default)]
 pub struct LibraryMutationRoot;
 
-#[Object]
+#[Object(guard = "UserGuard")]
 impl LibraryMutationRoot {
     async fn add_to_library(
         &self,
@@ -437,7 +438,7 @@ impl LibraryMutationRoot {
 #[derive(Default)]
 pub struct LibrarySubscriptionRoot;
 
-#[Subscription]
+#[Subscription(guard = "UserGuard")]
 impl LibrarySubscriptionRoot {
     async fn recent_updates_subscription(
         &self,

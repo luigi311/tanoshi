@@ -3,6 +3,7 @@ use gloo_timers::future::TimeoutFuture;
 use wasm_bindgen::{JsCast, UnwrapThrowExt};
 
 use crate::{
+    account,
     common::{Bottombar, LibrarySettings, ServerStatus, Snackbar, snackbar},
     query,
     route::Route,
@@ -44,6 +45,8 @@ impl AppState {
     pub fn signed_in(mut self) {
         if let Some(mut status) = self.server_status() {
             status.loggedin = true;
+            // This may still be the previous account's status.
+            status.is_admin = false;
             self.last_status.set(Some(status.clone()));
             self.server_status.set(Some(Some(status)));
         }
@@ -73,6 +76,7 @@ async fn fetch_server_status() -> Option<ServerStatus> {
         activated: status.activated,
         version: status.version,
         loggedin: status.loggedin,
+        is_admin: status.is_admin,
     })
 }
 
@@ -113,6 +117,7 @@ pub fn AppShell() -> Element {
             local_storage().delete("token").unwrap_throw();
         }
         query::clear_prefetched();
+        account::clear_page_data();
         if !on_login {
             snackbar::clear();
             // Replaces the closed page, so going back does not return to it.
@@ -173,15 +178,23 @@ fn UpdatesSubGate() -> Element {
 }
 
 /// Keeps the recent updates subscription open, which shows notifications for
-/// new chapters, reconnecting every 30 seconds after it drops.
+/// new chapters, reconnecting every 30 seconds after it drops. Being open on
+/// every page, it also notices when the session ends.
 #[component]
 fn RecentUpdatesSubscription(token: String) -> Element {
+    let app = use_context::<AppState>();
     use_resource(use_reactive!(|token| async move {
         let _ = token;
         loop {
             debug!("subscribing recent updates");
             if let Err(error) = query::subscribe_recent_updates().await {
                 warn!("recent updates subscription: {error}");
+                if error.to_string().contains(query::SIGNED_OUT) {
+                    // Changing the password here ends the session too. Its new
+                    // token restarts this before the wait is over.
+                    TimeoutFuture::new(1_000).await;
+                    app.refresh_server_status();
+                }
             }
             debug!("reconnecting in 30s..");
             TimeoutFuture::new(30_000).await;
@@ -190,15 +203,25 @@ fn RecentUpdatesSubscription(token: String) -> Element {
     rsx! {}
 }
 
-/// `/` opens the default library category, or the category list.
+/// `/` opens the default library category, or the category list if none was
+/// picked or it is gone.
 #[component]
 pub fn Home() -> Element {
-    use_effect(|| {
+    use_future(|| async {
         let route = match LibrarySettings::load().default_category {
-            Some(category) => Route::library(category.id),
-            None => Route::LibraryList {},
+            Some(category) if category.id.is_none() || category_exists(category.id).await => {
+                Route::library(category.id)
+            }
+            _ => Route::LibraryList {},
         };
         navigator().replace(route);
     });
     rsx! {}
+}
+
+/// A failed check says nothing about the category, whose page reports errors.
+async fn category_exists(id: Option<i64>) -> bool {
+    query::fetch_categories()
+        .await
+        .map_or(true, |categories| categories.iter().any(|c| c.id == id))
 }

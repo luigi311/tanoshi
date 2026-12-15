@@ -6,7 +6,7 @@ use crate::Notifier;
 
 const PUSHOVER_ENDPOINT: &str = "https://api.pushover.net/1/messages.json";
 
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct Payload {
     // your application's API token
     pub token: String,
@@ -37,7 +37,7 @@ struct Response {
     pub status: i32,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Pushover {
     client: reqwest::Client,
     token: String,

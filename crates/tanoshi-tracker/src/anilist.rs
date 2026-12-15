@@ -4,8 +4,8 @@ use anyhow::anyhow;
 use async_trait::async_trait;
 use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
 use oauth2::{
-    basic::BasicClient, AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken, RedirectUrl,
-    RefreshToken, TokenUrl,
+    basic::BasicClient, AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
+    PkceCodeVerifier, RedirectUrl, RefreshToken, TokenUrl,
 };
 use reqwest::StatusCode;
 use serde::Deserialize;
@@ -133,9 +133,7 @@ impl Tracker for AniList {
     async fn exchange_code(
         &self,
         code: String,
-        _state: Option<String>,
-        _csrf_state: Option<String>,
-        _pkce_code_verifier: Option<String>,
+        _pkce_code_verifier: Option<PkceCodeVerifier>,
     ) -> Result<Token, Error> {
         let code = AuthorizationCode::new(code);
 

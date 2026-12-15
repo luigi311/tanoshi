@@ -1,10 +1,12 @@
-use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
 
-use crate::utils::{load_json, local_storage};
+thread_local! {
+    /// The migration picked on the settings page, until the catalogue it opens
+    /// takes it.
+    static PICKED: RefCell<Option<MigrationState>> = const { RefCell::new(None) };
+}
 
-pub const MIGRATION_KEY: &str = "migration:state";
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MigrationState {
     // What we are migrating FROM (usually in your library)
     pub from_manga_id: i64,
@@ -15,21 +17,18 @@ pub struct MigrationState {
     pub to_source_id: i64,
 }
 
-/// Fails when local storage can't save it, in which case the catalogue
-/// would not know it is picking a target.
-pub fn set(state: &MigrationState) -> Result<(), String> {
-    let value = serde_json::to_string(state).map_err(|e| e.to_string())?;
-    local_storage()
-        .set_item(MIGRATION_KEY, &value)
-        .map_err(|e| format!("{e:?}"))
+/// Hands the migration to the target source's catalogue.
+pub fn set(state: MigrationState) {
+    PICKED.set(Some(state));
 }
 
-pub fn get() -> Option<MigrationState> {
-    load_json(MIGRATION_KEY)
+/// The migration handed to this source's catalogue, only once.
+pub fn take(source_id: i64) -> Option<MigrationState> {
+    PICKED.with_borrow_mut(|picked| picked.take_if(|state| state.to_source_id == source_id))
 }
 
 pub fn clear() {
-    let _ = local_storage().delete(MIGRATION_KEY);
+    PICKED.take();
 }
 
 /// The message shown after a migration. A tracker is only mentioned when the old

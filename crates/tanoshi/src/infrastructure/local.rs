@@ -1,11 +1,11 @@
 use std::{
     collections::HashMap,
     fs::{DirEntry, ReadDir},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::UNIX_EPOCH,
 };
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, ensure, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
 use fancy_regex::Regex;
@@ -42,6 +42,19 @@ impl Local {
     pub fn new<P: AsRef<Path>>(id: i64, name: String, path: P) -> Self {
         let path = PathBuf::new().join(path);
         Self { id, name, path }
+    }
+
+    /// Paths come from users, so only accept those inside this source's folder.
+    /// Links in the folder are followed, as its owner put them there.
+    fn resolve(&self, path: String) -> Result<PathBuf> {
+        let path = PathBuf::from(path);
+        let is_inside = path.strip_prefix(&self.path).is_ok_and(|rest| {
+            rest.components()
+                .all(|part| matches!(part, Component::Normal(_)))
+        });
+        ensure!(is_inside, "path is not in the folder of {}", self.name);
+
+        Ok(path)
     }
 }
 fn default_cover_url() -> String {
@@ -168,6 +181,27 @@ fn find_details(path: &Path) -> Option<Vec<u8>> {
     } else {
         None
     }
+}
+
+/// Splits the path of an archive's entry, as made by joining the two.
+fn split_archive_path(path: &str) -> Option<(&str, &str)> {
+    path.match_indices(['/', '\\']).find_map(|(index, _)| {
+        let archive = Path::new(&path[..index]);
+        let is_archive = archive
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| SUPPORTED_FILES.contains(extension))
+            && archive.is_file();
+        is_archive.then(|| (&path[..index], &path[index + 1..]))
+    })
+}
+
+/// Reads an entry from an archive, given a path from [`get_pages_from_archive`].
+pub fn read_from_archive(path: &str) -> Result<Vec<u8>> {
+    let (archive, entry) =
+        split_archive_path(path).ok_or_else(|| anyhow!("{path} is not in an archive"))?;
+
+    ArchiveReader::open(archive)?.read_file(entry)
 }
 
 pub fn get_pages_from_archive(path: &Path) -> Result<Vec<String>, anyhow::Error> {
@@ -326,7 +360,7 @@ impl Extension for Local {
 
     fn get_manga_detail(&self, path: String) -> Result<MangaInfo> {
         let id = self.id;
-        let path = PathBuf::from(path);
+        let path = self.resolve(path)?;
 
         let title = path
             .file_stem()
@@ -370,7 +404,7 @@ impl Extension for Local {
 
     fn get_chapters(&self, path: String) -> Result<Vec<ChapterInfo>> {
         let source_id = self.id;
-        let path = PathBuf::from(path);
+        let path = self.resolve(path)?;
         if path.is_file()
             && let Some(data) = map_entry_to_chapter(source_id, &path)
         {
@@ -397,7 +431,7 @@ impl Extension for Local {
     }
 
     fn get_pages(&self, filename: String) -> Result<Vec<String>> {
-        let path = PathBuf::from(filename);
+        let path = self.resolve(filename)?;
         let mut pages = if path.is_dir() {
             match get_pages_from_dir(&path) {
                 Ok(pages) => pages,
@@ -417,8 +451,16 @@ impl Extension for Local {
         Ok(pages)
     }
 
-    fn get_image_bytes(&self, _url: String) -> Result<Bytes> {
-        Err(anyhow!("not implemented"))
+    fn get_image_bytes(&self, path: String) -> Result<Bytes> {
+        // Covers come from details.json too, which can name any file.
+        let file = self.resolve(path.clone())?;
+        let data = if file.is_file() {
+            std::fs::read(file)?
+        } else {
+            read_from_archive(&path)?
+        };
+
+        Ok(data.into())
     }
 }
 
@@ -427,6 +469,83 @@ mod test {
     use std::{collections::HashSet, iter::FromIterator};
 
     use super::*;
+
+    #[test]
+    fn only_paths_in_the_folder_are_read() {
+        let dir = std::env::temp_dir().join(format!("tanoshi-local-{:016x}", rand::random::<u64>()));
+        let chapter = dir.join("manga/Title/Chapter 1");
+        std::fs::create_dir_all(&chapter).unwrap();
+        std::fs::create_dir_all(dir.join("manga-private/Chapter 1")).unwrap();
+        std::fs::write(chapter.join("1.jpg"), "page").unwrap();
+        std::fs::write(dir.join("config.yml"), "secret").unwrap();
+        let local = Local::new(1, "Local".to_string(), dir.join("manga"));
+        let read = |path: &Path| {
+            let path = path.display().to_string();
+            [
+                local.get_manga_detail(path.clone()).is_ok(),
+                local.get_chapters(path.clone()).is_ok(),
+                local.get_pages(path).is_ok(),
+            ]
+        };
+
+        assert_eq!(read(&dir.join("manga/Title")), [true; 3]);
+        assert_eq!(read(&chapter), [true; 3]);
+        for outside in [
+            dir.clone(),
+            dir.join("manga-private"),
+            dir.join("manga/.."),
+            dir.join("manga/Title/../../manga-private"),
+            PathBuf::from("Title"),
+            PathBuf::new(),
+        ] {
+            assert_eq!(read(&outside), [false; 3], "{}", outside.display());
+        }
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_images_in_the_folder_are_read() {
+        let dir = std::env::temp_dir().join(format!("tanoshi-local-{:016x}", rand::random::<u64>()));
+        // A folder can be named like an archive.
+        let title = dir.join("manga/Title.cbz");
+        std::fs::create_dir_all(&title).unwrap();
+        std::fs::write(title.join("1.jpg"), "page").unwrap();
+        let secret = dir.join("config.yml");
+        std::fs::write(&secret, "secret").unwrap();
+        let archive = Path::new("../../test/data/manga/Space_Adventures_004__c2c__diff_ver.cbz");
+        for folder in [&title, &dir] {
+            std::fs::copy(archive, folder.join("2.cbz")).unwrap();
+        }
+        let local = Local::new(1, "Local".to_string(), dir.join("manga"));
+        let read = |path: &Path| local.get_image_bytes(path.display().to_string());
+
+        assert_eq!(read(&title.join("1.jpg")).unwrap(), "page");
+        let page = title.join("2.cbz").join("SPA00401.JPG");
+        assert!(read(&page).unwrap().starts_with(&[0xff, 0xd8]));
+        for refused in [
+            secret.clone(),
+            title.join("../../config.yml"),
+            dir.join("2.cbz").join("SPA00401.JPG"),
+            title.join("2.cbz").join("missing.jpg"),
+            title.join("missing.jpg"),
+            title.clone(),
+            PathBuf::from("/images/cover-placeholder.jpg"),
+            PathBuf::new(),
+        ] {
+            assert!(read(&refused).is_err(), "{}", refused.display());
+        }
+
+        // A book from elsewhere can't make another file its cover.
+        for cover in [secret.display().to_string(), "../../config.yml".into()] {
+            let details = serde_json::json!({ "cover_path": cover }).to_string();
+            std::fs::write(title.join("details.json"), details).unwrap();
+            let manga = local.get_manga_detail(title.display().to_string()).unwrap();
+            assert!(read(Path::new(&manga.cover_url)).is_err(), "{cover}");
+        }
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn test_positive_get_popular_manga() {

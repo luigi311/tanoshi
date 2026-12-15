@@ -11,7 +11,7 @@ use wasm_bindgen::{JsCast, prelude::*};
 use wasm_bindgen_futures::JsFuture;
 
 use crate::{
-    common::{Cover, DownloadQueue, DownloadQueueUpdate, Input},
+    common::{Cover, DownloadQueue, DownloadQueueUpdate, Input, LibrarySettings},
     utils::{graphql_ws_host, local_storage, parse_date, with_graphql_host},
 };
 
@@ -120,7 +120,7 @@ pub fn clear_prefetched() {
     });
 }
 
-fn current_token() -> String {
+pub fn current_token() -> String {
     local_storage()
         .get("token")
         .ok()
@@ -230,6 +230,13 @@ pub fn prefetch_initial_route() {
         return;
     };
     match loc.pathname().unwrap_or_default().as_str() {
+        // Opening the default category checks that it still exists.
+        "/" if LibrarySettings::load()
+            .default_category
+            .is_some_and(|category| category.id.is_some()) =>
+        {
+            prefetch_graphql::<FetchCategories>(fetch_categories::Variables {});
+        }
         "/library" => {
             prefetch_graphql::<FetchCategories>(fetch_categories::Variables {});
             let var = browse_favorites::Variables { category_id: None };
@@ -518,7 +525,7 @@ struct WsCleanup {
     _on_open: Closure<dyn FnMut()>,
     _on_message: Closure<dyn FnMut(web_sys::MessageEvent)>,
     _on_error: Closure<dyn FnMut()>,
-    _on_close: Closure<dyn FnMut()>,
+    _on_close: Closure<dyn FnMut(web_sys::CloseEvent)>,
 }
 
 impl Drop for WsCleanup {
@@ -530,6 +537,12 @@ impl Drop for WsCleanup {
         let _ = self.ws.close();
     }
 }
+
+/// Part of the server's error for requests that need signing in.
+pub const SIGNED_OUT: &str = "please login";
+
+/// The server closes connections with this code when their session ends.
+const WS_SESSION_ENDED: u16 = 4401;
 
 /// Minimal `graphql-transport-ws` client directly over `web_sys::WebSocket`.
 /// Parses `"next"` frames in a single streaming `serde_json` pass and invokes
@@ -673,9 +686,13 @@ where
     }) as Box<dyn FnMut()>);
 
     let done_close = done_tx.clone();
-    let on_close = Closure::wrap(Box::new(move || {
-        finish(&done_close, "disconnected".to_string());
-    }) as Box<dyn FnMut()>);
+    let on_close = Closure::wrap(Box::new(move |event: web_sys::CloseEvent| {
+        let msg = match event.code() {
+            WS_SESSION_ENDED => SIGNED_OUT,
+            _ => "disconnected",
+        };
+        finish(&done_close, msg.to_string());
+    }) as Box<dyn FnMut(web_sys::CloseEvent)>);
 
     ws.set_onopen(Some(on_open.as_ref().unchecked_ref()));
     ws.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
@@ -887,17 +904,18 @@ pub async fn delete_user(user_id: i64) -> Result<(), Box<dyn Error>> {
     send::<DeleteUser>(delete_user::Variables { user_id }).await
 }
 
+/// Ends every session of the user and returns the token of a new one.
 pub async fn change_password(
     old_password: String,
     new_password: String,
-) -> Result<(), Box<dyn Error>> {
-    send::<ChangeUserPassword>(change_user_password::Variables {
+) -> Result<String, Box<dyn Error>> {
+    let var = change_user_password::Variables {
         input: change_user_password::ChangePasswordInput {
             old_password,
             new_password,
         },
-    })
-    .await
+    };
+    Ok(post_graphql::<ChangeUserPassword>(var).await?.change_password)
 }
 
 pub async fn update_profile(
@@ -1074,45 +1092,36 @@ pub async fn download_status() -> Result<bool, Box<dyn Error>> {
     )
 }
 
-pub async fn myanimelist_login_start()
--> Result<myanimelist_login_start::MyanimelistLoginStartMyanimelistLoginStart, Box<dyn Error>> {
+/// Returns the address where the user can sign in.
+pub async fn myanimelist_login_start() -> Result<String, Box<dyn Error>> {
     Ok(
         post_graphql::<MyanimelistLoginStart>(myanimelist_login_start::Variables {})
             .await?
-            .myanimelist_login_start,
+            .myanimelist_login_start
+            .authorize_url,
     )
 }
 
-pub async fn myanimelist_login_end(
-    code: String,
-    state: String,
-    csrf_state: String,
-    pkce_code_verifier: String,
-) -> Result<(), Box<dyn Error>> {
-    send::<MyanimelistLoginEnd>(myanimelist_login_end::Variables {
-        code,
-        state,
-        csrf_state,
-        pkce_code_verifier,
-    })
-    .await
+pub async fn myanimelist_login_end(code: String, state: String) -> Result<(), Box<dyn Error>> {
+    send::<MyanimelistLoginEnd>(myanimelist_login_end::Variables { code, state }).await
 }
 
 pub async fn tracker_logout(tracker: String) -> Result<(), Box<dyn Error>> {
     send::<TrackerLogout>(tracker_logout::Variables { tracker }).await
 }
 
-pub async fn anilist_login_start()
--> Result<anilist_login_start::AnilistLoginStartAnilistLoginStart, Box<dyn Error>> {
+/// Returns the address where the user can sign in.
+pub async fn anilist_login_start() -> Result<String, Box<dyn Error>> {
     Ok(
         post_graphql::<AnilistLoginStart>(anilist_login_start::Variables {})
             .await?
-            .anilist_login_start,
+            .anilist_login_start
+            .authorize_url,
     )
 }
 
-pub async fn anilist_login_end(code: String) -> Result<(), Box<dyn Error>> {
-    send::<AnilistLoginEnd>(anilist_login_end::Variables { code }).await
+pub async fn anilist_login_end(code: String, state: String) -> Result<(), Box<dyn Error>> {
+    send::<AnilistLoginEnd>(anilist_login_end::Variables { code, state }).await
 }
 
 pub async fn search_tracker_manga(

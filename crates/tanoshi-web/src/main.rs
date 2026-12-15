@@ -1,6 +1,7 @@
 #[macro_use]
 extern crate log;
 
+mod account;
 mod app;
 mod catalogue;
 mod catalogue_list;

@@ -1,6 +1,7 @@
 use async_graphql::{Context, InputObject, Object, Result, SimpleObject};
 use chrono::NaiveDateTime;
 
+use super::guard::UserGuard;
 use crate::domain::entities::tracker::TrackerStatusUpdate;
 use crate::domain::services::tracker::TrackerService;
 use crate::infrastructure::auth::Claims;
@@ -10,8 +11,6 @@ use tanoshi_tracker::{anilist, myanimelist};
 #[derive(SimpleObject)]
 pub struct Session {
     pub authorize_url: String,
-    pub csrf_state: String,
-    pub pkce_code_verifier: Option<String>,
 }
 
 #[derive(Debug, Default, SimpleObject)]
@@ -73,83 +72,57 @@ impl From<tanoshi_tracker::TrackerManga> for TrackerManga {
     }
 }
 
+fn login_start(ctx: &Context<'_>, tracker: &str) -> Result<Session> {
+    let user = ctx
+        .data::<Claims>()
+        .map_err(|_| "token not exists, please login")?;
+    let authorize_url = ctx
+        .data::<TrackerService<TrackerRepositoryImpl>>()?
+        .login_start(user.sub, tracker)?;
+
+    Ok(Session { authorize_url })
+}
+
+async fn login_end(ctx: &Context<'_>, tracker: &str, code: String, state: &str) -> Result<String> {
+    let user = ctx
+        .data::<Claims>()
+        .map_err(|_| "token not exists, please login")?;
+    ctx.data::<TrackerService<TrackerRepositoryImpl>>()?
+        .login_end(user.sub, tracker, code, state)
+        .await?;
+
+    Ok("Success".to_string())
+}
+
 #[derive(Default)]
 pub struct TrackingRoot;
 
-#[Object]
+#[Object(guard = "UserGuard")]
 impl TrackingRoot {
     async fn myanimelist_login_start(&self, ctx: &Context<'_>) -> Result<Session> {
-        let _ = ctx
-            .data::<Claims>()
-            .map_err(|_| "token not exists, please login")?;
-
-        let session = ctx
-            .data::<TrackerService<TrackerRepositoryImpl>>()?
-            .login_start(myanimelist::NAME)?;
-
-        Ok(Session {
-            authorize_url: session.authorize_url,
-            csrf_state: session.csrf_state.secret().to_owned(),
-            pkce_code_verifier: session
-                .pkce_code_verifier
-                .map(|val| val.secret().to_owned()),
-        })
+        login_start(ctx, myanimelist::NAME)
     }
 
     async fn myanimelist_login_end(
         &self,
         ctx: &Context<'_>,
-        code: String,
-        state: String,
-        csrf_state: String,
-        pkce_code_verifier: String,
+        #[graphql(secret)] code: String,
+        #[graphql(secret)] state: String,
     ) -> Result<String> {
-        let claim = ctx
-            .data::<Claims>()
-            .map_err(|_| "token not exists, please login")?;
-
-        ctx.data::<TrackerService<TrackerRepositoryImpl>>()?
-            .login_end(
-                claim.sub,
-                myanimelist::NAME,
-                code,
-                Some(state),
-                Some(csrf_state),
-                Some(pkce_code_verifier),
-            )
-            .await?;
-
-        Ok("Success".to_string())
+        login_end(ctx, myanimelist::NAME, code, &state).await
     }
 
     async fn anilist_login_start(&self, ctx: &Context<'_>) -> Result<Session> {
-        let _ = ctx
-            .data::<Claims>()
-            .map_err(|_| "token not exists, please login")?;
-
-        let session = ctx
-            .data::<TrackerService<TrackerRepositoryImpl>>()?
-            .login_start(anilist::NAME)?;
-
-        Ok(Session {
-            authorize_url: session.authorize_url,
-            csrf_state: session.csrf_state.secret().to_owned(),
-            pkce_code_verifier: session
-                .pkce_code_verifier
-                .map(|val| val.secret().to_owned()),
-        })
+        login_start(ctx, anilist::NAME)
     }
 
-    async fn anilist_login_end(&self, ctx: &Context<'_>, code: String) -> Result<String> {
-        let claim = ctx
-            .data::<Claims>()
-            .map_err(|_| "token not exists, please login")?;
-
-        ctx.data::<TrackerService<TrackerRepositoryImpl>>()?
-            .login_end(claim.sub, anilist::NAME, code, None, None, None)
-            .await?;
-
-        Ok("Success".to_string())
+    async fn anilist_login_end(
+        &self,
+        ctx: &Context<'_>,
+        #[graphql(secret)] code: String,
+        #[graphql(secret)] state: String,
+    ) -> Result<String> {
+        login_end(ctx, anilist::NAME, code, &state).await
     }
 
     async fn search_tracker_manga(
@@ -197,7 +170,7 @@ impl TrackingRoot {
 #[derive(Default)]
 pub struct TrackingMutationRoot;
 
-#[Object]
+#[Object(guard = "UserGuard")]
 impl TrackingMutationRoot {
     async fn track_manga(
         &self,

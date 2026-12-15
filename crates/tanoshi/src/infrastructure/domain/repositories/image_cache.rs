@@ -132,6 +132,25 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A write that is still going or was cut short must not be shown.
+    #[tokio::test]
+    async fn partial_files_are_ignored() {
+        let dir = temp_cache_dir("partial");
+        let repo = ImageCacheRepositoryImpl::new(&dir);
+        repo.set("key", &image()).await.unwrap();
+        let path = dir.join(file_name("key"));
+        let encoded = fs::read(&path).unwrap();
+
+        for length in 0..encoded.len() {
+            fs::write(&path, &encoded[..length]).unwrap();
+            assert!(repo.get("key").await.is_err(), "{length}");
+        }
+        repo.set("key", &image()).await.unwrap();
+        assert_eq!(repo.get("key").await.unwrap().data, image().data);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn keys_cannot_reach_other_files() {
         let dir = temp_cache_dir("paths");

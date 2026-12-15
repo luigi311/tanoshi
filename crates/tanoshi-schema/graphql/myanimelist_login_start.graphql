@@ -1,7 +1,5 @@
 query MyanimelistLoginStart {
   myanimelistLoginStart {
     authorizeUrl
-    csrfState
-    pkceCodeVerifier
   }
 }
