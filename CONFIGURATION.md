@@ -100,7 +100,7 @@ is generated each time that file is loaded.
 | `plugin_path` | `<data_dir>/plugins` | Directory containing installed source extensions. |
 | `local_path` | `<data_dir>/manga` | Local manga directory, or a list of named directories as described below. |
 | `download_path` | `<data_dir>/downloads` | Directory for downloaded chapters and their manga metadata. |
-| `cache_path` | `<data_dir>/cache` | Directory for cached images and update information. |
+| `cache_path` | `<data_dir>/cache` | Directory for cached images, named `tanoshi-<hash>.cache`. They are removed after 10 days; other files are left alone. |
 
 ### Local folders
 

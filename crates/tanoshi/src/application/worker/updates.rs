@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fmt::Display,
-    path::{Path, PathBuf},
+    path::Path,
     str::FromStr,
     time::Duration,
 };
@@ -22,7 +22,10 @@ use crate::{
             manga::MangaRepository,
         },
     },
-    infrastructure::{domain::repositories::user::UserRepositoryImpl, notification::Notification},
+    infrastructure::{
+        domain::repositories::{image_cache::ImageCacheRepositoryImpl, user::UserRepositoryImpl},
+        notification::Notification,
+    },
 };
 use tokio::{
     task::JoinHandle,
@@ -169,7 +172,7 @@ where
     extensions: ExtensionManager,
     notifier: Notification<UserRepositoryImpl>,
     extension_repository: String,
-    cache_path: PathBuf,
+    image_cache: ImageCacheRepositoryImpl,
     broadcast_tx: ChapterUpdateSender,
     command_rx: ChapterUpdateCommandReceiver,
 }
@@ -221,7 +224,7 @@ where
                 extensions,
                 notifier,
                 extension_repository,
-                cache_path: PathBuf::new().join(cache_path),
+                image_cache: ImageCacheRepositoryImpl::new(cache_path),
                 broadcast_tx,
                 command_rx,
             },
@@ -560,36 +563,6 @@ where
         Ok(())
     }
 
-    async fn clear_cache(&self) -> Result<(), anyhow::Error> {
-        let mut read_dir = tokio::fs::read_dir(&self.cache_path).await?;
-        while let Some(entry) = read_dir.next_entry().await? {
-            let meta = match entry.metadata().await {
-                Ok(meta) => meta,
-                Err(e) => {
-                    error!("failed to read metadata of {}: {e}", entry.path().display());
-                    continue;
-                }
-            };
-
-            let age = meta
-                .created()
-                .ok()
-                .and_then(|created| created.elapsed().ok())
-                .map(|elapsed| {
-                    chrono::Duration::from_std(elapsed).unwrap_or(chrono::Duration::MAX)
-                });
-
-            if age.is_some_and(|age| age.num_days() >= 10) {
-                info!("removing {}", entry.path().display());
-                if let Err(e) = tokio::fs::remove_file(entry.path()).await {
-                    error!("failed to remove {}: {e}", entry.path().display());
-                }
-            }
-        }
-
-        Ok(())
-    }
-
     async fn run(self) {
         let period = if self.period == 0 { 3600 } else { self.period };
         let mut chapter_update_interval = time::interval(time::Duration::from_secs(period));
@@ -669,7 +642,7 @@ where
                     }
                 }
                 _ = clear_cache_interval.tick() => {
-                    let clear_result = self.clear_cache().await;
+                    let clear_result = self.image_cache.remove_expired().await;
                     if let Err(e) = clear_result {
                         error!("failed clear cache: {e}");
                     }
