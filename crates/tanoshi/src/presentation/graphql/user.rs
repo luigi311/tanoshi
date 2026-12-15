@@ -1,4 +1,4 @@
-use super::guard::AdminGuard;
+use super::guard::{AdminGuard, PublicGuard, UserGuard};
 use crate::{
     domain::services::{tracker::TrackerService, user::UserService},
     infrastructure::{
@@ -123,8 +123,9 @@ struct ChangePasswordInput {
 #[derive(Default)]
 pub struct UserRoot;
 
-#[Object]
+#[Object(guard = "UserGuard")]
 impl UserRoot {
+    #[graphql(guard = "PublicGuard")]
     async fn login(&self, ctx: &Context<'_>, login: LoginInput) -> Result<String> {
         let user_svc = ctx.data::<UserService<UserRepositoryImpl>>()?;
 
@@ -147,7 +148,7 @@ impl UserRoot {
         Ok(token)
     }
 
-    #[graphql(guard = "AdminGuard::new()")]
+    #[graphql(guard = "AdminGuard")]
     async fn users(&self, ctx: &Context<'_>) -> Result<Vec<User>> {
         let users = ctx
             .data::<UserService<UserRepositoryImpl>>()?
@@ -175,8 +176,10 @@ impl UserRoot {
 #[derive(Default)]
 pub struct UserMutationRoot;
 
-#[Object]
+#[Object(guard = "UserGuard")]
 impl UserMutationRoot {
+    /// The first account needs no sign in. Later ones are created by an admin.
+    #[graphql(guard = "PublicGuard")]
     async fn register(
         &self,
         ctx: &Context<'_>,
@@ -202,7 +205,7 @@ impl UserMutationRoot {
             .await?)
     }
 
-    #[graphql(guard = "AdminGuard::new()")]
+    #[graphql(guard = "AdminGuard")]
     async fn delete_user(
         &self,
         ctx: &Context<'_>,

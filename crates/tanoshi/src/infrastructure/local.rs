@@ -1,11 +1,11 @@
 use std::{
     collections::HashMap,
     fs::{DirEntry, ReadDir},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     time::UNIX_EPOCH,
 };
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, ensure, Result};
 use async_trait::async_trait;
 use bytes::Bytes;
 use fancy_regex::Regex;
@@ -42,6 +42,19 @@ impl Local {
     pub fn new<P: AsRef<Path>>(id: i64, name: String, path: P) -> Self {
         let path = PathBuf::new().join(path);
         Self { id, name, path }
+    }
+
+    /// Paths come from users, so only accept those inside this source's folder.
+    /// Links in the folder are followed, as its owner put them there.
+    fn resolve(&self, path: String) -> Result<PathBuf> {
+        let path = PathBuf::from(path);
+        let is_inside = path.strip_prefix(&self.path).is_ok_and(|rest| {
+            rest.components()
+                .all(|part| matches!(part, Component::Normal(_)))
+        });
+        ensure!(is_inside, "path is not in the folder of {}", self.name);
+
+        Ok(path)
     }
 }
 fn default_cover_url() -> String {
@@ -326,7 +339,7 @@ impl Extension for Local {
 
     fn get_manga_detail(&self, path: String) -> Result<MangaInfo> {
         let id = self.id;
-        let path = PathBuf::from(path);
+        let path = self.resolve(path)?;
 
         let title = path
             .file_stem()
@@ -370,7 +383,7 @@ impl Extension for Local {
 
     fn get_chapters(&self, path: String) -> Result<Vec<ChapterInfo>> {
         let source_id = self.id;
-        let path = PathBuf::from(path);
+        let path = self.resolve(path)?;
         if path.is_file()
             && let Some(data) = map_entry_to_chapter(source_id, &path)
         {
@@ -397,7 +410,7 @@ impl Extension for Local {
     }
 
     fn get_pages(&self, filename: String) -> Result<Vec<String>> {
-        let path = PathBuf::from(filename);
+        let path = self.resolve(filename)?;
         let mut pages = if path.is_dir() {
             match get_pages_from_dir(&path) {
                 Ok(pages) => pages,
@@ -427,6 +440,40 @@ mod test {
     use std::{collections::HashSet, iter::FromIterator};
 
     use super::*;
+
+    #[test]
+    fn only_paths_in_the_folder_are_read() {
+        let dir = std::env::temp_dir().join(format!("tanoshi-local-{:016x}", rand::random::<u64>()));
+        let chapter = dir.join("manga/Title/Chapter 1");
+        std::fs::create_dir_all(&chapter).unwrap();
+        std::fs::create_dir_all(dir.join("manga-private/Chapter 1")).unwrap();
+        std::fs::write(chapter.join("1.jpg"), "page").unwrap();
+        std::fs::write(dir.join("config.yml"), "secret").unwrap();
+        let local = Local::new(1, "Local".to_string(), dir.join("manga"));
+        let read = |path: &Path| {
+            let path = path.display().to_string();
+            [
+                local.get_manga_detail(path.clone()).is_ok(),
+                local.get_chapters(path.clone()).is_ok(),
+                local.get_pages(path).is_ok(),
+            ]
+        };
+
+        assert_eq!(read(&dir.join("manga/Title")), [true; 3]);
+        assert_eq!(read(&chapter), [true; 3]);
+        for outside in [
+            dir.clone(),
+            dir.join("manga-private"),
+            dir.join("manga/.."),
+            dir.join("manga/Title/../../manga-private"),
+            PathBuf::from("Title"),
+            PathBuf::new(),
+        ] {
+            assert_eq!(read(&outside), [false; 3], "{}", outside.display());
+        }
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[tokio::test]
     async fn test_positive_get_popular_manga() {

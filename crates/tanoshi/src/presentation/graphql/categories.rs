@@ -1,7 +1,7 @@
 use crate::{
     domain::services::library::LibraryService,
     infrastructure::{auth::Claims, domain::repositories::library::LibraryRepositoryImpl},
-    presentation::graphql::{loader::UserCategoryId, schema::DatabaseLoader},
+    presentation::graphql::{guard::UserGuard, loader::UserCategoryId, schema::DatabaseLoader},
 };
 use async_graphql::{dataloader::DataLoader, Context, Object, Result};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
@@ -55,7 +55,7 @@ impl Category {
 #[derive(Default)]
 pub struct CategoryRoot;
 
-#[Object]
+#[Object(guard = "UserGuard")]
 impl CategoryRoot {
     async fn get_categories(&self, ctx: &Context<'_>) -> Result<Vec<Category>> {
         let claims = ctx
@@ -91,7 +91,7 @@ impl CategoryRoot {
 #[derive(Default)]
 pub struct CategoryMutationRoot;
 
-#[Object]
+#[Object(guard = "UserGuard")]
 impl CategoryMutationRoot {
     async fn create_category(
         &self,

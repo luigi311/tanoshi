@@ -138,9 +138,9 @@ pub fn SettingsHome() -> Element {
                 Link { class: "list-item", to: Route::SettingsReader {}, "Reader" }
             }
             ul { class: "list group", style: "margin-bottom: 0.5rem",
-                Link { class: "list-item", to: Route::SettingsSources {}, "Sources" }
                 Link { class: "list-item", to: Route::SettingsMigrate {}, "Migrate Manga" }
                 if is_admin {
+                    Link { class: "list-item", to: Route::SettingsSources {}, "Sources" }
                     Link { class: "list-item", to: Route::SettingsUsers {}, "Users" }
                     Link { class: "list-item", to: Route::SettingsDownloadQueue {}, "Download Queue" }
                 }

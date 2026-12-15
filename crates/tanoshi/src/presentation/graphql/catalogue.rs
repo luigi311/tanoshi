@@ -1,4 +1,4 @@
-use super::{chapter::Chapter, common::InputList, guard::AdminGuard, manga::Manga};
+use super::{chapter::Chapter, common::InputList, guard::{AdminGuard, UserGuard}, manga::Manga};
 
 use crate::{
     domain::services::{chapter::ChapterService, manga::MangaService},
@@ -13,7 +13,7 @@ use rayon::prelude::*;
 #[derive(Default)]
 pub struct CatalogueRoot;
 
-#[Object]
+#[Object(guard = "UserGuard")]
 impl CatalogueRoot {
     async fn get_popular_manga(
         &self,
@@ -113,9 +113,8 @@ impl CatalogueRoot {
 #[derive(Default)]
 pub struct CatalogueMutationRoot;
 
-#[Object]
+#[Object(guard = "AdminGuard")]
 impl CatalogueMutationRoot {
-    #[graphql(guard = "AdminGuard::new()")]
     async fn remove_chapter(
         &self,
         ctx: &Context<'_>,

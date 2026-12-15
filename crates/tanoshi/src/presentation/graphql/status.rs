@@ -1,5 +1,6 @@
 use async_graphql::{Context, Object, Result, SimpleObject};
 
+use super::guard::PublicGuard;
 use crate::{
     domain::services::user::UserService,
     infrastructure::{auth::Claims, domain::repositories::user::UserRepositoryImpl},
@@ -15,7 +16,7 @@ struct Status {
 #[derive(Default)]
 pub struct StatusRoot;
 
-#[Object]
+#[Object(guard = "PublicGuard")]
 impl StatusRoot {
     async fn server_status(&self, ctx: &Context<'_>) -> Result<Status> {
         let loggedin = ctx.data_opt::<Claims>().is_some();

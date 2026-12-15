@@ -56,9 +56,8 @@ pub struct DownloadQueueUpdate {
 #[derive(Default)]
 pub struct DownloadSubscriptionRoot;
 
-#[Subscription]
+#[Subscription(guard = "AdminGuard")]
 impl DownloadSubscriptionRoot {
-    #[graphql(guard = "AdminGuard::new()")]
     async fn download_queue_updates(
         &self,
         ctx: &Context<'_>,
@@ -99,7 +98,7 @@ impl DownloadSubscriptionRoot {
 #[derive(Default)]
 pub struct DownloadRoot;
 
-#[Object]
+#[Object(guard = "AdminGuard")]
 impl DownloadRoot {
     async fn download_status(&self, ctx: &Context<'_>) -> Result<bool> {
         let download_path = &ctx.data::<Config>()?.download_path;
@@ -111,7 +110,6 @@ impl DownloadRoot {
         Ok(status)
     }
 
-    #[graphql(guard = "AdminGuard::new()")]
     async fn download_queue(&self, ctx: &Context<'_>) -> Result<Vec<DownloadQueueEntry>> {
         let queue = ctx
             .data::<DownloadService<DownloadRepositoryImpl>>()?
@@ -124,7 +122,6 @@ impl DownloadRoot {
         Ok(queue)
     }
 
-    #[graphql(guard = "AdminGuard::new()")]
     async fn get_downloaded_chapters(
         &self,
         ctx: &Context<'_>,
@@ -217,10 +214,9 @@ impl DownloadRoot {
 #[derive(Default)]
 pub struct DownloadMutationRoot;
 
-#[Object]
+#[Object(guard = "AdminGuard")]
 impl DownloadMutationRoot {
     /// Seed bogus queue entries for a manual responsiveness test. Pause downloads first.
-    #[graphql(guard = "AdminGuard::new()")]
     async fn seed_download_queue_repro(
         &self,
         ctx: &Context<'_>,
@@ -238,7 +234,6 @@ impl DownloadMutationRoot {
     }
 
     /// Remove the remaining dummy entries belonging to one test run.
-    #[graphql(guard = "AdminGuard::new()")]
     async fn clear_download_queue_repro(&self, ctx: &Context<'_>, run_id: String) -> Result<i64> {
         Ok(ctx
             .data::<DownloadService<DownloadRepositoryImpl>>()?
@@ -266,7 +261,6 @@ impl DownloadMutationRoot {
         Ok(true)
     }
 
-    #[graphql(guard = "AdminGuard::new()")]
     async fn download_chapters(&self, ctx: &Context<'_>, ids: Vec<i64>) -> Result<i64> {
         let len = ids.len() as i64;
         ctx.data::<DownloadService<DownloadRepositoryImpl>>()?
@@ -276,7 +270,6 @@ impl DownloadMutationRoot {
         Ok(len)
     }
 
-    #[graphql(guard = "AdminGuard::new()")]
     async fn remove_chapters_from_queue(&self, ctx: &Context<'_>, ids: Vec<i64>) -> Result<i64> {
         let len = ids.len() as i64;
         ctx.data::<DownloadService<DownloadRepositoryImpl>>()?
@@ -286,7 +279,6 @@ impl DownloadMutationRoot {
         Ok(len)
     }
 
-    #[graphql(guard = "AdminGuard::new()")]
     async fn remove_downloaded_chapters(&self, ctx: &Context<'_>, ids: Vec<i64>) -> Result<i64> {
         let len = ids.len() as i64;
         ctx.data::<DownloadService<DownloadRepositoryImpl>>()?
@@ -296,7 +288,6 @@ impl DownloadMutationRoot {
         Ok(len)
     }
 
-    #[graphql(guard = "AdminGuard::new()")]
     async fn move_chapter_in_queue(&self, ctx: &Context<'_>, id: i64, up: bool) -> Result<bool> {
         ctx.data::<DownloadService<DownloadRepositoryImpl>>()?
             .move_chapter_in_queue(id, up)

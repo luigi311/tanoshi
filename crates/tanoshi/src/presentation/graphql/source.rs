@@ -1,8 +1,8 @@
-use super::{common::InputList, guard::AdminGuard};
+use super::{common::InputList, guard::{AdminGuard, UserGuard}};
 use crate::{
     domain::services::source::SourceService,
     infrastructure::{
-        auth::Claims, config::Config, domain::repositories::source::SourceRepositoryImpl,
+        config::Config, domain::repositories::source::SourceRepositoryImpl,
     },
 };
 use async_graphql::{Context, Object, Result};
@@ -69,6 +69,8 @@ impl Source {
         Ok(InputList(filters))
     }
 
+    /// These can include the account used to sign in to the source.
+    #[graphql(guard = "AdminGuard")]
     async fn preferences(&self, ctx: &Context<'_>) -> Result<InputList> {
         let preferences = ctx
             .data::<ExtensionManager>()?
@@ -82,15 +84,13 @@ impl Source {
 #[derive(Default)]
 pub struct SourceRoot;
 
-#[Object]
+#[Object(guard = "UserGuard")]
 impl SourceRoot {
     async fn installed_sources(
         &self,
         ctx: &Context<'_>,
         check_update: bool,
     ) -> Result<Vec<Source>> {
-        let _ = ctx.data::<Claims>()?;
-
         let repo_url = &ctx.data::<Config>()?.extension_repository;
 
         let sources = ctx
@@ -105,8 +105,6 @@ impl SourceRoot {
     }
 
     async fn available_sources(&self, ctx: &Context<'_>) -> Result<Vec<Source>> {
-        let _ = ctx.data::<Claims>()?;
-
         let repo_url = &ctx.data::<Config>()?.extension_repository;
 
         let sources = ctx
@@ -121,8 +119,6 @@ impl SourceRoot {
     }
 
     async fn source(&self, ctx: &Context<'_>, source_id: i64) -> Result<Source> {
-        let _ = ctx.data::<Claims>()?;
-
         let source = ctx
             .data::<SourceService<SourceRepositoryImpl>>()?
             .get_source_by_id(source_id)
@@ -136,9 +132,8 @@ impl SourceRoot {
 #[derive(Default)]
 pub struct SourceMutationRoot;
 
-#[Object]
+#[Object(guard = "AdminGuard")]
 impl SourceMutationRoot {
-    #[graphql(guard = "AdminGuard::new()")]
     async fn install_source(&self, ctx: &Context<'_>, source_id: i64) -> Result<i64> {
         if ctx.data::<ExtensionManager>()?.exists(source_id).await? {
             return Err("source installed, use updateSource to update".into());
@@ -153,7 +148,6 @@ impl SourceMutationRoot {
         Ok(source_id)
     }
 
-    #[graphql(guard = "AdminGuard::new()")]
     async fn uninstall_source(&self, ctx: &Context<'_>, source_id: i64) -> Result<i64> {
         ctx.data::<SourceService<SourceRepositoryImpl>>()?
             .uninstall_source(source_id)
@@ -162,7 +156,6 @@ impl SourceMutationRoot {
         Ok(source_id)
     }
 
-    #[graphql(guard = "AdminGuard::new()")]
     async fn update_source(&self, ctx: &Context<'_>, source_id: i64) -> Result<i64> {
         let repo_url = &ctx.data::<Config>()?.extension_repository;
 
@@ -173,7 +166,6 @@ impl SourceMutationRoot {
         Ok(source_id)
     }
 
-    #[graphql(guard = "AdminGuard::new()")]
     async fn set_preferences(
         &self,
         ctx: &Context<'_>,

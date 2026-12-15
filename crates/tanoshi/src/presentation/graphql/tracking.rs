@@ -1,6 +1,7 @@
 use async_graphql::{Context, InputObject, Object, Result, SimpleObject};
 use chrono::NaiveDateTime;
 
+use super::guard::UserGuard;
 use crate::domain::entities::tracker::TrackerStatusUpdate;
 use crate::domain::services::tracker::TrackerService;
 use crate::infrastructure::auth::Claims;
@@ -76,13 +77,9 @@ impl From<tanoshi_tracker::TrackerManga> for TrackerManga {
 #[derive(Default)]
 pub struct TrackingRoot;
 
-#[Object]
+#[Object(guard = "UserGuard")]
 impl TrackingRoot {
     async fn myanimelist_login_start(&self, ctx: &Context<'_>) -> Result<Session> {
-        let _ = ctx
-            .data::<Claims>()
-            .map_err(|_| "token not exists, please login")?;
-
         let session = ctx
             .data::<TrackerService<TrackerRepositoryImpl>>()?
             .login_start(myanimelist::NAME)?;
@@ -123,10 +120,6 @@ impl TrackingRoot {
     }
 
     async fn anilist_login_start(&self, ctx: &Context<'_>) -> Result<Session> {
-        let _ = ctx
-            .data::<Claims>()
-            .map_err(|_| "token not exists, please login")?;
-
         let session = ctx
             .data::<TrackerService<TrackerRepositoryImpl>>()?
             .login_start(anilist::NAME)?;
@@ -197,7 +190,7 @@ impl TrackingRoot {
 #[derive(Default)]
 pub struct TrackingMutationRoot;
 
-#[Object]
+#[Object(guard = "UserGuard")]
 impl TrackingMutationRoot {
     async fn track_manga(
         &self,

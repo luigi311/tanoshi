@@ -10,7 +10,7 @@ use std::{
 };
 
 use anyhow::Result;
-use async_graphql::{Request, Variables};
+use async_graphql::{Request, Response, Variables};
 use bytes::Bytes;
 use serde_json::{Value, json};
 use tanoshi::{
@@ -183,9 +183,8 @@ impl Fixture {
         }
     }
 
-    async fn query(&self, user_id: i64, query: &str, variables: Value) -> Value {
-        let response = self
-            .schema
+    async fn execute(&self, user_id: i64, query: &str, variables: Value) -> Response {
+        self.schema
             .execute(
                 Request::new(query)
                     .variables(Variables::from_json(variables))
@@ -196,7 +195,11 @@ impl Fixture {
                         exp: usize::MAX,
                     }),
             )
-            .await;
+            .await
+    }
+
+    async fn query(&self, user_id: i64, query: &str, variables: Value) -> Value {
+        let response = self.execute(user_id, query, variables).await;
         assert!(response.errors.is_empty(), "{:?}", response.errors);
         response.data.into_json().unwrap()
     }
@@ -301,10 +304,8 @@ async fn updates_and_unread_counts_ignore_unreadable_chapters() {
 async fn opening_an_unavailable_chapter_fails_without_asking_the_source() {
     let fixture = Fixture::new().await;
     let pages = async |id: i64| {
-        fixture
-            .schema
-            .execute(format!("{{ chapter(id: {id}) {{ pages }} }}"))
-            .await
+        let query = format!("{{ chapter(id: {id}) {{ pages }} }}");
+        fixture.execute(1, &query, json!({})).await
     };
     let response = pages(5).await;
     assert!(
