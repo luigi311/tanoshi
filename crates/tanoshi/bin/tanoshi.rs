@@ -95,8 +95,8 @@ async fn run_server() -> Result<(), anyhow::Error> {
         Some(()) = telegram_bot_fut => {
             info!("telegram bot shutdown");
         }
-        _ = tokio::signal::ctrl_c() => {
-            info!("ctrl+c signal received, shutting down");
+        signal = shutdown_signal() => {
+            info!("{signal} signal received, shutting down");
         }
     }
 
@@ -104,4 +104,25 @@ async fn run_server() -> Result<(), anyhow::Error> {
     app.pool.close().await;
 
     Ok(())
+}
+
+/// Waits for Ctrl+C or, on Unix, the SIGTERM sent by Docker and systemd.
+async fn shutdown_signal() -> &'static str {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                return tokio::select! {
+                    _ = tokio::signal::ctrl_c() => "ctrl+c",
+                    _ = terminate.recv() => "terminate",
+                };
+            }
+            Err(e) => warn!("cannot listen for the terminate signal: {e}"),
+        }
+    }
+
+    let _ = tokio::signal::ctrl_c().await;
+    "ctrl+c"
 }
