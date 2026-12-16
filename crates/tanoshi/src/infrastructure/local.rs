@@ -60,9 +60,6 @@ impl Local {
         Ok(path)
     }
 }
-fn default_cover_url() -> String {
-    "/images/cover-placeholder.jpg".to_string()
-}
 
 fn filter_supported_files_and_folders(entry: Result<DirEntry, std::io::Error>) -> Option<DirEntry> {
     let entry = entry.ok()?;
@@ -76,41 +73,25 @@ fn filter_supported_files_and_folders(entry: Result<DirEntry, std::io::Error>) -
 }
 
 // find first image from an archvie
-fn find_cover_from_archive(path: &Path) -> String {
-    let mut archive = match ArchiveReader::open(path) {
-        Ok(archive) => archive,
-        Err(e) => {
-            error!("error open {}, reason {e}", path.display());
-            return default_cover_url();
-        }
-    };
+fn find_cover_from_archive(path: &Path) -> Option<String> {
+    let mut archive = ArchiveReader::open(path)
+        .inspect_err(|e| error!("error open {}, reason {e}", path.display()))
+        .ok()?;
 
-    let mut cover_url = default_cover_url();
-    if let Ok(files) = archive.list_files() {
-        for file in files {
-            let file = PathBuf::from(&file);
-            let res = mime_guess::from_path(&file);
-            debug!("{} {:?}", file.display(), res.first());
-            if res
-                .first()
-                .is_some_and(|m| m.type_() == mime::IMAGE)
-            {
-                cover_url = path.join(file).display().to_string();
-                break;
-            }
-        }
-    }
+    let cover = archive.list_files().ok()?.into_iter().find(|file| {
+        mime_guess::from_path(file)
+            .first()
+            .is_some_and(|m| m.type_() == mime::IMAGE)
+    })?;
 
-    cover_url
+    Some(path.join(cover).display().to_string())
 }
 
 // find first image from a directory
-fn find_cover_from_dir(path: &Path) -> String {
-    path.read_dir()
-        .ok()
-        .map(sort_dir)
-        .and_then(|dir| dir.into_iter().next())
-        .map_or_else(default_cover_url, |entry| entry.path().display().to_string())
+fn find_cover_from_dir(path: &Path) -> Option<String> {
+    let cover = sort_dir(path.read_dir().ok()?).into_iter().next()?;
+
+    Some(cover.path().display().to_string())
 }
 
 // find details from an archvie
@@ -148,31 +129,21 @@ fn sort_read_dir_with_reverse(dir: ReadDir, reverse: bool) -> Vec<DirEntry> {
     dir
 }
 
-fn find_cover_url(entry: &Path) -> String {
+fn find_cover_url(entry: &Path) -> Option<String> {
     if entry.is_file() {
         return find_cover_from_archive(entry);
     }
 
-    let Ok(entry_read_dir) = entry.read_dir() else {
-       return default_cover_url();
-    };
-
-    let path = match entry_read_dir
-        .into_iter()
-        .find_map(filter_supported_files_and_folders)
-    {
-        Some(entry) => entry.path(),
-        None => {
-            return default_cover_url();
-        }
-    };
+    let path = entry
+        .read_dir()
+        .ok()?
+        .find_map(filter_supported_files_and_folders)?
+        .path();
 
     if path.is_dir() {
         find_cover_from_dir(&path)
-    } else if path.is_file() {
-        find_cover_from_archive(&path)
     } else {
-        default_cover_url()
+        find_cover_from_archive(&path)
     }
 }
 
@@ -354,7 +325,7 @@ impl Extension for Local {
                 status: None,
                 description: None,
                 path: entry.path().to_string_lossy().to_string(),
-                cover_url: find_cover_url(&entry.path()),
+                cover_url: find_cover_url(&entry.path()).unwrap_or_default(),
             })
             .collect::<Vec<_>>();
 
@@ -369,7 +340,7 @@ impl Extension for Local {
             .file_stem()
             .map_or(String::new(), |s| s.to_string_lossy().to_string());
 
-        let cover_url = find_cover_url(&path);
+        let cover_url = find_cover_url(&path).unwrap_or_default();
 
         let mut manga = MangaInfo {
             source_id: id,

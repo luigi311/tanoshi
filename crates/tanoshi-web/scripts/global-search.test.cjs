@@ -71,7 +71,7 @@ test("global search bounds requests, shows completed sources, and cancels replac
     let file = path.join(dist, pathname);
     if (!fs.existsSync(file) || !fs.statSync(file).isFile()) file = path.join(dist, "index.html");
     const mime = { ".js": "text/javascript", ".wasm": "application/wasm", ".html": "text/html",
-      ".css": "text/css", ".png": "image/png" };
+      ".css": "text/css", ".png": "image/png", ".jpg": "image/jpeg" };
     response.writeHead(200, { "Content-Type": mime[path.extname(file)] || "application/octet-stream",
       "Cache-Control": "no-store" });
     fs.createReadStream(file).pipe(response);
@@ -213,6 +213,10 @@ test("global search bounds requests, shows completed sources, and cancels replac
   await until(async () => (await Promise.all(sources.filter(({ id }) => id !== 5).map(({ id }) => visible("parallel", id)))).every(Boolean), "completed results");
   assert.equal(requested("parallel").length, 16);
   assert.equal(await evaluate("window.__searchPeak.parallel"), 4);
+  // The manga have no cover.
+  await until(() => evaluate(`[...document.images].some((image) =>
+    new URL(image.src, location).pathname === '/images/cover-placeholder.jpg' && image.naturalWidth > 0)`),
+  "placeholder cover");
 
   await search("old");
   await until(async () => (await dispatchedIds("old")).length >= 4, "old search requests");

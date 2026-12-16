@@ -71,8 +71,11 @@ where
 
     /// A link to an image of a source. Whether the source can open it is only
     /// checked by [`Self::fetch_image`], so that one bad address doesn't fail a
-    /// whole list.
+    /// whole list. A missing image has an empty address and an empty link.
     pub fn link(&self, secret: &str, source_id: i64, url: &str) -> Result<String, ImageError> {
+        if url.is_empty() {
+            return Ok(String::new());
+        }
         Ok(ImageLocation::Source(url.to_string()).to_link(secret, source_id)?)
     }
 

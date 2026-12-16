@@ -12,7 +12,7 @@ use crate::fast_dom;
 use crate::query;
 use crate::route::Route;
 use crate::utils::{
-    days_ago_from, detach, is_tauri, parse_date, proxied_image_url, today_utc_date,
+    cover_image_url, days_ago_from, detach, is_tauri, parse_date, today_utc_date,
 };
 
 #[derive(Clone, Copy, PartialEq)]
@@ -54,7 +54,7 @@ async fn fetch(feed: Feed, cursor: Option<String>) -> Result<(Vec<FeedEntry>, bo
                     FeedEntry {
                         manga_id: node.manga_id,
                         manga_title: node.manga_title,
-                        cover_url: proxied_image_url(&node.cover_url, node.source_id),
+                        cover_url: cover_image_url(&node.cover_url, node.source_id),
                         chapter_id: node.chapter_id,
                         chapter_title: node.chapter_title,
                         page: Some(0),
@@ -83,7 +83,7 @@ async fn fetch(feed: Feed, cursor: Option<String>) -> Result<(Vec<FeedEntry>, bo
                     FeedEntry {
                         manga_id: node.manga_id,
                         manga_title: node.manga_title,
-                        cover_url: proxied_image_url(&node.cover_url, node.source_id),
+                        cover_url: cover_image_url(&node.cover_url, node.source_id),
                         chapter_id: node.chapter_id,
                         chapter_title: node.chapter_title,
                         page: (!node.is_unavailable).then_some(node.last_page_read),

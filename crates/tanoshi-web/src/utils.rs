@@ -335,6 +335,14 @@ pub fn proxied_image_url(image_url: &str, source_id: i64) -> String {
     IMAGE_PROXY_HOST.with(|host| format!("{}/{image_url}?source_id={source_id}", host.borrow()))
 }
 
+/// The server sends an empty address for a manga without a cover.
+pub fn cover_image_url(cover_url: &str, source_id: i64) -> String {
+    if cover_url.is_empty() {
+        return "/images/cover-placeholder.jpg".to_string();
+    }
+    proxied_image_url(cover_url, source_id)
+}
+
 pub fn initialize_urls() {
     let win = window();
     if js_sys::Reflect::get(&win, &JsValue::from_str("__TAURI__"))
