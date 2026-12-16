@@ -107,7 +107,6 @@ compress-tools = { version = "0.16", features = ["static"] }
 zip = { version = "9", features = ["deflate-flate2-zlib-rs"], default-features = false }
 sevenz-rust2 = { version = "0.24", features = ["ppmd"], default-features = false }
 phf = { version = "0.14", features = ["macros"], default-features = false }
-human-sort = "0.2"
 aes = "0.9"
 cbc = { version = "0.2", features = ["alloc"] }
 hmac = "0.13"
