@@ -1,4 +1,4 @@
-query FetchChapter($chapterId:Int) {
+query FetchChapter($chapterId: Int!) {
   chapter(id: $chapterId) {
     title
     number

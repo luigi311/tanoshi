@@ -1,4 +1,4 @@
-query FetchMangaBySourcePath($sourceId: Int, $path: String) {
+query FetchMangaBySourcePath($sourceId: Int!, $path: String!) {
   mangaBySourcePath(sourceId: $sourceId, path: $path) {
     id
     title

@@ -326,10 +326,6 @@ async fn send<Q: GraphQLQuery>(var: Q::Variables) -> Result<(), Box<dyn Error>> 
     post_graphql::<Q>(var).await.map(drop)
 }
 
-fn id_list(ids: &[i64]) -> Option<Vec<Option<i64>>> {
-    Some(ids.iter().copied().map(Some).collect())
-}
-
 pub async fn fetch_manga_from_source(
     source_id: i64,
     page: i64,
@@ -337,8 +333,8 @@ pub async fn fetch_manga_from_source(
     filters: Option<InputList>,
 ) -> Result<browse_source::ResponseData, Box<dyn Error>> {
     post_graphql::<BrowseSource>(browse_source::Variables {
-        source_id: Some(source_id),
-        page: Some(page),
+        source_id,
+        page,
         query,
         filters,
     })
@@ -398,8 +394,8 @@ pub async fn fetch_manga_by_source_path(
     progress::saved().await;
     Ok(
         post_graphql::<FetchMangaBySourcePath>(fetch_manga_by_source_path::Variables {
-            source_id: Some(source_id),
-            path: Some(path),
+            source_id,
+            path,
         })
         .await?
         .manga_by_source_path,
@@ -412,12 +408,9 @@ pub async fn fetch_manga_detail(
 ) -> Result<fetch_manga_detail::FetchMangaDetailManga, Box<dyn Error>> {
     progress::saved().await;
     Ok(
-        post_graphql::<FetchMangaDetail>(fetch_manga_detail::Variables {
-            id: Some(id),
-            refresh: Some(refresh),
-        })
-        .await?
-        .manga,
+        post_graphql::<FetchMangaDetail>(fetch_manga_detail::Variables { id, refresh })
+            .await?
+            .manga,
     )
 }
 
@@ -426,10 +419,8 @@ pub async fn fetch_manga_detail(
 pub async fn fetch_chapter(
     chapter_id: i64,
 ) -> Result<(fetch_chapter::FetchChapterChapter, bool), Box<dyn Error>> {
-    let (data, errors) = post_graphql_partial::<FetchChapter>(fetch_chapter::Variables {
-        chapter_id: Some(chapter_id),
-    })
-    .await?;
+    let (data, errors) =
+        post_graphql_partial::<FetchChapter>(fetch_chapter::Variables { chapter_id }).await?;
     let progress_failed = errors.iter().any(|error| {
         error.path.iter().flatten().any(|fragment| {
             matches!(fragment, graphql_client::PathFragment::Key(key) if key == "readProgress")
@@ -440,17 +431,14 @@ pub async fn fetch_chapter(
 
 pub async fn add_to_library(manga_id: i64, category_ids: Vec<i64>) -> Result<(), Box<dyn Error>> {
     send::<AddToLibrary>(add_to_library::Variables {
-        manga_id: Some(manga_id),
-        category_ids: id_list(&category_ids),
+        manga_id,
+        category_ids,
     })
     .await
 }
 
 pub async fn delete_from_library(manga_id: i64) -> Result<(), Box<dyn Error>> {
-    send::<DeleteFromLibrary>(delete_from_library::Variables {
-        manga_id: Some(manga_id),
-    })
-    .await
+    send::<DeleteFromLibrary>(delete_from_library::Variables { manga_id }).await
 }
 
 pub async fn fetch_category_detail(
@@ -474,21 +462,21 @@ pub async fn fetch_categories()
 
 pub async fn create_category(name: &str) -> Result<(), Box<dyn Error>> {
     send::<CreateCategory>(create_category::Variables {
-        name: Some(name.to_string()),
+        name: name.to_string(),
     })
     .await
 }
 
 pub async fn update_category(id: i64, name: &str) -> Result<(), Box<dyn Error>> {
     send::<UpdateCategory>(update_category::Variables {
-        id: Some(id),
-        name: Some(name.to_string()),
+        id,
+        name: name.to_string(),
     })
     .await
 }
 
 pub async fn delete_category(id: i64) -> Result<(), Box<dyn Error>> {
-    send::<DeleteCategory>(delete_category::Variables { id: Some(id) }).await
+    send::<DeleteCategory>(delete_category::Variables { id }).await
 }
 
 /// Sends the request right away, and not just once the future is polled: the
@@ -499,9 +487,9 @@ pub fn update_page_read_at(
     is_complete: bool,
 ) -> impl Future<Output = Result<(), Box<dyn Error>>> {
     let query = UpdatePageReadAt::build_query(update_page_read_at::Variables {
-        chapter_id: Some(chapter_id),
-        page: Some(page),
-        is_complete: Some(is_complete),
+        chapter_id,
+        page,
+        is_complete,
     });
     let request = serde_json::to_string(&query)
         .map_err(Into::into)
@@ -843,11 +831,9 @@ pub async fn fetch_source(
     source_id: i64,
 ) -> Result<fetch_source_detail::FetchSourceDetailSource, Box<dyn Error>> {
     Ok(
-        post_graphql::<FetchSourceDetail>(fetch_source_detail::Variables {
-            source_id: Some(source_id),
-        })
-        .await?
-        .source,
+        post_graphql::<FetchSourceDetail>(fetch_source_detail::Variables { source_id })
+            .await?
+            .source,
     )
 }
 
@@ -860,28 +846,26 @@ pub async fn set_preferences(source_id: i64, preferences: InputList) -> Result<(
 }
 
 pub async fn install_source(source_id: i64) -> Result<i64, Box<dyn Error>> {
-    Ok(post_graphql::<InstallSource>(install_source::Variables {
-        source_id: Some(source_id),
-    })
-    .await?
-    .install_source)
+    Ok(
+        post_graphql::<InstallSource>(install_source::Variables { source_id })
+            .await?
+            .install_source,
+    )
 }
 
 pub async fn update_source(source_id: i64) -> Result<i64, Box<dyn Error>> {
-    Ok(post_graphql::<UpdateSource>(update_source::Variables {
-        source_id: Some(source_id),
-    })
-    .await?
-    .update_source)
+    Ok(
+        post_graphql::<UpdateSource>(update_source::Variables { source_id })
+            .await?
+            .update_source,
+    )
 }
 
 pub async fn uninstall_source(source_id: i64) -> Result<i64, Box<dyn Error>> {
     Ok(
-        post_graphql::<UninstallSource>(uninstall_source::Variables {
-            source_id: Some(source_id),
-        })
-        .await?
-        .uninstall_source,
+        post_graphql::<UninstallSource>(uninstall_source::Variables { source_id })
+            .await?
+            .uninstall_source,
     )
 }
 
@@ -964,50 +948,47 @@ pub async fn fetch_server_status()
 }
 
 pub async fn test_telegram(chat_id: i64) -> Result<(), Box<dyn Error>> {
-    send::<TestTelegram>(test_telegram::Variables {
-        chat_id: Some(chat_id),
-    })
-    .await
+    send::<TestTelegram>(test_telegram::Variables { chat_id }).await
 }
 
 pub async fn test_pushover(user_key: &str) -> Result<(), Box<dyn Error>> {
     send::<TestPushover>(test_pushover::Variables {
-        user_key: Some(user_key.to_string()),
+        user_key: user_key.to_string(),
     })
     .await
 }
 
 pub async fn test_gotify(token: &str) -> Result<(), Box<dyn Error>> {
     send::<TestGotify>(test_gotify::Variables {
-        token: Some(token.to_string()),
+        token: token.to_string(),
     })
     .await
 }
 
 pub async fn mark_chapter_as_read(chapter_ids: &[i64]) -> Result<(), Box<dyn Error>> {
     send::<MarkChapterAsRead>(mark_chapter_as_read::Variables {
-        chapter_ids: id_list(chapter_ids),
+        chapter_ids: chapter_ids.to_vec(),
     })
     .await
 }
 
 pub async fn mark_chapter_as_unread(chapter_ids: &[i64]) -> Result<(), Box<dyn Error>> {
     send::<MarkChapterAsUnread>(mark_chapter_as_unread::Variables {
-        chapter_ids: id_list(chapter_ids),
+        chapter_ids: chapter_ids.to_vec(),
     })
     .await
 }
 
 pub async fn download_chapters(chapter_ids: &[i64]) -> Result<(), Box<dyn Error>> {
     send::<DownloadChapters>(download_chapters::Variables {
-        ids: id_list(chapter_ids),
+        ids: chapter_ids.to_vec(),
     })
     .await
 }
 
 pub async fn remove_downloaded_chapters(chapter_ids: &[i64]) -> Result<(), Box<dyn Error>> {
     send::<RemoveDownloadedChapters>(remove_downloaded_chapters::Variables {
-        ids: id_list(chapter_ids),
+        ids: chapter_ids.to_vec(),
     })
     .await
 }
@@ -1083,7 +1064,7 @@ pub async fn move_chapter_in_queue(chapter_id: i64, up: bool) -> Result<(), Box<
 }
 
 pub async fn remove_chapter_from_queue(ids: &[i64]) -> Result<(), Box<dyn Error>> {
-    send::<RemoveChapterFromQueue>(remove_chapter_from_queue::Variables { ids: id_list(ids) }).await
+    send::<RemoveChapterFromQueue>(remove_chapter_from_queue::Variables { ids: ids.to_vec() }).await
 }
 
 pub async fn pause_download() -> Result<bool, Box<dyn Error>> {

@@ -120,4 +120,5 @@ rayon = "1.12"
 flume = { version = "0.12", default-features = false, features = ["async"] }
 
 [dev-dependencies]
+apollo-compiler = { version = "1", default-features = false }
 tokio-tungstenite = "0.29"
