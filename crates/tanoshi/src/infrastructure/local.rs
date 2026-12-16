@@ -68,7 +68,7 @@ fn is_macos_sidecar(path: &Path) -> bool {
         .is_some_and(|name| name.as_encoded_bytes().starts_with(b"._"))
 }
 
-fn is_image(path: &Path) -> bool {
+pub fn is_image(path: &Path) -> bool {
     mime_guess::from_path(path)
         .first()
         .is_some_and(|mime| mime.type_() == mime::IMAGE)

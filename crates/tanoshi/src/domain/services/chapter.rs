@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::Path;
 
 use crate::{
     domain::{
@@ -19,6 +19,12 @@ pub enum ChapterError {
     RepositoryError(#[from] ChapterRepositoryError),
     #[error("this chapter is no longer available from its source and was not downloaded")]
     Unavailable,
+    #[error("the downloaded file is missing or damaged, download this chapter again")]
+    UnreadableDownload,
+    #[error(
+        "the downloaded file is missing or damaged, and this chapter is no longer available from its source"
+    )]
+    UnreadableRemovedDownload,
     #[error("other error: {0}")]
     Other(#[from] anyhow::Error),
 }
@@ -102,13 +108,24 @@ where
         downloaded_path: &Option<String>,
         is_removed: bool,
     ) -> Result<Vec<String>, ChapterError> {
-        let pages = if let Some(downloaded_path) =
-            downloaded_path.as_ref().map(|p| PathBuf::new().join(p))
-        {
-            tokio::task::spawn_blocking(move || {
-                local::get_pages_from_archive(downloaded_path.as_path())
+        let pages = if let Some(downloaded_path) = downloaded_path.clone() {
+            let result = tokio::task::spawn_blocking({
+                let path = downloaded_path.clone();
+                move || local::get_pages_from_archive(Path::new(&path))
             })
-            .await??
+            .await?;
+            match result {
+                Ok(pages) if !pages.is_empty() => pages,
+                result => {
+                    let reason = result.map_or_else(|e| format!("{e:#}"), |_| "no pages".into());
+                    error!("failed to read download {downloaded_path}: {reason}");
+                    return Err(if is_removed {
+                        ChapterError::UnreadableRemovedDownload
+                    } else {
+                        ChapterError::UnreadableDownload
+                    });
+                }
+            }
         } else if is_removed {
             return Err(ChapterError::Unavailable);
         } else {

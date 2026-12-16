@@ -323,6 +323,47 @@ async fn opening_an_unavailable_chapter_fails_without_asking_the_source() {
 }
 
 #[tokio::test]
+async fn a_missing_or_damaged_download_says_what_to_do() {
+    let fixture = Fixture::new().await;
+    let archive = fixture.dir.join("moved.cbz");
+    sqlx::query("UPDATE chapter SET downloaded_path = ? WHERE id IN (4, 7)")
+        .bind(archive.to_str().unwrap())
+        .execute(fixture.pool.write())
+        .await
+        .unwrap();
+    let pages = async |id: i64| {
+        let query = format!("{{ chapter(id: {id}) {{ pages }} }}");
+        let mut response = fixture.execute(1, &query, json!({})).await;
+        response.errors.pop().map(|error| error.message)
+    };
+    let empty_zip = b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0";
+    for file in [None, Some(&b"damaged"[..]), Some(empty_zip)] {
+        if let Some(data) = file {
+            fs::write(&archive, data).unwrap();
+        }
+        let error = pages(7).await.unwrap();
+        assert!(error.ends_with("download this chapter again"), "{error}");
+        // The source can't provide a removed chapter again.
+        let error = pages(4).await.unwrap();
+        assert!(
+            error.ends_with("no longer available from its source"),
+            "{error}"
+        );
+    }
+    assert_eq!(fixture.page_requests.load(Ordering::SeqCst), 0);
+
+    // Putting the file back is enough.
+    fs::copy(
+        "../../test/data/manga/Space_Adventures_004__c2c__diff_ver.cbz",
+        &archive,
+    )
+    .unwrap();
+    assert_eq!(pages(7).await, None);
+    assert_eq!(pages(4).await, None);
+    fixture.pool.close().await;
+}
+
+#[tokio::test]
 async fn pages_of_a_downloaded_chapter_are_read_from_its_archive() {
     let fixture = Fixture::new().await;
     let archive = fixture.dir.join("5.cbz");

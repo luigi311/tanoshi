@@ -29,6 +29,18 @@ type Worker = DownloadWorker<
     LibraryRepositoryImpl,
 >;
 
+/// An image with this text in it, as far as the worker can tell.
+fn image(content: &str) -> Bytes {
+    Bytes::from(format!("GIF89a{content}"))
+}
+
+fn page_text(zip: &mut ZipArchive<File>, index: usize) -> String {
+    let mut page = String::new();
+    let mut file = zip.by_index(index).unwrap();
+    file.read_to_string(&mut page).unwrap();
+    page.strip_prefix("GIF89a").unwrap().to_string()
+}
+
 type ImageHandler = Arc<dyn Fn(String) -> Result<Bytes> + Send + Sync>;
 
 struct PausedWrite {
@@ -181,7 +193,7 @@ impl Fixture {
                 if let Some(handler) = &handler {
                     handler(url)
                 } else {
-                    Ok(Bytes::from(url))
+                    Ok(image(&url))
                 }
             }),
             pages,
@@ -230,8 +242,10 @@ impl Fixture {
         for rank in 0..pages {
             zip.start_file(format!("{rank:04}_{rank}.jpg"), options)
                 .unwrap();
-            zip.write_all(format!("https://example.test/{chapter}/{rank}.jpg").as_bytes())
-                .unwrap();
+            zip.write_all(&image(&format!(
+                "https://example.test/{chapter}/{rank}.jpg"
+            )))
+            .unwrap();
         }
         zip.finish().unwrap();
     }
@@ -281,11 +295,7 @@ impl Fixture {
             let mut zip = ZipArchive::new(File::open(path).unwrap()).unwrap();
             assert_eq!(zip.len(), pages);
             for rank in 0..pages {
-                let mut data = String::new();
-                zip.by_index(rank)
-                    .unwrap()
-                    .read_to_string(&mut data)
-                    .unwrap();
+                let data = page_text(&mut zip, rank);
                 assert_eq!(data, format!("https://example.test/{chapter}/{rank}.jpg"));
             }
         }
@@ -317,7 +327,7 @@ async fn download_worker_yields_the_next_source_slot_to_browsing() {
             // A dropped sender unblocks the native call if the test fails.
             let _ = receiver.lock().unwrap().recv();
         }
-        Ok(Bytes::from(url))
+        Ok(image(&url))
     });
     let (worker, _commands) = fixture
         .worker_with_options(
@@ -390,7 +400,7 @@ async fn assert_timers_run_during<T>(work: impl Future<Output = T>) -> T {
 async fn archive_writes_keep_timers_responsive() {
     let fixture = Fixture::new().await;
     let tmp = fixture.archive_path(1, true);
-    let data = Bytes::from(vec![0x5a; 32 * 1024 * 1024]);
+    let data = image(&"Z".repeat(32 * 1024 * 1024));
     let url = Url::parse("https://example.test/0.jpg").unwrap();
     for (rank, append) in [(0, false), (1, true)] {
         assert_timers_run_during(Worker::write_page(
@@ -425,7 +435,7 @@ async fn archive_validation_keeps_timers_responsive() {
         &tmp,
         0,
         &Url::parse("https://example.test/0.jpg").unwrap(),
-        Bytes::from(vec![0x5a; 32 * 1024 * 1024]),
+        image(&"Z".repeat(32 * 1024 * 1024)),
         false,
     )
     .await
@@ -549,11 +559,9 @@ async fn restart_resumes_valid_partial_archive_during_image_request() {
             if url.ends_with("/1/1.jpg") {
                 // The existing pages must remain readable during the request.
                 let mut zip = ZipArchive::new(File::open(&tmp)?)?;
-                let mut data = String::new();
-                zip.by_name("0000_0.jpg")?.read_to_string(&mut data)?;
-                assert_eq!(data, "https://example.test/1/0.jpg");
+                assert_eq!(page_text(&mut zip, 0), "https://example.test/1/0.jpg");
             }
-            Ok(Bytes::from(url))
+            Ok(image(&url))
         })))
         .await;
     fixture.drain(&mut worker).await;
@@ -671,7 +679,7 @@ async fn cancelling_an_image_waiting_for_a_source_slot_unblocks_cleanup_and_othe
                     // A dropped sender releases the slot if an assertion fails.
                     let _ = receiver.lock().unwrap().recv();
                 }
-                Ok(Bytes::from(url))
+                Ok(image(&url))
             })),
             vec![],
             ExtensionManagerOptions {
@@ -686,7 +694,7 @@ async fn cancelling_an_image_waiting_for_a_source_slot_unblocks_cleanup_and_othe
         .insert(Source::from(Box::new(TestExtension(
             Arc::new(move |url| {
                 calls.lock().unwrap().push(url.clone());
-                Ok(Bytes::from(url))
+                Ok(image(&url))
             }),
             vec![],
             2,
@@ -838,7 +846,7 @@ async fn cancellation_during_image_request_cleans_archive_and_continues_queue() 
                     let service = DownloadService::new(repo.clone(), tx);
                     runtime.block_on(service.remove_chapters_from_queue(vec![1]))?;
                 }
-                Ok(Bytes::from(url))
+                Ok(image(&url))
             })))
             .await;
         *sender.lock().unwrap() = Some(tx);
@@ -920,7 +928,7 @@ async fn stale_cleanup_keeps_the_requeued_chapters_image_request() {
                 // Dropping the sender unblocks the request if the test fails.
                 let _ = receiver.lock().unwrap().recv();
             }
-            Ok(Bytes::from(url))
+            Ok(image(&url))
         })))
         .await;
     let fetch = tokio::spawn(async move {
@@ -944,8 +952,7 @@ async fn stale_cleanup_keeps_the_requeued_chapters_image_request() {
         ["https://example.test/1/requeued.jpg"]
     );
     let mut zip = ZipArchive::new(File::open(fixture.archive_path(1, true)).unwrap()).unwrap();
-    let mut data = String::new();
-    zip.by_index(0).unwrap().read_to_string(&mut data).unwrap();
+    let data = page_text(&mut zip, 0);
     assert_eq!(data, "https://example.test/1/requeued.jpg");
     assert_eq!(
         fixture.repo.get_download_queue(&[1]).await.unwrap()[0].downloaded,
@@ -1031,12 +1038,7 @@ async fn queue_additions_preserve_other_chapters_archive_validation() {
                 .unwrap();
             let mut archive = ZipArchive::new(File::open(path).unwrap()).unwrap();
             assert_eq!(archive.len(), 2);
-            let mut page = String::new();
-            archive
-                .by_index(0)
-                .unwrap()
-                .read_to_string(&mut page)
-                .unwrap();
+            let page = page_text(&mut archive, 0);
             assert_eq!(page, "https://example.test/1/0.jpg");
         } else {
             assert!(!tmp.exists());
@@ -1102,11 +1104,7 @@ async fn requeue_before_cleanup_discards_pages_with_old_urls() {
     let mut zip = ZipArchive::new(File::open(&archive_path).unwrap()).unwrap();
     assert_eq!(zip.len(), pages.len());
     for (rank, page) in pages.iter().enumerate() {
-        let mut data = String::new();
-        zip.by_index(rank)
-            .unwrap()
-            .read_to_string(&mut data)
-            .unwrap();
+        let data = page_text(&mut zip, rank);
         assert_eq!(&data, page);
     }
     assert_eq!(fixture.calls.lock().unwrap().len(), 4);
@@ -1149,7 +1147,7 @@ async fn worker_retries_after_failure_without_another_command() {
             if failures.fetch_add(1, Ordering::Relaxed) < MAX_RETRIES {
                 anyhow::bail!("temporary network failure");
             }
-            Ok(Bytes::from(url))
+            Ok(image(&url))
         })))
         .await;
     let handle = tokio::spawn(worker.run());
@@ -1251,11 +1249,7 @@ async fn pages_sharing_an_image_are_all_downloaded_across_a_restart() {
         let mut zip = ZipArchive::new(File::open(path).unwrap()).unwrap();
         let mut stored = vec![];
         for index in 0..zip.len() {
-            let mut page = String::new();
-            zip.by_index(index)
-                .unwrap()
-                .read_to_string(&mut page)
-                .unwrap();
+            let page = page_text(&mut zip, index);
             stored.push(page);
         }
         assert_eq!(stored, pages, "chapter {id}");
@@ -1313,8 +1307,7 @@ async fn chapters_with_the_same_name_have_separate_archives() {
     assert!(!Path::new(&paths[0]).exists());
     for id in 2..=3 {
         let mut zip = ZipArchive::new(File::open(&paths[id - 1]).unwrap()).unwrap();
-        let mut page = String::new();
-        zip.by_index(0).unwrap().read_to_string(&mut page).unwrap();
+        let page = page_text(&mut zip, 0);
         assert_eq!(page, format!("https://example.test/{id}.jpg"));
     }
 }
@@ -1392,14 +1385,7 @@ async fn readable_pages(fixture: &Fixture) -> Vec<String> {
         .unwrap();
     let mut zip = ZipArchive::new(File::open(path).unwrap()).unwrap();
     (0..zip.len())
-        .map(|index| {
-            let mut page = String::new();
-            zip.by_index(index)
-                .unwrap()
-                .read_to_string(&mut page)
-                .unwrap();
-            page
-        })
+        .map(|index| page_text(&mut zip, index))
         .collect()
 }
 
@@ -1559,7 +1545,7 @@ async fn downloading_again_renames_only_the_pages_that_changed() {
         let pages =
             ["same", "changed"].map(|name| format!("https://example.test/{version}-{name}.jpg"));
         let handler: ImageHandler = Arc::new(move |url| {
-            Ok(Bytes::from(if url.contains("changed") {
+            Ok(image(if url.contains("changed") {
                 version
             } else {
                 "same"
@@ -1591,4 +1577,107 @@ async fn downloading_again_renames_only_the_pages_that_changed() {
     assert_eq!(good.len(), 2);
     assert_eq!(bad[0], good[0]);
     assert_ne!(bad[1], good[1]);
+}
+
+const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
+const JPEG: &[u8] = b"\xff\xd8\xff\xe0";
+const WEBP: &[u8] = b"RIFF\0\0\0\0WEBPVP8 ";
+const AVIF: &[u8] = b"\0\0\0\x18ftypavif\0\0\0\0avifmif1";
+
+#[test]
+fn page_names_have_the_extension_of_the_image() {
+    let svg = b"<?xml version=\"1.0\"?><svg/>";
+    let html = b"<!DOCTYPE html><html><svg/></html>";
+    let text = b"<main>Too many requests <svg/></main>";
+    let xml = b"<?xml version=\"1.0\"?><Error/>";
+    for (address, data, expected) in [
+        ("1", PNG, Some("png")),
+        ("image.php?id=1.jpg", JPEG, Some("jpg")),
+        ("v1.2/page", WEBP, Some("webp")),
+        ("1.jpg", AVIF, Some("avif")),
+        ("1", svg, Some("svg")),
+        ("1.jpg", html, None),
+        ("1.jpg", text, None),
+        ("1.jpg", xml, None),
+        ("1.jpg", b"{\"error\": \"slow down\"}", None),
+        ("1.jpg", b"", None),
+    ] {
+        let url = Url::parse("https://example.test/").unwrap();
+        let name = page_name(7, &url.join(address).unwrap(), data).ok();
+        let extension = name.as_ref().map(|name| {
+            assert!(name.starts_with("0007_"), "{name}");
+            name.rsplit_once('.').unwrap().1
+        });
+        assert_eq!(extension, expected, "{address}");
+    }
+}
+
+/// What the reader is given for each page of chapter 1.
+async fn reader_pages(fixture: &Fixture) -> Vec<Vec<u8>> {
+    let path = fixture.repo.get_chapter_downloaded_path(1).await.unwrap();
+    local::get_pages_from_archive(Path::new(&path.unwrap()))
+        .unwrap()
+        .iter()
+        .map(|page| local::read_from_archive(page).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn pages_can_be_read_whatever_their_address_is() {
+    let (fixture, _) = downloaded_chapter("1 - Chapter [1].cbz").await;
+    let pages: Vec<_> = ["a/10", "a/9", "image.php?page=3", "4.jpg", "v1.5/b"]
+        .map(|address| format!("https://example.test/{address}"))
+        .into();
+    let (mut worker, _) = fixture.worker_with_pages(None, pages.clone()).await;
+    queue_first_chapter(&mut worker).await.unwrap();
+    while worker.download().await.unwrap() {}
+
+    let expected: Vec<_> = pages.iter().map(|url| image(url)).collect();
+    assert_eq!(reader_pages(&fixture).await, expected);
+}
+
+#[tokio::test]
+async fn a_page_that_is_not_an_image_does_not_replace_the_download() {
+    let (fixture, _) = downloaded_chapter("1 - Chapter [1].cbz").await;
+    let original = reader_pages(&fixture).await;
+    let pages = vec!["https://example.test/0.jpg".to_string()];
+    let error_page: ImageHandler = Arc::new(|_| Ok(Bytes::from("<html>Too many requests</html>")));
+    let (mut worker, _) = fixture
+        .worker_with_pages(Some(error_page), pages.clone())
+        .await;
+    queue_first_chapter(&mut worker).await.unwrap();
+
+    let error = worker.download().await.unwrap_err();
+
+    assert!(error.to_string().contains("is not an image"), "{error}");
+    assert_eq!(reader_pages(&fixture).await, original);
+
+    // The source works again.
+    let (mut worker, _) = fixture.worker(None).await;
+    while worker.download().await.unwrap() {}
+    assert_eq!(reader_pages(&fixture).await, [image(&pages[0])]);
+}
+
+#[tokio::test]
+async fn a_chapter_with_unreadable_pages_is_not_finished() {
+    // The first page was saved without an extension, and maybe not recorded.
+    for recorded in [0, 1] {
+        let (fixture, _) = downloaded_chapter("1 - Chapter [1].cbz").await;
+        let pages = ["0", "1"].map(|name| format!("https://example.test/{name}"));
+        let (mut worker, _) = fixture.worker_with_pages(None, pages.to_vec()).await;
+        queue_first_chapter(&mut worker).await.unwrap();
+        let tmp = fixture
+            .dir
+            .join("Test source/Manga/1 - Chapter [1].temp.cbz");
+        let mut zip = ZipWriter::new(File::create(tmp).unwrap());
+        zip.start_file("0000_0", SimpleFileOptions::default())
+            .unwrap();
+        zip.finish().unwrap();
+        fixture.mark_pages(1, recorded).await;
+
+        while worker.download().await.unwrap() {}
+
+        let expected: Vec<_> = pages.iter().map(|url| image(url)).collect();
+        assert_eq!(reader_pages(&fixture).await, expected);
+    }
 }

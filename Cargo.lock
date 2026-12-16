@@ -7014,6 +7014,7 @@ dependencies = [
  "headers",
  "hmac 0.13.0",
  "http",
+ "infer 0.22.0",
  "itertools 0.15.0",
  "jsonwebtoken",
  "log",
