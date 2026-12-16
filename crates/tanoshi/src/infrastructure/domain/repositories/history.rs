@@ -10,7 +10,7 @@ use crate::{
         entities::history::{HistoryBounds, HistoryChapter, HistoryCursor, HistoryPageInfo},
         repositories::history::{HistoryRepository, HistoryRepositoryError},
     },
-    infrastructure::database::Pool,
+    infrastructure::{database::Pool, local},
 };
 
 const HISTORY_PAGE_INFO_SQL: &str = r#"
@@ -210,6 +210,8 @@ impl HistoryRepository for HistoryRepositoryImpl {
         page: i64,
         is_complete: bool,
     ) -> Result<(), HistoryRepositoryError> {
+        let mut tx = self.pool.write().begin().await?;
+
         sqlx::query(
             r#"
             INSERT INTO user_history(user_id, chapter_id, last_page, read_at, is_complete)
@@ -225,8 +227,34 @@ impl HistoryRepository for HistoryRepositoryImpl {
         .bind(page)
         .bind(Utc::now().naive_utc())
         .bind(is_complete)
-        .execute(self.pool.write())
+        .execute(&mut *tx)
         .await?;
+
+        if is_complete {
+            // Trackers only know whole chapters: chapter 10.5 counts as 10.
+            // Leave out local chapters without a number.
+            sqlx::query(
+                r#"
+                UPDATE tracker_manga
+                SET pending_progress = MAX(
+                    IFNULL(pending_progress, 0),
+                    CAST(chapter.number AS INTEGER)
+                )
+                FROM chapter
+                WHERE chapter.id = ?
+                    AND chapter.number >= 1
+                    AND chapter.number < ?
+                    AND tracker_manga.manga_id = chapter.manga_id
+                    AND tracker_manga.user_id = ?"#,
+            )
+            .bind(chapter_id)
+            .bind(local::UNNUMBERED)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        tx.commit().await?;
 
         Ok(())
     }

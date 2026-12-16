@@ -492,6 +492,8 @@ type TrackerStatus {
   numChaptersRead: Int
   startDate: NaiveDateTime
   finishDate: NaiveDateTime
+  # Why the status is missing.
+  error: String
 }
 
 input TrackerStatusInput {

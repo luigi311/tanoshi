@@ -12,7 +12,6 @@ use crate::{
             history::{HistoryBounds, HistoryCursor, HistoryPageInfo},
             library::LibraryUpdateCursor,
             page::Page,
-            tracker::TrackerStatusUpdate,
         },
         services::{
             chapter::ChapterService, history::HistoryService, library::LibraryService,
@@ -295,34 +294,10 @@ impl LibraryMutationRoot {
             .insert_chapter_to_history(claims.sub, chapter_id, page, is_complete)
             .await?;
 
-        let chapter = ctx
-            .data::<ChapterService<ChapterRepositoryImpl>>()?
-            .fetch_chapter_by_id(chapter_id)
-            .await?;
-
         if is_complete {
-            let tracker_svc = ctx.data::<TrackerService<TrackerRepositoryImpl>>()?;
-
-            let tracked_manga = tracker_svc
-                .get_tracked_manga_id(claims.sub, chapter.manga_id)
-                .await?;
-
-            for manga in tracked_manga {
-                if let Some(tracker_manga_id) = manga.tracker_manga_id {
-                    // TODO: Only update if chapter > then read
-                    tracker_svc
-                        .update_manga_tracking_status(
-                            claims.sub,
-                            &manga.tracker,
-                            tracker_manga_id,
-                            TrackerStatusUpdate {
-                                progress: Some(chapter.number as i64),
-                                ..Default::default()
-                            },
-                        )
-                        .await?;
-                }
-            }
+            // Not waited for: the chapter is saved, even if a tracker fails.
+            ctx.data::<TrackerService<TrackerRepositoryImpl>>()?
+                .notify_new_progress();
         }
 
         Ok(1)

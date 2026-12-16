@@ -58,7 +58,7 @@ pub fn send_waiting() {
 }
 
 /// Waits for the saves, so that what is loaded next includes them. Not for
-/// long, as completing a chapter also updates its trackers.
+/// long, as a slow save shouldn't hold up the next page.
 pub async fn saved() {
     for _ in 0..50 {
         if SAVES.with_borrow(|saves| saves.running == 0) {

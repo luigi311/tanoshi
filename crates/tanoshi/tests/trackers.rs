@@ -1,4 +1,5 @@
-//! What the server does with the answers of MyAnimeList and AniList.
+//! What the server does with the answers of MyAnimeList and AniList, and how
+//! they get the chapters that were read.
 
 use std::{
     collections::{HashMap, VecDeque},
@@ -17,11 +18,18 @@ use axum::{
 };
 use serde_json::{Value, json};
 use tanoshi::{
-    domain::services::tracker::TrackerService,
+    application::worker,
+    domain::{
+        entities::tracker::TrackerStatusUpdate,
+        services::{history::HistoryService, tracker::TrackerService},
+    },
     infrastructure::{
         auth::Claims,
         database::{Pool, establish_connection},
-        domain::repositories::tracker::TrackerRepositoryImpl,
+        domain::repositories::{
+            chapter::ChapterRepositoryImpl, history::HistoryRepositoryImpl,
+            tracker::TrackerRepositoryImpl,
+        },
     },
     presentation::graphql::schema::{SchemaBuilder, TanoshiSchema},
 };
@@ -35,10 +43,11 @@ struct FakeTracker {
     progress: i64,
     token: String,
     refresh_token: String,
+    is_down: bool,
     /// Answers to give before the real ones.
     refusals: VecDeque<(StatusCode, Value)>,
     requests: Vec<&'static str>,
-    /// How long the next refresh takes.
+    /// How long the next change or refresh takes.
     delay: Duration,
 }
 
@@ -50,6 +59,9 @@ impl FakeTracker {
         self.requests.push(request);
         if let Some(refusal) = self.refusals.pop_front() {
             return Some((refusal.0, Json(refusal.1)).into_response());
+        }
+        if self.is_down {
+            return Some(StatusCode::SERVICE_UNAVAILABLE.into_response());
         }
         if headers["authorization"] != format!("Bearer {}", self.token) {
             let status = StatusCode::UNAUTHORIZED;
@@ -113,6 +125,7 @@ async fn fake_myanimelist(tracker: &Shared) -> String {
         })
     };
     let write = |headers: HeaderMap, Form(form): Form<HashMap<String, String>>| async move {
+        wait(&writes).await;
         let mut tracker = writes.lock().unwrap();
         tracker.refusal("write", &headers).unwrap_or_else(|| {
             tracker.progress = form["num_chapters_read"].parse().unwrap();
@@ -128,8 +141,11 @@ async fn fake_myanimelist(tracker: &Shared) -> String {
 async fn fake_anilist(tracker: &Shared) -> String {
     let requests = tracker.clone();
     let answer = |headers: HeaderMap, Json(body): Json<Value>| async move {
-        let mut tracker = requests.lock().unwrap();
         let is_write = body["query"].as_str().unwrap().contains("SaveEntry");
+        if is_write {
+            wait(&requests).await;
+        }
+        let mut tracker = requests.lock().unwrap();
         let request = if is_write { "write" } else { "read" };
         tracker.refusal(request, &headers).unwrap_or_else(|| {
             if is_write {
@@ -149,6 +165,7 @@ struct Fixture {
     dir: PathBuf,
     pool: Pool,
     trackers: HashMap<&'static str, Shared>,
+    tracker_svc: TrackerService<TrackerRepositoryImpl>,
     schema: TanoshiSchema,
 }
 
@@ -170,6 +187,12 @@ impl Fixture {
             "INSERT INTO user (id, username, password, is_admin) VALUES (1, 'reader', 'x', false);
              INSERT INTO manga (id, source_id, title, path, cover_url, date_added) VALUES
                  (1, 1, 'Manga', '/manga', '', '2026-01-01');
+             INSERT INTO chapter
+                 (id, source_id, manga_id, title, path, number, uploaded, date_added) VALUES
+                 (2, 1, 1, '2', '/2', 2, '2026-01-01 00:00:00', '2026-01-01 00:00:00'),
+                 (9, 1, 1, '9', '/9', 9, '2026-01-01 00:00:00', '2026-01-01 00:00:00'),
+                 (10, 1, 1, '10.5', '/10.5', 10.5, '2026-01-01 00:00:00', '2026-01-01 00:00:00'),
+                 (11, 1, 1, 'Extra', '/extra', 10000, '2026-01-01 00:00:00', '2026-01-01 00:00:00');
              INSERT INTO tracker_manga (user_id, manga_id, tracker, tracker_manga_id) VALUES
                  (1, 1, 'myanimelist', '2'), (1, 1, 'anilist', '2');
              INSERT INTO tracker_credential
@@ -202,11 +225,19 @@ impl Fixture {
         anilist.oauth_client = anilist.oauth_client.set_token_uri(token_url);
 
         let repo = TrackerRepositoryImpl::new(pool.clone(), Some(mal), Some(anilist));
-        let schema = SchemaBuilder::new().data(TrackerService::new(repo)).build();
+        let tracker_svc = TrackerService::new(repo);
+        let schema = SchemaBuilder::new()
+            .data(tracker_svc.clone())
+            .data(HistoryService::new(
+                ChapterRepositoryImpl::new(pool.clone()),
+                HistoryRepositoryImpl::new(pool.clone()),
+            ))
+            .build();
         Self {
             dir,
             pool,
             trackers,
+            tracker_svc,
             schema,
         }
     }
@@ -241,8 +272,51 @@ impl Fixture {
         .await
     }
 
+    /// The server starts them when it starts.
+    fn start_workers(&self) {
+        worker::trackers::start(&self.tracker_svc, Duration::from_millis(50));
+    }
+
+    async fn complete(&self, chapter_id: i64) {
+        self.call(format!(
+            "mutation {{ updatePageReadAt(chapterId: {chapter_id}, page: 1, isComplete: true) }}"
+        ))
+        .await
+        .unwrap();
+    }
+
+    /// Waits until a tracker started on the request with the delay.
+    async fn wait_until_delayed(&self, tracker: &str) {
+        for _ in 0..1000 {
+            if self.tracker(tracker, |tracker| tracker.delay.is_zero()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("{tracker} didn't get the request");
+    }
+
+    /// Returns what is left to send to a tracker.
+    async fn pending(&self, tracker: &str) -> Option<i64> {
+        sqlx::query_scalar("SELECT pending_progress FROM tracker_manga WHERE tracker = ?")
+            .bind(tracker)
+            .fetch_one(self.pool.read())
+            .await
+            .unwrap()
+    }
+
+    async fn wait_until_sent(&self, tracker: &str) {
+        for _ in 0..250 {
+            if self.pending(tracker).await.is_none() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("{tracker} didn't get the progress");
+    }
+
     async fn status(&self) -> Result<Value, String> {
-        let fields = "tracker numChaptersRead startDate finishDate";
+        let fields = "tracker trackerMangaId numChaptersRead startDate finishDate error";
         self.call(format!(
             "{{ mangaTrackerStatus(mangaId: 1) {{ {fields} }} }}"
         ))
@@ -331,7 +405,8 @@ async fn an_old_token_is_refreshed_once() {
         // A tracker that refuses the new token as well gets no third try.
         fixture.refuse(tracker, status, body.clone());
         fixture.refuse(tracker, status, body);
-        fixture.status().await.unwrap_err();
+        let status = &fixture.status().await.unwrap()[0];
+        assert!(status["error"].as_str().unwrap().contains("Sign in"));
         assert_eq!(fixture.requests(tracker), ["read", "refresh", "read"]);
     }
 }
@@ -348,7 +423,7 @@ async fn requests_at_the_same_time_share_a_refresh() {
 
         let (first, second) = tokio::join!(fixture.status(), fixture.status());
         for status in [first, second] {
-            assert!(status.is_ok(), "{tracker}");
+            assert_eq!(status.unwrap()[0]["error"], Value::Null, "{tracker}");
         }
         let mut requests = fixture.requests(tracker);
         requests.retain(|request| *request == "refresh");
@@ -366,8 +441,8 @@ async fn a_refused_refresh_is_not_repeated() {
             .await
             .unwrap();
 
-        let error = fixture.status().await.unwrap_err();
-        assert!(error.contains("unauthorized"), "{error}");
+        let status = &fixture.status().await.unwrap()[0];
+        assert!(status["error"].as_str().unwrap().contains("Sign in"));
         assert_eq!(fixture.requests(tracker), ["read", "refresh"]);
     }
 }
@@ -402,5 +477,215 @@ async fn a_refused_change_is_an_error() {
         assert!(error.contains("refused the request"), "{error}");
         assert_eq!(fixture.tracker(tracker, |tracker| tracker.progress), 3);
         assert_eq!(fixture.requests(tracker), writes(tracker));
+    }
+}
+
+#[tokio::test]
+async fn a_tracker_that_is_down_gets_the_chapter_later() {
+    for (down, healthy) in [("myanimelist", "anilist"), ("anilist", "myanimelist")] {
+        let fixture = Fixture::new().await;
+        fixture.start_workers();
+        fixture.tracker(down, |tracker| tracker.is_down = true);
+
+        // The chapter is saved here.
+        fixture.complete(9).await;
+        let is_complete: bool =
+            sqlx::query_scalar("SELECT is_complete FROM user_history WHERE chapter_id = 9")
+                .fetch_one(fixture.pool.read())
+                .await
+                .unwrap();
+        assert!(is_complete);
+
+        fixture.wait_until_sent(healthy).await;
+        assert_eq!(fixture.tracker(healthy, |tracker| tracker.progress), 9);
+        assert_eq!(fixture.pending(down).await, Some(9));
+
+        fixture.tracker(down, |tracker| tracker.is_down = false);
+        fixture.wait_until_sent(down).await;
+        assert_eq!(fixture.tracker(down, |tracker| tracker.progress), 9);
+    }
+}
+
+#[tokio::test]
+async fn progress_is_sent_after_a_restart() {
+    let fixture = Fixture::new().await;
+    // Nothing sends it, as if the server stopped. An older chapter doesn't
+    // replace it.
+    fixture.complete(9).await;
+    fixture.complete(2).await;
+
+    fixture.start_workers();
+    for tracker in TRACKERS {
+        fixture.wait_until_sent(tracker).await;
+        assert_eq!(fixture.tracker(tracker, |tracker| tracker.progress), 9);
+    }
+}
+
+#[tokio::test]
+async fn reading_never_lowers_the_progress() {
+    let fixture = Fixture::new().await;
+    fixture.start_workers();
+    // The trackers are at chapter 3.
+    for (chapter_id, progress) in [(2, 3), (10, 10), (9, 10), (10, 10)] {
+        fixture.complete(chapter_id).await;
+        for tracker in TRACKERS {
+            fixture.wait_until_sent(tracker).await;
+            assert_eq!(
+                fixture.tracker(tracker, |tracker| tracker.progress),
+                progress
+            );
+        }
+    }
+    let count = |tracker| {
+        let requests = fixture.requests(tracker);
+        requests
+            .iter()
+            .filter(|request| **request == "write")
+            .count()
+    };
+    assert_eq!(TRACKERS.map(count), [1, 1]);
+}
+
+#[tokio::test]
+async fn chapters_without_a_number_are_not_sent() {
+    let fixture = Fixture::new().await;
+    fixture.complete(11).await;
+    for tracker in TRACKERS {
+        assert_eq!(fixture.pending(tracker).await, None);
+    }
+}
+
+#[tokio::test]
+async fn a_correction_replaces_progress_that_was_not_sent() {
+    for tracker in TRACKERS {
+        let fixture = Fixture::new().await;
+        fixture.complete(9).await;
+        fixture.set_progress(tracker, 1).await.unwrap();
+
+        fixture.start_workers();
+        for tracker in TRACKERS {
+            fixture.wait_until_sent(tracker).await;
+        }
+        for other in TRACKERS {
+            let progress = if other == tracker { 1 } else { 9 };
+            assert_eq!(fixture.tracker(other, |tracker| tracker.progress), progress);
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_correction_wins_from_progress_that_is_being_sent() {
+    for tracker in TRACKERS {
+        let fixture = Fixture::new().await;
+        fixture.complete(9).await;
+        let delay = Duration::from_millis(300);
+        fixture.tracker(tracker, |tracker| tracker.delay = delay);
+
+        let correct = async {
+            fixture.wait_until_delayed(tracker).await;
+            fixture.set_progress(tracker, 1).await.unwrap();
+        };
+        tokio::join!(fixture.tracker_svc.send_progress(tracker), correct);
+
+        assert_eq!(fixture.tracker(tracker, |tracker| tracker.progress), 1);
+        assert_eq!(fixture.pending(tracker).await, None);
+    }
+}
+
+#[tokio::test]
+async fn a_chapter_finished_during_a_correction_is_kept() {
+    for tracker in TRACKERS {
+        for earlier in [None, Some(9)] {
+            let fixture = Fixture::new().await;
+            if let Some(chapter) = earlier {
+                fixture.complete(chapter).await;
+            }
+            let delay = Duration::from_millis(300);
+            fixture.tracker(tracker, |tracker| tracker.delay = delay);
+
+            let read = async {
+                fixture.wait_until_delayed(tracker).await;
+                fixture.complete(10).await;
+            };
+            let (corrected, ()) = tokio::join!(fixture.set_progress(tracker, 1), read);
+
+            corrected.unwrap();
+            assert_eq!(fixture.pending(tracker).await, Some(10));
+        }
+    }
+}
+
+#[tokio::test]
+async fn users_do_not_wait_for_each_other() {
+    for tracker in TRACKERS {
+        let fixture = Fixture::new().await;
+        for insert in [
+            "INSERT INTO user (id, username, password, is_admin)
+                 SELECT 2, 'other', password, is_admin FROM user",
+            "INSERT INTO tracker_manga (user_id, manga_id, tracker, tracker_manga_id)
+                 SELECT 2, manga_id, tracker, tracker_manga_id FROM tracker_manga
+                 WHERE tracker = ?",
+            "INSERT INTO tracker_credential
+                 (user_id, tracker, token_type, access_token, refresh_token, expires_in)
+                 SELECT 2, tracker, token_type, access_token, refresh_token, expires_in
+                 FROM tracker_credential WHERE tracker = ?",
+        ] {
+            let mut query = sqlx::query(insert);
+            if insert.contains('?') {
+                query = query.bind(tracker);
+            }
+            query.execute(fixture.pool.write()).await.unwrap();
+        }
+        let svc = &fixture.tracker_svc;
+        let delay = Duration::from_secs(2);
+
+        let change = |user_id| {
+            let update = TrackerStatusUpdate {
+                progress: Some(5),
+                ..Default::default()
+            };
+            svc.update_manga_tracking_status(user_id, tracker, "2".into(), update)
+        };
+        fixture.tracker(tracker, |tracker| tracker.delay = delay);
+        let other = async {
+            fixture.wait_until_delayed(tracker).await;
+            change(2).await
+        };
+        tokio::select! {
+            _ = change(1) => panic!("a change at {tracker} waited for another user"),
+            result = other => result.unwrap(),
+        }
+
+        // Both have an old token.
+        fixture.tracker(tracker, |tracker| {
+            tracker.token = "newer".into();
+            tracker.delay = delay;
+        });
+        let other = async {
+            fixture.wait_until_delayed(tracker).await;
+            svc.fetch_manga_tracking_status(2, 1).await
+        };
+        tokio::select! {
+            _ = svc.fetch_manga_tracking_status(1, 1) => {
+                panic!("a refresh at {tracker} waited for another user")
+            }
+            result = other => assert_eq!(result.unwrap()[0].error, None),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_tracker_that_is_down_does_not_hide_the_other() {
+    let fixture = Fixture::new().await;
+    fixture.tracker("anilist", |tracker| tracker.is_down = true);
+
+    let statuses = fixture.status().await.unwrap();
+    let statuses = statuses.as_array().unwrap();
+    assert_eq!(statuses.len(), TRACKERS.len());
+    for status in statuses {
+        assert_eq!(status["trackerMangaId"], "2");
+        let is_down = status["tracker"] == "anilist";
+        assert_eq!(status["error"].is_string(), is_down);
+        assert_eq!(status["numChaptersRead"].is_null(), is_down);
     }
 }

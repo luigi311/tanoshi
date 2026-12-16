@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use tanoshi_tracker::{Session, TrackerManga, oauth2::PkceCodeVerifier};
 use thiserror::Error;
 
-use crate::domain::entities::tracker::{Token, TrackedManga, TrackerStatusUpdate};
+use crate::domain::entities::tracker::{PendingProgress, Token, TrackedManga, TrackerStatusUpdate};
 
 #[derive(Debug, Error)]
 pub enum TrackerRepositoryError {
@@ -87,6 +87,19 @@ pub trait TrackerRepository: Send + Sync {
         tracker: &str,
         tracker_manga_id: i64,
         update: TrackerStatusUpdate,
+    ) -> Result<(), TrackerRepositoryError>;
+
+    /// Leaves out users who signed out of the tracker.
+    async fn get_pending_progress(
+        &self,
+        tracker: &str,
+    ) -> Result<Vec<PendingProgress>, TrackerRepositoryError>;
+
+    /// Forgets pending progress, if it is still this chapter.
+    async fn clear_pending_progress(
+        &self,
+        tracker: &str,
+        pending: &PendingProgress,
     ) -> Result<(), TrackerRepositoryError>;
 
     async fn update_tracker_manga_id(

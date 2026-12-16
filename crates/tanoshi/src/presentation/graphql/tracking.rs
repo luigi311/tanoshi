@@ -2,7 +2,7 @@ use async_graphql::{Context, InputObject, Object, Result, SimpleObject};
 use chrono::NaiveDateTime;
 
 use super::guard::UserGuard;
-use crate::domain::entities::tracker::TrackerStatusUpdate;
+use crate::domain::entities::tracker::{MangaTracker, TrackerStatusUpdate};
 use crate::domain::services::tracker::TrackerService;
 use crate::infrastructure::auth::Claims;
 use crate::infrastructure::domain::repositories::tracker::TrackerRepositoryImpl;
@@ -23,11 +23,19 @@ pub struct TrackerStatus {
     pub num_chapters_read: Option<i64>,
     pub start_date: Option<NaiveDateTime>,
     pub finish_date: Option<NaiveDateTime>,
+    /// Why the status is missing.
+    pub error: Option<String>,
 }
 
-impl From<tanoshi_tracker::TrackerStatus> for TrackerStatus {
-    fn from(other: tanoshi_tracker::TrackerStatus) -> Self {
+impl From<MangaTracker> for TrackerStatus {
+    fn from(
+        MangaTracker {
+            status: other,
+            error,
+        }: MangaTracker,
+    ) -> Self {
         Self {
+            error,
             tracker: other.tracker,
             tracker_manga_id: other.tracker_manga_id,
             tracker_manga_title: other.tracker_manga_title,

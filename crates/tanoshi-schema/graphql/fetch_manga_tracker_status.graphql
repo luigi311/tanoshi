@@ -8,5 +8,6 @@ query FetchMangaTrackerStatus($mangaId: Int!){
       numChaptersRead
       startDate
       finishDate
+      error
   }
 }

@@ -70,6 +70,7 @@ impl<R: Runtime> Plugin<R> for Server {
       // a finished handle is skipped since its output may already be consumed
       for handle in [update_worker_handle, download_worker_handle]
         .into_iter()
+        .chain(app.tracker_worker_handles)
         .chain(telegram_bot_handle)
       {
         if !handle.is_finished() {

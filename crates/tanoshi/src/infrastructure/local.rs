@@ -22,6 +22,9 @@ pub static SUPPORTED_FILES: phf::Set<&'static str> = phf::phf_set! {
     "cb7"
 };
 
+/// The number of chapters that have none in their name. It puts them last.
+pub const UNNUMBERED: f64 = 10000.0;
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LocalMangaInfo {
     pub title: Option<String>,
@@ -252,7 +255,7 @@ fn map_entry_to_chapter(source_id: i64, path: &Path) -> Option<ChapterInfo> {
     let file_name = path.file_stem()?.to_string_lossy().to_string();
     let number = match number_re.find(&file_name).ok().and_then(|m| m) {
         Some(mat) => mat.as_str().parse().unwrap_or(0_f64),
-        None => 10000_f64,
+        None => UNNUMBERED,
     };
 
     Some(ChapterInfo {

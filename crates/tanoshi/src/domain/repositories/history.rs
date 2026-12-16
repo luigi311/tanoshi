@@ -56,6 +56,8 @@ pub trait HistoryRepository: Send + Sync {
         chapter_ids: &[i64],
     ) -> Result<Vec<HistoryChapter>, HistoryRepositoryError>;
 
+    /// A complete chapter is also kept as pending progress for the trackers of
+    /// its manga.
     async fn insert_history_chapter(
         &self,
         user_id: i64,
