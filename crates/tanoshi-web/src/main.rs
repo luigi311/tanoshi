@@ -13,6 +13,7 @@ mod library_list;
 mod login;
 mod manga;
 mod migration;
+mod progress;
 mod query;
 mod reader;
 mod route;

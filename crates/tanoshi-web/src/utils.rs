@@ -143,9 +143,10 @@ pub fn use_window_listener(event: &'static str, handler: impl FnMut(web_sys::Eve
     use_window_listener_with(event, false, handler)
 }
 
+/// With `capture`, the handler runs before the ones without it.
 pub fn use_window_listener_with(
     event: &'static str,
-    passive: bool,
+    capture: bool,
     handler: impl FnMut(web_sys::Event) + 'static,
 ) {
     let listener = use_hook(move || {
@@ -153,8 +154,8 @@ pub fn use_window_listener_with(
         CopyValue::new(Some(EventListenerGuard::new(
             target,
             event,
+            capture,
             false,
-            passive,
             Box::new(handler),
         )))
     });

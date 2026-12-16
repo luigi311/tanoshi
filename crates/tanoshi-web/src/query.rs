@@ -12,6 +12,7 @@ use wasm_bindgen_futures::JsFuture;
 
 use crate::{
     common::{Cover, DownloadQueue, DownloadQueueUpdate, Input, LibrarySettings},
+    progress,
     utils::{graphql_ws_host, local_storage, parse_date, with_graphql_host},
 };
 
@@ -37,10 +38,17 @@ where
 {
     let request_body = serde_json::to_string(&Q::build_query(var))?;
     let (status, response_body) = post_json(request_body).await?;
+    parse_response::<Q>(status, &response_body)
+}
+
+fn parse_response<Q: GraphQLQuery>(
+    status: u16,
+    body: &str,
+) -> Result<(Q::ResponseData, Vec<graphql_client::Error>), Box<dyn std::error::Error>> {
     // Non-2xx responses can still carry GraphQL errors, so always try to
     // parse the body and only fall back to the HTTP status if that fails.
     let response: graphql_client::Response<Q::ResponseData> =
-        serde_json::from_str(&response_body).map_err(|e| parse_error(status, e))?;
+        serde_json::from_str(body).map_err(|e| parse_error(status, e))?;
 
     match response.data {
         Some(data) => Ok((data, response.errors.unwrap_or_default())),
@@ -128,8 +136,10 @@ pub fn current_token() -> String {
         .unwrap_or_default()
 }
 
+/// With `keepalive`, the browser still sends it if it closes the page.
 fn start_fetch(
     body: &str,
+    keepalive: bool,
 ) -> Result<(js_sys::Promise, AbortOnDrop), Box<dyn Error>> {
     let token = current_token();
 
@@ -150,6 +160,10 @@ fn start_fetch(
     init.set_headers(&headers);
     init.set_body(&JsValue::from_str(body));
     init.set_signal(Some(&abort.0.signal()));
+    if keepalive {
+        // web-sys has no setter for it.
+        js_sys::Reflect::set(&init, &"keepalive".into(), &JsValue::TRUE).map_err(js_error)?;
+    }
 
     let promise = with_graphql_host(|host| {
         crate::utils::window().fetch_with_str_and_init(host, &init)
@@ -183,7 +197,7 @@ fn prefetch_graphql<Q: GraphQLQuery>(var: Q::Variables) {
     let token = current_token();
     // Dispatch `window.fetch` synchronously so the HTTP request is already on
     // the wire while Dioxus initializes its VirtualDom and Router.
-    let Ok((promise, abort)) = start_fetch(&body) else {
+    let Ok((promise, abort)) = start_fetch(&body, false) else {
         return;
     };
     let consumer_abort = abort.0.clone();
@@ -304,7 +318,7 @@ async fn post_json(body: String) -> Result<(u16, String), Box<dyn Error>> {
 }
 
 async fn send_post_json(body: String) -> Result<(u16, String), Box<dyn Error>> {
-    let (promise, abort) = start_fetch(&body)?;
+    let (promise, abort) = start_fetch(&body, false)?;
     finish_fetch(promise, abort).await
 }
 
@@ -357,6 +371,7 @@ pub async fn fetch_source_filters(
 pub async fn fetch_manga_from_favorite(
     category_id: Option<i64>,
 ) -> Result<Vec<Cover>, Box<dyn Error>> {
+    progress::saved().await;
     let var = browse_favorites::Variables { category_id };
     let data = post_graphql::<BrowseFavorites>(var).await?;
 
@@ -383,6 +398,7 @@ pub async fn fetch_manga_by_source_path(
     source_id: i64,
     path: String,
 ) -> Result<fetch_manga_by_source_path::FetchMangaBySourcePathMangaBySourcePath, Box<dyn Error>> {
+    progress::saved().await;
     Ok(
         post_graphql::<FetchMangaBySourcePath>(fetch_manga_by_source_path::Variables {
             source_id: Some(source_id),
@@ -397,6 +413,7 @@ pub async fn fetch_manga_detail(
     id: i64,
     refresh: bool,
 ) -> Result<fetch_manga_detail::FetchMangaDetailManga, Box<dyn Error>> {
+    progress::saved().await;
     Ok(
         post_graphql::<FetchMangaDetail>(fetch_manga_detail::Variables {
             id: Some(id),
@@ -477,17 +494,26 @@ pub async fn delete_category(id: i64) -> Result<(), Box<dyn Error>> {
     send::<DeleteCategory>(delete_category::Variables { id: Some(id) }).await
 }
 
-pub async fn update_page_read_at(
+/// Sends the request right away, and not just once the future is polled: the
+/// browser may be about to close the page.
+pub fn update_page_read_at(
     chapter_id: i64,
     page: i64,
     is_complete: bool,
-) -> Result<(), Box<dyn Error>> {
-    send::<UpdatePageReadAt>(update_page_read_at::Variables {
+) -> impl Future<Output = Result<(), Box<dyn Error>>> {
+    let query = UpdatePageReadAt::build_query(update_page_read_at::Variables {
         chapter_id: Some(chapter_id),
         page: Some(page),
         is_complete: Some(is_complete),
-    })
-    .await
+    });
+    let request = serde_json::to_string(&query)
+        .map_err(Into::into)
+        .and_then(|body| start_fetch(&body, true));
+    async move {
+        let (promise, abort) = request?;
+        let (status, body) = finish_fetch(promise, abort).await?;
+        parse_response::<UpdatePageReadAt>(status, &body).map(drop)
+    }
 }
 
 pub async fn fetch_recent_updates(
@@ -799,6 +825,7 @@ pub async fn subscribe_recent_updates() -> Result<(), Box<dyn Error>> {
 pub async fn fetch_histories(
     cursor: Option<String>,
 ) -> Result<fetch_histories::FetchHistoriesRecentChapters, Box<dyn Error>> {
+    progress::saved().await;
     Ok(post_graphql::<FetchHistories>(fetch_histories::Variables {
         first: Some(20),
         cursor,

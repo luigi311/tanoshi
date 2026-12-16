@@ -5,9 +5,9 @@ use wasm_bindgen::{JsCast, UnwrapThrowExt};
 use crate::{
     account,
     common::{Bottombar, LibrarySettings, ServerStatus, Snackbar, snackbar},
-    query,
+    progress, query,
     route::Route,
-    utils::{local_storage, report, use_window_listener},
+    utils::{document, local_storage, report, use_window_listener},
 };
 
 /// App wide state, provided by [`AppShell`].
@@ -132,6 +132,14 @@ pub fn AppShell() -> Element {
             .is_some_and(|e| e.key().is_none_or(|key| key == "token"))
         {
             app.recheck_session();
+        }
+    });
+
+    // The browser may be about to close the page. Saves can still be waiting
+    // after their reader was left.
+    use_window_listener("visibilitychange", |_| {
+        if document().hidden() {
+            progress::send_waiting();
         }
     });
 
