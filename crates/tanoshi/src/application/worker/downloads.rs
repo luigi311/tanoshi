@@ -47,8 +47,9 @@ pub type DownloadSender = UnboundedSender<Command>;
 type DownloadReceiver = UnboundedReceiver<Command>;
 
 const MAX_RETRIES: usize = 3;
-const RETRY_DELAY_SECS: u64 = 3;
-const QUEUE_RETRY_DELAY: Duration = Duration::from_secs(30);
+// Tests don't wait as long.
+const RETRY_DELAY: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 3_000 });
+const QUEUE_RETRY_DELAY: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 30_000 });
 /// In bytes, the limit on most filesystems.
 const MAX_FILENAME_LEN: usize = 255;
 
@@ -472,7 +473,7 @@ where
                             "failed to download {url} after {MAX_RETRIES} attempts"
                         ));
                     }
-                    sleep(Duration::from_secs(RETRY_DELAY_SECS)).await;
+                    sleep(RETRY_DELAY).await;
                 }
             };
             tokio::pin!(request);
