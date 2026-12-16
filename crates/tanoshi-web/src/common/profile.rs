@@ -7,7 +7,8 @@ use crate::app::AppState;
 use crate::common::snackbar;
 use crate::query;
 use crate::route::Route;
-use crate::utils::{detach, detach_report, local_storage, report};
+use crate::storage;
+use crate::utils::{detach, detach_report, report};
 
 const FORM_STYLE: &str = "display: flex; flex-direction: column; max-width: 1024px; margin-left: auto; margin-right: auto; margin-bottom: 0.5rem; padding: 0.5rem; border-radius: 0.5rem; border: var(--list-group-border);";
 const TITLE_STYLE: &str = "margin-left: 0.25rem; margin-bottom: 0.5rem;";
@@ -65,7 +66,8 @@ pub fn Profile() -> Element {
             div {
                 style: "max-width: 1024px; margin-left: auto; margin-right: auto;",
                 onclick: move |_| {
-                    let _ = local_storage().delete("token");
+                    // The login page tells if this failed.
+                    storage::delete(account::TOKEN_KEY);
                     account::clear_page_data();
                     snackbar::clear();
                     // Signed out, which closes this account's recent updates
@@ -106,7 +108,7 @@ fn ChangePassword() -> Element {
                         match query::change_password(old, new).await {
                             // Unless someone signed out or in meanwhile.
                             Ok(new_token) if query::current_token() == token => {
-                                let _ = local_storage().set("token", &new_token);
+                                account::save_token(&new_token);
                                 app.refresh_server_status();
                             }
                             Ok(_) => {}

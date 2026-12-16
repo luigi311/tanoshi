@@ -145,6 +145,25 @@ class Tab {
 
   open(url) { return call("Page.navigate", { url: origin + url }, this.sessionId); }
 
+  /** Runs `script` before the app on every page opened from now on. */
+  refuse(script) { return call("Page.addScriptToEvaluateOnNewDocument", { source: script }, this.sessionId); }
+
+  /** Follows these links without loading the app again. */
+  async follow(...links) {
+    for (const href of links) {
+      const link = `document.querySelector('a[href="${href}"]')`;
+      await this.until(`!!${link}`);
+      await this.evaluate(`${link}.click()`);
+      await this.until(`location.pathname === '${href}'`);
+    }
+  }
+
+  async back() {
+    const left = await this.evaluate("location.pathname");
+    await this.evaluate("history.back()");
+    await this.until(`location.pathname !== '${left}'`);
+  }
+
   /** Once the app stays on one page. */
   async settledPath() {
     await this.until("!!document.querySelector('.topbar') && location.pathname !== '/'");
@@ -368,4 +387,84 @@ test("a migration reaches the catalogue it opens and no other", async (t) => {
   await first.open("/catalogue/2");
   await first.coverIsFavorite();
   assert.equal(await first.evaluate(migrating), false);
+});
+
+// What the browser refuses: all access, writing (it is full) or deleting.
+const blocked = `for (const name of ["localStorage", "sessionStorage"])
+  Object.defineProperty(window, name, { get() { throw new DOMException("denied", "SecurityError"); } });`;
+const full = `Storage.prototype.setItem = () => { throw new DOMException("full", "QuotaExceededError"); };`;
+const undeletable = `Storage.prototype.removeItem = () => { throw new DOMException("denied", "SecurityError"); };`;
+const text = "document.body.innerText";
+const onlyThisPage = `${text}.includes("can't save your sign-in")`;
+const leftBehind = `${text}.includes("only signed out on this page")`;
+
+test("the app works while the browser blocks its storage", async (t) => {
+  const tab = await (await openBrowser(t))();
+  await tab.refuse(blocked);
+  await tab.signIn("alice");
+  await tab.until(onlyThisPage);
+  assert.equal(await tab.settledPath(), "/libraries");
+  assert.equal(requests.at(-1).userId, 1);
+
+  // Settings hold until the page closes.
+  await tab.follow("/settings", "/settings/appearance");
+  await tab.click("Dark");
+  await tab.until("document.body.classList.contains('dark')");
+  await tab.back();
+  await tab.follow("/settings/user");
+  await tab.back();
+  await tab.follow("/settings/appearance");
+  assert.equal(await tab.evaluate("document.body.classList.contains('dark')"), true);
+
+  await tab.back();
+  await tab.follow("/catalogue");
+  await tab.until("document.querySelectorAll('.source-item').length === 2");
+  await tab.follow("/settings", "/settings/user");
+  await tab.evaluate("document.querySelector('.uninstall-btn').click()");
+  await tab.until("location.pathname === '/login'");
+  await delay(300);
+  assert.equal(requests.at(-1).userId, null);
+  assert.equal(await tab.evaluate(leftBehind), false, "nothing was stored");
+});
+
+test("a sign-in that can't be saved replaces the previous one", async (t) => {
+  const openTab = await openBrowser(t);
+  const [first, second] = [await openTab(), await openTab()];
+  await second.signIn("bob");
+  await first.refuse(full);
+  await first.signIn("alice");
+  await first.until(onlyThisPage);
+  await first.settledPath();
+  assert.equal(requests.at(-1).userId, 1);
+  // Bob's session is gone, instead of returning when the page is reloaded.
+  await second.until("location.pathname === '/login'");
+  assert.equal(await first.evaluate("localStorage.getItem('token')"), null);
+
+  // A later sign-in in another tab counts for this one too.
+  await second.signIn("bob");
+  await delay(300);
+  await first.follow("/catalogue");
+  await first.until("document.querySelectorAll('.source-item').length === 2");
+  assert.equal(requests.at(-1).userId, 2);
+});
+
+test("signing out says when the browser keeps the session", async (t) => {
+  const tab = await (await openBrowser(t))();
+  await tab.refuse(undeletable);
+  await tab.signIn("alice");
+  assert.equal(await tab.evaluate(onlyThisPage), false);
+  await tab.signOut();
+  await tab.until(leftBehind);
+  await delay(300);
+  assert.equal(requests.at(-1).userId, null);
+  await tab.signIn("bob");
+  await tab.settledPath();
+  assert.equal(requests.at(-1).userId, 2);
+
+  // Once deleting works again, so does signing out.
+  const other = await (await openBrowser(t))();
+  await other.signIn("alice");
+  await other.signOut();
+  await delay(300);
+  assert.equal(await other.evaluate(leftBehind), false);
 });

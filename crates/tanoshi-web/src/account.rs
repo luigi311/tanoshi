@@ -4,7 +4,9 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
 
-use crate::{catalogue, catalogue_list, migration, query, utils::local_storage};
+use crate::{catalogue, catalogue_list, common::snackbar, migration, query, storage};
+
+pub const TOKEN_KEY: &str = "token";
 
 /// The signed in user's id, read from the stored token. The server checks the
 /// token; this only tells accounts apart.
@@ -25,9 +27,24 @@ pub fn is_current(user_id: Option<i64>) -> bool {
     user_id.is_some() && user_id == self::user_id()
 }
 
+/// Keeps the session, only on this page if the browser refuses to store it.
+pub fn save_token(token: &str) {
+    let saved = storage::set(TOKEN_KEY, token) || {
+        // An older token must not come back with the next page.
+        storage::delete(TOKEN_KEY);
+        storage::set(TOKEN_KEY, token)
+    };
+    if !saved {
+        snackbar::show(
+            "Your browser can't save your sign-in, so it ends when you close or reload this page"
+                .to_string(),
+        );
+    }
+}
+
 /// Drops what the pages kept for going back to them.
 pub fn clear_page_data() {
-    let _ = local_storage().delete(catalogue::STORAGE_KEY);
+    storage::delete(catalogue::STORAGE_KEY);
     catalogue_list::clear_saved();
     migration::clear();
 }

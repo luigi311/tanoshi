@@ -5,17 +5,17 @@ use dioxus::prelude::*;
 use dioxus::web::WebEventExt;
 use futures::{StreamExt, channel::mpsc, stream::FuturesUnordered};
 use serde::{Deserialize, Serialize};
-use wasm_bindgen::{JsCast, UnwrapThrowExt};
+use wasm_bindgen::JsCast;
 use web_sys::Element as WebElement;
 
 use crate::common::{Cover, Spinner, icons};
 use crate::fast_dom;
 use crate::route::Route;
 use crate::utils::{
-    SessionSaveError, is_tauri, load_session_json, local_storage, monotonic_now_ms, report,
-    save_session_json, session_storage, use_window_listener,
+    SessionSaveError, is_tauri, load_session_json, monotonic_now_ms, report, save_session_json,
+    session_storage, use_window_listener,
 };
-use crate::{account, catalogue, query};
+use crate::{account, catalogue, query, storage};
 
 const STORAGE_KEY: &str = "catalogue_list";
 const MAX_CONCURRENT_SOURCE_SEARCHES: usize = 4;
@@ -143,9 +143,8 @@ fn render_search_strip(el: &WebElement, covers: &[Cover]) {
 #[component]
 pub fn CatalogueList() -> Element {
     use_hook(|| {
-        let storage = local_storage();
-        storage.delete(catalogue::STORAGE_KEY).unwrap_throw();
-        storage.delete(STORAGE_KEY).unwrap_throw();
+        storage::delete(catalogue::STORAGE_KEY);
+        storage::delete(STORAGE_KEY);
     });
     // Plain CopyValue holds all source results; each source row has its own
     // version signal so finishing one source only updates that single row.

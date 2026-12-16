@@ -5,13 +5,12 @@ use dioxus::prelude::*;
 use wasm_bindgen::prelude::*;
 use web_sys::{Document, History, HtmlElement, Storage, Window};
 
-use crate::route::Route;
+use crate::{route::Route, storage};
 
 thread_local! {
     static WINDOW: Window = web_sys::window().unwrap_throw();
     static DOCUMENT: Document = WINDOW.with(|w| w.document().unwrap_throw());
     static BODY: HtmlElement = DOCUMENT.with(|d| d.body().unwrap_throw());
-    static LOCAL_STORAGE: Storage = WINDOW.with(|w| w.local_storage().unwrap_throw().unwrap_throw());
     static HISTORY: History = WINDOW.with(|w| w.history().unwrap_throw());
     static IMAGE_PROXY_HOST: std::cell::RefCell<String> = std::cell::RefCell::new("/image".to_string());
     static GRAPHQL_HOST: std::cell::RefCell<String> = std::cell::RefCell::new("/graphql".to_string());
@@ -177,13 +176,12 @@ pub fn request_animation_frame(f: impl FnOnce() + 'static) {
 
 /// The JSON value saved under `key` in local storage, if it parses.
 pub fn load_json<T: serde::de::DeserializeOwned>(key: &str) -> Option<T> {
-    let value = local_storage().get_item(key).ok().flatten()?;
-    serde_json::from_str(&value).ok()
+    serde_json::from_str(&storage::get(key)?).ok()
 }
 
 pub fn save_json<T: serde::Serialize>(key: &str, value: &T) {
     if let Ok(value) = serde_json::to_string(value) {
-        let _ = local_storage().set_item(key, &value);
+        storage::set(key, &value);
     }
 }
 
@@ -471,10 +469,6 @@ pub fn apply_theme_color(status_bar_color: &str) -> Result<(), JsValue> {
 
 pub fn window() -> Window {
     WINDOW.with(|s| s.clone())
-}
-
-pub fn local_storage() -> Storage {
-    LOCAL_STORAGE.with(|s| s.clone())
 }
 
 /// `None` when the browser denies access to it.

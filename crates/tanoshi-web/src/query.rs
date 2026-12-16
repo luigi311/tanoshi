@@ -11,9 +11,10 @@ use wasm_bindgen::{JsCast, prelude::*};
 use wasm_bindgen_futures::JsFuture;
 
 use crate::{
+    account,
     common::{Cover, DownloadQueue, DownloadQueueUpdate, Input, LibrarySettings},
-    progress,
-    utils::{graphql_ws_host, local_storage, parse_date, with_graphql_host},
+    progress, storage,
+    utils::{graphql_ws_host, parse_date, with_graphql_host},
 };
 
 use tanoshi_schema::*;
@@ -129,11 +130,7 @@ pub fn clear_prefetched() {
 }
 
 pub fn current_token() -> String {
-    local_storage()
-        .get("token")
-        .ok()
-        .flatten()
-        .unwrap_or_default()
+    storage::get(account::TOKEN_KEY).unwrap_or_default()
 }
 
 /// With `keepalive`, the browser still sends it if it closes the page.
@@ -581,10 +578,7 @@ where
     Q: GraphQLQuery,
     Q::ResponseData: 'static,
 {
-    let token = local_storage()
-        .get("token")
-        .map_err(|error| format!("Cannot read sign-in token: {error:?}"))?
-        .unwrap_or_default();
+    let token = current_token();
     #[derive(serde::Serialize)]
     struct InitPayload<'a> {
         token: &'a str,
@@ -1081,12 +1075,7 @@ pub async fn subscribe_download_queue(
 }
 
 fn download_queue_debug_enabled() -> bool {
-    local_storage()
-        .get("downloadQueueDebug")
-        .ok()
-        .flatten()
-        .as_deref()
-        == Some("true")
+    storage::get("downloadQueueDebug").as_deref() == Some("true")
 }
 
 pub async fn move_chapter_in_queue(chapter_id: i64, up: bool) -> Result<(), Box<dyn Error>> {

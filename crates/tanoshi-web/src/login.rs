@@ -1,11 +1,11 @@
 use dioxus::prelude::*;
-use wasm_bindgen::UnwrapThrowExt;
 
+use crate::account;
 use crate::app::AppState;
 use crate::common::snackbar;
 use crate::query;
 use crate::route::Route;
-use crate::utils::local_storage;
+use crate::storage;
 
 pub const CONTENT_STYLE: &str =
     "display: flex; flex-direction: column; max-width: 1024px; margin: auto; padding: 0.5rem;";
@@ -42,7 +42,7 @@ pub fn Login() -> Element {
             }
             match result {
                 Ok(token) => {
-                    local_storage().set("token", &token).unwrap_throw();
+                    account::save_token(&token);
                     app.signed_in();
                     navigator().push(Route::Root {});
                 }
@@ -74,6 +74,11 @@ pub fn Login() -> Element {
                 if activated == Some(false) {
                     div { style: "color: white; background-color: var(--primary-color); border-radius: 0.5rem; padding: 0.5rem; margin: 0.5rem;",
                         "Server is not activated, activate by create an account"
+                    }
+                }
+                if storage::is_left_behind(account::TOKEN_KEY) {
+                    div { style: "color: white; background-color: var(--primary-color); border-radius: 0.5rem; padding: 0.5rem; margin: 0.5rem;",
+                        "You are only signed out on this page, as your browser did not delete the saved sign-in. Clear this site's data in your browser to sign out completely."
                     }
                 }
                 form {
