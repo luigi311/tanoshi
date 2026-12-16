@@ -79,12 +79,19 @@ jobs:
         with:
           key: "${{ matrix.os }}"
 
-      - name: Run cargo test
+      - name: Install Binstall
+        uses: cargo-bins/cargo-binstall@3be4ad2b146f3302f92e5956c54fedbb6ae8cccc # v1.25.3
+
+      - name: Install cargo-nextest
+        # --force: see "Install tauri-cli" below.
+        run: cargo binstall cargo-nextest@0.9 --no-confirm --locked --force
+
+      - name: Run the tests
         env:
           # Fix for macos
           PKG_CONFIG_PATH: /usr/local/opt/icu4c/lib/pkgconfig:/usr/local/opt/libarchive/lib/pkgconfig:/usr/local/opt/zlib/lib/pkgconfig:/usr/local/opt/expat/lib/pkgconfig
         run: |
-          cargo test
+          cargo nextest run
 
   build-cli:
     runs-on: ubuntu-26.04

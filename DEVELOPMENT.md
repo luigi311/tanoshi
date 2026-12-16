@@ -37,6 +37,15 @@ To work outside it you need:
 cargo check -p tanoshi-web --target wasm32-unknown-unknown
 ```
 
+## Server tests
+
+```sh
+cargo nextest run
+```
+
+This needs [cargo-nextest](https://nexte.st): `cargo binstall cargo-nextest`.
+`cargo test` runs the same tests, but one file after another, which takes longer.
+
 ## How the frontend finds the server
 
 `dx serve` only builds and serves the frontend (wasm, HTML, CSS and static
