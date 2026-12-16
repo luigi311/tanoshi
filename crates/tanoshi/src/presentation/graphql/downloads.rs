@@ -1,18 +1,19 @@
 use super::{
     chapter::Chapter,
-    common::Cursor,
     guard::{AdminGuard, UserGuard},
 };
 use crate::{
     application::worker::downloads::pause_file,
-    domain::services::download::DownloadService,
+    domain::{
+        entities::{download::DownloadedChapterCursor, page::Page},
+        services::download::DownloadService,
+    },
     infrastructure::{config::Config, domain::repositories::download::DownloadRepositoryImpl},
 };
 use async_graphql::{
     Context, Error, Object, Result, SimpleObject, Subscription,
     connection::{Connection, Edge, EmptyFields, query},
 };
-use chrono::Utc;
 use futures::{Stream, StreamExt};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 
@@ -134,39 +135,22 @@ impl DownloadRoot {
         before: Option<String>,
         first: Option<i32>,
         last: Option<i32>,
-    ) -> Result<Connection<Cursor, Chapter, EmptyFields, EmptyFields>> {
+    ) -> Result<Connection<DownloadedChapterCursor, Chapter, EmptyFields, EmptyFields>> {
         let download_svc = ctx.data::<DownloadService<DownloadRepositoryImpl>>()?;
         query(
             after,
             before,
             first,
             last,
-            |after: Option<Cursor>, before: Option<Cursor>, first, last| async move {
-                let after_cursor = after.unwrap_or_else(|| Cursor(Utc::now().timestamp(), 1));
-                let before_cursor = before.unwrap_or(Cursor(0, 0));
-
+            |after: Option<DownloadedChapterCursor>, before, first, last| async move {
                 let edges = download_svc
-                    .get_downloaded_chapters(
-                        after_cursor.0,
-                        after_cursor.1,
-                        before_cursor.0,
-                        before_cursor.1,
-                        first,
-                        last,
-                    )
+                    .get_downloaded_chapters(Page::new(after, before, first, last)?)
                     .await?;
 
                 let mut has_previous_page = false;
                 if let Some(e) = edges.first() {
                     has_previous_page = !download_svc
-                        .get_downloaded_chapters(
-                            Utc::now().timestamp(),
-                            1,
-                            e.date_added.and_utc().timestamp(),
-                            e.id,
-                            None,
-                            Some(1),
-                        )
+                        .get_downloaded_chapters(Page::previous_entry(e.cursor()))
                         .await?
                         .is_empty();
                 }
@@ -174,14 +158,7 @@ impl DownloadRoot {
                 let mut has_next_page = false;
                 if let Some(e) = edges.last() {
                     has_next_page = !download_svc
-                        .get_downloaded_chapters(
-                            e.date_added.and_utc().timestamp(),
-                            e.id,
-                            0,
-                            0,
-                            Some(1),
-                            None,
-                        )
+                        .get_downloaded_chapters(Page::next_entry(e.cursor()))
                         .await?
                         .is_empty();
                 }
@@ -189,7 +166,7 @@ impl DownloadRoot {
                 let mut connection = Connection::new(has_previous_page, has_next_page);
                 connection.edges.extend(edges.into_iter().map(|e| {
                     Edge::new(
-                        Cursor(e.uploaded.and_utc().timestamp(), e.id),
+                        e.cursor(),
                         Chapter {
                             id: e.id,
                             source_id: e.source_id,

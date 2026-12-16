@@ -1,10 +1,15 @@
 use async_trait::async_trait;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
-use sqlx::{AssertSqlSafe, Row};
+use sqlx::{AssertSqlSafe, QueryBuilder, Row};
 
 use crate::{
     domain::{
-        entities::download::{DownloadQueue, DownloadQueueEntry, DownloadedChapter},
+        entities::{
+            download::{
+                DownloadQueue, DownloadQueueEntry, DownloadedChapter, DownloadedChapterCursor,
+            },
+            page::Page,
+        },
         repositories::download::{DownloadRepository, DownloadRepositoryError},
     },
     infrastructure::database::Pool,
@@ -34,133 +39,53 @@ impl DownloadRepository for DownloadRepositoryImpl {
         self.updates.mutation().await.complete([]);
     }
 
-    async fn get_first_downloaded_chapters(
-        &self,
-        after_timestamp: i64,
-        after_id: i64,
-        before_timestamp: i64,
-        before_id: i64,
-        first: i32,
-    ) -> Result<Vec<DownloadedChapter>, DownloadRepositoryError> {
-        let chapters = sqlx::query(
-            r#"
-        SELECT * FROM chapter
-        WHERE
-            (date_added, id) < (datetime(?, 'unixepoch'), ?) AND
-            (date_added, id) > (datetime(?, 'unixepoch'), ?) AND
-            downloaded_path IS NOT NULL
-        ORDER BY date_added DESC, id DESC
-        LIMIT ?"#,
-        )
-        .bind(after_timestamp)
-        .bind(after_id)
-        .bind(before_timestamp)
-        .bind(before_id)
-        .bind(first)
-        .fetch_all(self.pool.read())
-        .await?
-        .into_par_iter()
-        .map(|row| DownloadedChapter {
-            id: row.get(0),
-            source_id: row.get(1),
-            manga_id: row.get(2),
-            title: row.get(3),
-            path: row.get(4),
-            number: row.get(5),
-            scanlator: row.get(6),
-            uploaded: row.get(7),
-            date_added: row.get(8),
-            downloaded_path: row.get(9),
-            removed_at: row.get("removed_at"),
-        })
-        .collect();
-
-        Ok(chapters)
-    }
-
-    async fn get_last_downloaded_chapters(
-        &self,
-        after_timestamp: i64,
-        after_id: i64,
-        before_timestamp: i64,
-        before_id: i64,
-        last: i32,
-    ) -> Result<Vec<DownloadedChapter>, DownloadRepositoryError> {
-        let chapters = sqlx::query(
-            r#"
-            SELECT * FROM (
-                SELECT * FROM chapter
-                WHERE
-                    (date_added, id) < (datetime(?, 'unixepoch'), ?) AND
-                    (date_added, id) > (datetime(?, 'unixepoch'), ?) AND
-                    downloaded_path IS NOT NULL
-                ORDER BY date_added ASC, id ASC
-                LIMIT ?) c
-            ORDER BY c.date_added DESC, c.id DESC"#,
-        )
-        .bind(after_timestamp)
-        .bind(after_id)
-        .bind(before_timestamp)
-        .bind(before_id)
-        .bind(last)
-        .fetch_all(self.pool.read())
-        .await?
-        .into_par_iter()
-        .map(|row| DownloadedChapter {
-            id: row.get(0),
-            source_id: row.get(1),
-            manga_id: row.get(2),
-            title: row.get(3),
-            path: row.get(4),
-            number: row.get(5),
-            scanlator: row.get(6),
-            uploaded: row.get(7),
-            date_added: row.get(8),
-            downloaded_path: row.get(9),
-            removed_at: row.get("removed_at"),
-        })
-        .collect();
-
-        Ok(chapters)
-    }
-
     async fn get_downloaded_chapters(
         &self,
-        after_timestamp: i64,
-        after_id: i64,
-        before_timestamp: i64,
-        before_id: i64,
+        page: Page<DownloadedChapterCursor>,
     ) -> Result<Vec<DownloadedChapter>, DownloadRepositoryError> {
-        let chapters = sqlx::query(
-            r#"
-            SELECT * FROM chapter
-            WHERE
-                (date_added, id) < (datetime(?, 'unixepoch'), ?) AND
-                (date_added, id) > (datetime(?, 'unixepoch'), ?) AND
-                downloaded_path IS NOT NULL
-            ORDER BY date_added DESC, id DESC"#,
-        )
-        .bind(after_timestamp)
-        .bind(after_id)
-        .bind(before_timestamp)
-        .bind(before_id)
-        .fetch_all(self.pool.read())
-        .await?
-        .into_par_iter()
-        .map(|row| DownloadedChapter {
-            id: row.get(0),
-            source_id: row.get(1),
-            manga_id: row.get(2),
-            title: row.get(3),
-            path: row.get(4),
-            number: row.get(5),
-            scanlator: row.get(6),
-            uploaded: row.get(7),
-            date_added: row.get(8),
-            downloaded_path: row.get(9),
-            removed_at: row.get("removed_at"),
-        })
-        .collect();
+        let mut query =
+            QueryBuilder::new("SELECT * FROM chapter WHERE downloaded_path IS NOT NULL");
+        for (cursor, comparison) in [(page.after, "<"), (page.before, ">")] {
+            if let Some(cursor) = cursor {
+                query
+                    .push(format!(" AND (date_added, id) {comparison} ("))
+                    .push_bind(cursor.date_added)
+                    .push(", ")
+                    .push_bind(cursor.id)
+                    .push(")");
+            }
+        }
+        query.push(if page.last.is_some() {
+            " ORDER BY date_added ASC, id ASC"
+        } else {
+            " ORDER BY date_added DESC, id DESC"
+        });
+        if let Some(limit) = page.first.or(page.last) {
+            query.push(" LIMIT ").push_bind(limit as i64);
+        }
+
+        let mut chapters: Vec<_> = query
+            .build()
+            .fetch_all(self.pool.read())
+            .await?
+            .into_par_iter()
+            .map(|row| DownloadedChapter {
+                id: row.get(0),
+                source_id: row.get(1),
+                manga_id: row.get(2),
+                title: row.get(3),
+                path: row.get(4),
+                number: row.get(5),
+                scanlator: row.get(6),
+                uploaded: row.get(7),
+                date_added: row.get(8),
+                downloaded_path: row.get(9),
+                removed_at: row.get("removed_at"),
+            })
+            .collect();
+        if page.last.is_some() {
+            chapters.reverse();
+        }
 
         Ok(chapters)
     }

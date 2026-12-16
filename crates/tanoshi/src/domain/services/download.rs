@@ -3,7 +3,12 @@ use std::{io::ErrorKind, path::Path};
 use crate::{
     application::worker::downloads::{Command as DownloadCommand, DownloadSender, pause_file},
     domain::{
-        entities::download::{DownloadQueueEntry, DownloadQueueUpdate, DownloadedChapter},
+        entities::{
+            download::{
+                DownloadQueueEntry, DownloadQueueUpdate, DownloadedChapter, DownloadedChapterCursor,
+            },
+            page::Page,
+        },
         repositories::download::{DownloadRepository, DownloadRepositoryError},
     },
 };
@@ -48,40 +53,9 @@ where
 
     pub async fn get_downloaded_chapters(
         &self,
-        after_timestamp: i64,
-        after_id: i64,
-        before_timestamp: i64,
-        before_id: i64,
-        first: Option<usize>,
-        last: Option<usize>,
+        page: Page<DownloadedChapterCursor>,
     ) -> Result<Vec<DownloadedChapter>, DownloadError> {
-        let chapters = if let Some(first) = first {
-            self.repo
-                .get_first_downloaded_chapters(
-                    after_timestamp,
-                    after_id,
-                    before_timestamp,
-                    before_id,
-                    first as i32,
-                )
-                .await?
-        } else if let Some(last) = last {
-            self.repo
-                .get_last_downloaded_chapters(
-                    after_timestamp,
-                    after_id,
-                    before_timestamp,
-                    before_id,
-                    last as i32,
-                )
-                .await?
-        } else {
-            self.repo
-                .get_downloaded_chapters(after_timestamp, after_id, before_timestamp, before_id)
-                .await?
-        };
-
-        Ok(chapters)
+        Ok(self.repo.get_downloaded_chapters(page).await?)
     }
 
     pub fn get_download_status<P: AsRef<Path>>(&self, download_path: P) -> bool {

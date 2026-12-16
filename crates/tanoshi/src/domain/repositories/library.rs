@@ -6,8 +6,9 @@ use futures::stream::BoxStream;
 use thiserror::Error;
 
 use crate::domain::entities::{
-    library::{Category, LibraryUpdate, MangaMigration},
+    library::{Category, LibraryUpdate, LibraryUpdateCursor, MangaMigration},
     manga::Manga,
+    page::Page,
     user::User,
 };
 
@@ -118,32 +119,10 @@ pub trait LibraryRepository: Clone + Send + Sync {
         to_manga_id: i64,
     ) -> Result<MangaMigration, LibraryRepositoryError>;
 
-    async fn get_first_library_updates(
-        &self,
-        user_id: i64,
-        after_timestamp: i64,
-        after_id: i64,
-        before_timestamp: i64,
-        before_id: i64,
-        first: i32,
-    ) -> Result<Vec<LibraryUpdate>, LibraryRepositoryError>;
-
-    async fn get_last_library_updates(
-        &self,
-        user_id: i64,
-        after_timestamp: i64,
-        after_id: i64,
-        before_timestamp: i64,
-        before_id: i64,
-        last: i32,
-    ) -> Result<Vec<LibraryUpdate>, LibraryRepositoryError>;
-
+    /// Newest first, without chapters that have a later upload date than now.
     async fn get_library_updates(
         &self,
         user_id: i64,
-        after_timestamp: i64,
-        after_id: i64,
-        before_timestamp: i64,
-        before_id: i64,
+        page: Page<LibraryUpdateCursor>,
     ) -> Result<Vec<LibraryUpdate>, LibraryRepositoryError>;
 }

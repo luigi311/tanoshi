@@ -1,14 +1,16 @@
 use async_trait::async_trait;
+use chrono::Utc;
 use futures::{StreamExt, stream::BoxStream};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
-use sqlx::{AssertSqlSafe, Row};
+use sqlx::{AssertSqlSafe, QueryBuilder, Row};
 use std::collections::{HashMap, HashSet};
 
 use crate::{
     domain::{
         entities::{
-            library::{Category, LibraryUpdate, MangaMigration},
+            library::{Category, LibraryUpdate, LibraryUpdateCursor, MangaMigration},
             manga::Manga,
+            page::Page,
             user::User,
         },
         repositories::library::{LibraryRepository, LibraryRepositoryError},
@@ -615,126 +617,12 @@ impl LibraryRepository for LibraryRepositoryImpl {
         })
     }
 
-    async fn get_first_library_updates(
-        &self,
-        user_id: i64,
-        after_timestamp: i64,
-        after_id: i64,
-        before_timestamp: i64,
-        before_id: i64,
-        first: i32,
-    ) -> Result<Vec<LibraryUpdate>, LibraryRepositoryError> {
-        let chapters = sqlx::query(
-            r#"
-        SELECT
-            manga.id,
-            chapter.id,
-            manga.title,
-            manga.cover_url,
-            chapter.title,
-            chapter.uploaded,
-            manga.source_id
-        FROM chapter
-        JOIN manga ON manga.id = chapter.manga_id
-        JOIN user_library ON
-            user_library.manga_id = manga.id
-            AND user_library.user_id = ?
-        WHERE
-            (uploaded, chapter.id) < (datetime(?, 'unixepoch'), ?) AND
-            (uploaded, chapter.id) > (datetime(?, 'unixepoch'), ?) AND
-            (chapter.removed_at IS NULL OR chapter.downloaded_path IS NOT NULL)
-        ORDER BY chapter.uploaded DESC, chapter.number DESC
-        LIMIT ?"#,
-        )
-        .bind(user_id)
-        .bind(after_timestamp)
-        .bind(after_id)
-        .bind(before_timestamp)
-        .bind(before_id)
-        .bind(first)
-        .fetch_all(self.pool.read())
-        .await?
-        .into_par_iter()
-        .map(|row| LibraryUpdate {
-            manga_id: row.get(0),
-            chapter_id: row.get(1),
-            manga_title: row.get(2),
-            cover_url: row.get(3),
-            chapter_title: row.get(4),
-            uploaded: row.get(5),
-            source_id: row.get(6),
-        })
-        .collect();
-
-        Ok(chapters)
-    }
-
-    async fn get_last_library_updates(
-        &self,
-        user_id: i64,
-        after_timestamp: i64,
-        after_id: i64,
-        before_timestamp: i64,
-        before_id: i64,
-        last: i32,
-    ) -> Result<Vec<LibraryUpdate>, LibraryRepositoryError> {
-        let chapters = sqlx::query(
-            r#"
-        SELECT * FROM (
-            SELECT
-                manga.id,
-                chapter.id,
-                manga.title,
-                manga.cover_url,
-                chapter.title,
-                chapter.uploaded,
-                manga.source_id,
-                chapter.number
-            FROM chapter
-            JOIN manga ON manga.id = chapter.manga_id
-            JOIN user_library ON
-                user_library.manga_id = manga.id
-                AND user_library.user_id = ?
-            WHERE
-                (uploaded, chapter.id) < (datetime(?, 'unixepoch'), ?) AND
-                (uploaded, chapter.id) > (datetime(?, 'unixepoch'), ?) AND
-                (chapter.removed_at IS NULL OR chapter.downloaded_path IS NOT NULL)
-            ORDER BY chapter.uploaded ASC, chapter.number DESC
-            LIMIT ?) c
-        ORDER BY c.uploaded DESC, c.number DESC"#,
-        )
-        .bind(user_id)
-        .bind(after_timestamp)
-        .bind(after_id)
-        .bind(before_timestamp)
-        .bind(before_id)
-        .bind(last)
-        .fetch_all(self.pool.read())
-        .await?
-        .into_par_iter()
-        .map(|row| LibraryUpdate {
-            manga_id: row.get(0),
-            chapter_id: row.get(1),
-            manga_title: row.get(2),
-            cover_url: row.get(3),
-            chapter_title: row.get(4),
-            uploaded: row.get(5),
-            source_id: row.get(6),
-        })
-        .collect();
-
-        Ok(chapters)
-    }
-
     async fn get_library_updates(
         &self,
         user_id: i64,
-        after_timestamp: i64,
-        after_id: i64,
-        before_timestamp: i64,
-        before_id: i64,
+        page: Page<LibraryUpdateCursor>,
     ) -> Result<Vec<LibraryUpdate>, LibraryRepositoryError> {
-        let chapters = sqlx::query(
+        let mut query = QueryBuilder::new(
             r#"
         SELECT
             manga.id,
@@ -743,37 +631,65 @@ impl LibraryRepository for LibraryRepositoryImpl {
             manga.cover_url,
             chapter.title,
             chapter.uploaded,
-            manga.source_id
+            manga.source_id,
+            chapter.number
         FROM chapter
         JOIN manga ON manga.id = chapter.manga_id
         JOIN user_library ON
             user_library.manga_id = manga.id
-            AND user_library.user_id = ?
-        WHERE
-            (uploaded, chapter.id) < (datetime(?, 'unixepoch'), ?) AND
-            (uploaded, chapter.id) > (datetime(?, 'unixepoch'), ?) AND
-            (chapter.removed_at IS NULL OR chapter.downloaded_path IS NOT NULL)
-        ORDER BY chapter.uploaded DESC, chapter.number DESC"#,
-        )
-        .bind(user_id)
-        .bind(after_timestamp)
-        .bind(after_id)
-        .bind(before_timestamp)
-        .bind(before_id)
-        .fetch_all(self.pool.read())
-        .await?
-        .into_par_iter()
-        .map(|row| LibraryUpdate {
-            manga_id: row.get(0),
-            chapter_id: row.get(1),
-            manga_title: row.get(2),
-            cover_url: row.get(3),
-            chapter_title: row.get(4),
-            uploaded: row.get(5),
-            source_id: row.get(6),
-        })
-        .collect();
+            AND user_library.user_id = "#,
+        );
+        query
+            .push_bind(user_id)
+            .push(" WHERE (chapter.removed_at IS NULL OR chapter.downloaded_path IS NOT NULL)");
+        if page.after.is_none() {
+            query
+                .push(" AND chapter.uploaded <= ")
+                .push_bind(Utc::now().naive_utc());
+        }
+        for (cursor, comparison) in [(page.after, "<"), (page.before, ">")] {
+            if let Some(cursor) = cursor {
+                query
+                    .push(format!(
+                        " AND (chapter.uploaded, chapter.number, chapter.id) {comparison} ("
+                    ))
+                    .push_bind(cursor.uploaded)
+                    .push(", ")
+                    .push_bind(cursor.number)
+                    .push(", ")
+                    .push_bind(cursor.chapter_id)
+                    .push(")");
+            }
+        }
+        query.push(if page.last.is_some() {
+            " ORDER BY chapter.uploaded ASC, chapter.number ASC, chapter.id ASC"
+        } else {
+            " ORDER BY chapter.uploaded DESC, chapter.number DESC, chapter.id DESC"
+        });
+        if let Some(limit) = page.first.or(page.last) {
+            query.push(" LIMIT ").push_bind(limit as i64);
+        }
 
-        Ok(chapters)
+        let mut updates: Vec<_> = query
+            .build()
+            .fetch_all(self.pool.read())
+            .await?
+            .into_par_iter()
+            .map(|row| LibraryUpdate {
+                manga_id: row.get(0),
+                chapter_id: row.get(1),
+                manga_title: row.get(2),
+                cover_url: row.get(3),
+                chapter_title: row.get(4),
+                uploaded: row.get(5),
+                source_id: row.get(6),
+                number: row.get(7),
+            })
+            .collect();
+        if page.last.is_some() {
+            updates.reverse();
+        }
+
+        Ok(updates)
     }
 }

@@ -68,3 +68,19 @@ pub struct DownloadedChapter {
     pub downloaded_path: Option<String>,
     pub removed_at: Option<NaiveDateTime>,
 }
+
+impl DownloadedChapter {
+    pub fn cursor(&self) -> DownloadedChapterCursor {
+        DownloadedChapterCursor {
+            date_added: self.date_added,
+            id: self.id,
+        }
+    }
+}
+
+/// The position of a downloaded chapter. It has everything they are sorted by.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DownloadedChapterCursor {
+    pub date_added: NaiveDateTime,
+    pub id: i64,
+}

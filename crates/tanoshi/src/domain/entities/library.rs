@@ -24,6 +24,25 @@ pub struct LibraryUpdate {
     pub chapter_title: String,
     pub uploaded: NaiveDateTime,
     pub source_id: i64,
+    pub number: f64,
+}
+
+impl LibraryUpdate {
+    pub fn cursor(&self) -> LibraryUpdateCursor {
+        LibraryUpdateCursor {
+            uploaded: self.uploaded,
+            number: self.number,
+            chapter_id: self.chapter_id,
+        }
+    }
+}
+
+/// The position of an update. It has everything they are sorted by.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LibraryUpdateCursor {
+    pub uploaded: NaiveDateTime,
+    pub number: f64,
+    pub chapter_id: i64,
 }
 
 /// What carried over when a library entry moved to another manga.

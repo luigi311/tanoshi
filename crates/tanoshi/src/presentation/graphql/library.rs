@@ -1,5 +1,4 @@
 use super::{
-    common::Cursor,
     guard::UserGuard,
     manga::Manga,
     recent::{RecentChapter, RecentUpdate},
@@ -11,14 +10,13 @@ use crate::{
     domain::{
         entities::{
             history::{HistoryBounds, HistoryCursor, HistoryPageInfo},
+            library::LibraryUpdateCursor,
+            page::Page,
             tracker::TrackerStatusUpdate,
         },
         services::{
-            chapter::ChapterService,
-            history::HistoryService,
-            library::{LibraryService, RecentUpdatesCursor},
-            manga::MangaService,
-            tracker::TrackerService,
+            chapter::ChapterService, history::HistoryService, library::LibraryService,
+            manga::MangaService, tracker::TrackerService,
         },
     },
     infrastructure::{
@@ -35,7 +33,6 @@ use async_graphql::{
     Error, SimpleObject, Subscription,
     connection::{Connection, Edge, EmptyFields, query},
 };
-use chrono::Utc;
 
 use flume::TrySendError;
 use futures::{Stream, StreamExt};
@@ -87,7 +84,7 @@ impl LibraryRoot {
         before: Option<String>,
         first: Option<i32>,
         last: Option<i32>,
-    ) -> Result<Connection<Cursor, RecentUpdate, EmptyFields, EmptyFields>> {
+    ) -> Result<Connection<LibraryUpdateCursor, RecentUpdate, EmptyFields, EmptyFields>> {
         let claims = ctx
             .data::<Claims>()
             .map_err(|_| "token not exists, please login")?;
@@ -99,38 +96,15 @@ impl LibraryRoot {
             before,
             first,
             last,
-            |after: Option<Cursor>, before: Option<Cursor>, first, last| async move {
-                let after_cursor = after.unwrap_or_else(|| Cursor(Utc::now().timestamp(), 1));
-                let before_cursor = before.unwrap_or(Cursor(0, 0));
-
+            |after: Option<LibraryUpdateCursor>, before, first, last| async move {
                 let edges = library_svc
-                    .get_library_recent_updates(
-                        claims.sub,
-                        RecentUpdatesCursor {
-                            after_timestamp: after_cursor.0,
-                            after_id: after_cursor.1,
-                            before_timestamp: before_cursor.0,
-                            before_id: before_cursor.1,
-                        },
-                        first,
-                        last,
-                    )
+                    .get_library_recent_updates(claims.sub, Page::new(after, before, first, last)?)
                     .await?;
 
                 let mut has_previous_page = false;
                 if let Some(e) = edges.first() {
                     has_previous_page = !library_svc
-                        .get_library_recent_updates(
-                            claims.sub,
-                            RecentUpdatesCursor {
-                                after_timestamp: Utc::now().timestamp(),
-                                after_id: 1,
-                                before_timestamp: e.uploaded.and_utc().timestamp(),
-                                before_id: e.chapter_id,
-                            },
-                            None,
-                            Some(1),
-                        )
+                        .get_library_recent_updates(claims.sub, Page::previous_entry(e.cursor()))
                         .await?
                         .is_empty();
                 }
@@ -138,28 +112,15 @@ impl LibraryRoot {
                 let mut has_next_page = false;
                 if let Some(e) = edges.last() {
                     has_next_page = !library_svc
-                        .get_library_recent_updates(
-                            claims.sub,
-                            RecentUpdatesCursor {
-                                after_timestamp: e.uploaded.and_utc().timestamp(),
-                                after_id: e.chapter_id,
-                                before_timestamp: 0,
-                                before_id: 0,
-                            },
-                            Some(1),
-                            None,
-                        )
+                        .get_library_recent_updates(claims.sub, Page::next_entry(e.cursor()))
                         .await?
                         .is_empty();
                 }
 
                 let mut connection = Connection::new(has_previous_page, has_next_page);
-                connection.edges.extend(edges.into_iter().map(|e| {
-                    Edge::new(
-                        Cursor(e.uploaded.and_utc().timestamp(), e.chapter_id),
-                        e.into(),
-                    )
-                }));
+                connection
+                    .edges
+                    .extend(edges.into_iter().map(|e| Edge::new(e.cursor(), e.into())));
 
                 Ok::<_, Error>(connection)
             },
