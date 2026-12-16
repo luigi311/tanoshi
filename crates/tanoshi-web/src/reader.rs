@@ -45,7 +45,9 @@ enum PageStatus {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ContinuousLoaded {
     Initial,
-    Loaded,
+    /// Opened at the current page, with this scroll position. Images that load
+    /// above it move it, so it is scrolled to again until the user scrolls.
+    Restored(f64),
     Scrolled,
 }
 
@@ -351,18 +353,11 @@ impl ReaderState {
         }
     }
 
-    fn scroll_to_page(self, page: usize) {
+    fn scroll_to_page(mut self, page: usize) {
         if let Some(nodes) = &self.continuous_dom.peek().nodes {
-            fast_dom::reader_scroll_to_prev(nodes, page as u32);
-            return;
+            fast_dom::reader_scroll_to(nodes, page as u32);
         }
-        let top = page
-            .checked_sub(1)
-            .and_then(page_element)
-            .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
-            .map(|el| el.offset_top() as f64)
-            .unwrap_or_default();
-        window().scroll_to_with_x_and_y(0.0, top);
+        self.pages_loaded.set(ContinuousLoaded::Restored(scroll_y()));
     }
 
     fn load_chapter(mut self, chapter_id: i64, nav: Nav) {
@@ -577,8 +572,11 @@ impl ReaderState {
         if last + 2 >= pages_len {
             self.maybe_complete_chapter();
         }
+        // Where the chapter was opened, a later page can be in the middle of the
+        // screen. Staying there doesn't turn the page.
+        let scrolled = *self.pages_loaded.peek() == ContinuousLoaded::Scrolled;
         let is_last_page = pages_len == hint + 1;
-        if !(is_last_page && page_no == 0) && page_no != hint {
+        if scrolled && !(is_last_page && page_no == 0) && page_no != hint {
             self.current_page.set(page_no);
             self.sync_indicator(page_no);
             self.update_page_read(page_no);
@@ -1207,7 +1205,7 @@ fn Continuous() -> Element {
 
     use_window_listener_with("scroll", true, move |_| {
         if !reader.pages.peek().is_empty()
-            && *reader.pages_loaded.peek() == ContinuousLoaded::Initial
+            && *reader.pages_loaded.peek() != ContinuousLoaded::Restored(scroll_y())
         {
             reader.pages_loaded.set(ContinuousLoaded::Scrolled);
         }
@@ -1307,6 +1305,8 @@ fn Continuous() -> Element {
         listeners.set(None);
         end_observer.set(None);
         reader.continuous_dom.set(ContinuousDom::default());
+        // Coming back from the paged mode opens the chapter at its page again.
+        reader.pages_loaded.set(ContinuousLoaded::Initial);
         reader.viewport_update_pending.set(false);
         reader.viewport_update_dirty.set(false);
     });
@@ -1335,13 +1335,8 @@ fn Continuous() -> Element {
                         if let Some(nodes) = &reader.continuous_dom.peek().nodes {
                             fast_dom::reader_op(nodes, 1, idx as u32, "");
                         }
-                        if *reader.pages_loaded.peek() == ContinuousLoaded::Initial {
-                            reader.pages_loaded.set(ContinuousLoaded::Loaded);
-                            let page = *reader.current_page.peek();
-                            if page > 0 {
-                                reader.scroll_to_page(page);
-                                reader.pages_loaded.set(ContinuousLoaded::Scrolled);
-                            }
+                        if *reader.pages_loaded.peek() != ContinuousLoaded::Scrolled {
+                            reader.scroll_to_page(*reader.current_page.peek());
                         }
                         reader.schedule_continuous_page_update(false);
                     },

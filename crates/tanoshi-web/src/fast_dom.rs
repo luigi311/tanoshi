@@ -192,7 +192,7 @@ export function reader_find_visible(ns,vh,hint){
   let last=mid;while(last+1<n&&top(last+1)<=vh)last++;
   return new Uint32Array([first,mid,last]);
 }
-export function reader_scroll_to_prev(ns,pg){window.scrollTo(0,pg>0&&ns[pg-1]?ns[pg-1].offsetTop||0:0)}
+export function reader_scroll_to(ns,pg){window.scrollTo(0,ns[pg]?.offsetTop||0)}
 
 let fdT;
 export function feed_append(ul,packed,mids){
@@ -386,7 +386,7 @@ extern "C" {
         vh: f64,
         hint: u32,
     ) -> js_sys::Uint32Array;
-    pub fn reader_scroll_to_prev(nodes: &js_sys::Array, page: u32);
+    pub fn reader_scroll_to(nodes: &js_sys::Array, page: u32);
 
     pub fn feed_append(ul: &Element, packed: &str, manga_ids: &[f64]);
     pub fn search_set_covers(cont: &Element, packed: &str, count: u32);
