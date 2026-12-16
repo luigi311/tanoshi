@@ -1,14 +1,16 @@
 use std::{
     collections::HashMap,
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 
+use futures::future::join_all;
 use tanoshi_tracker::{Session, TrackerManga, TrackerStatus, oauth2::PkceCodeVerifier};
 use thiserror::Error;
+use tokio::sync::{self, watch};
 
 use crate::domain::{
-    entities::tracker::{TrackedManga, TrackerStatusUpdate},
+    entities::tracker::{MangaTracker, PendingProgress, Token, TrackedManga, TrackerStatusUpdate},
     repositories::tracker::{TrackerRepository, TrackerRepositoryError},
 };
 
@@ -72,12 +74,31 @@ impl SignIns {
     }
 }
 
+fn parse_tracker_manga_id(id: &str) -> Result<i64, TrackerError> {
+    id.parse().map_err(|e| TrackerError::Other(format!("{e}")))
+}
+
+/// What can only be done once at a time for a user at a tracker.
+#[derive(Default)]
+struct Locks {
+    /// A tracker can accept each refresh token only once.
+    refresh: sync::Mutex<()>,
+    /// Progress that is being sent can't replace a correction by the user, or
+    /// go to an account that signs in meanwhile.
+    change: sync::Mutex<()>,
+}
+
+type UserLocks = Mutex<HashMap<(i64, &'static str), Arc<Locks>>>;
+
+#[derive(Clone)]
 pub struct TrackerService<R>
 where
     R: TrackerRepository,
 {
     repo: R,
-    sign_ins: SignIns,
+    sign_ins: Arc<SignIns>,
+    new_progress: watch::Sender<()>,
+    locks: Arc<UserLocks>,
 }
 
 impl<R> TrackerService<R>
@@ -87,8 +108,20 @@ where
     pub fn new(repo: R) -> Self {
         Self {
             repo,
-            sign_ins: SignIns::default(),
+            sign_ins: Arc::default(),
+            new_progress: watch::Sender::default(),
+            locks: Arc::default(),
         }
+    }
+
+    fn locks(&self, user_id: i64, tracker: &str) -> Result<Arc<Locks>, TrackerRepositoryError> {
+        let mut trackers = self.repo.trackers().into_iter();
+        let tracker = trackers
+            .find(|name| *name == tracker)
+            .ok_or(TrackerRepositoryError::NoTracker)?;
+        let mut locks = self.locks.lock().unwrap();
+
+        Ok(locks.entry((user_id, tracker)).or_default().clone())
     }
 
     pub async fn check_tracker_login(
@@ -135,9 +168,14 @@ where
             .exchange_code(tracker, code, sign_in.pkce_code_verifier)
             .await?;
 
+        // This can be another account, with other progress than was just read.
+        let locks = self.locks(user_id, tracker)?;
+        let _lock = locks.change.lock().await;
         self.repo
             .insert_tracker_credential(user_id, tracker, token)
             .await?;
+        // What was read while signed out is sent to whichever account signs in.
+        self.notify_new_progress();
 
         Ok(())
     }
@@ -158,100 +196,188 @@ where
         tracker: &str,
         title: &str,
     ) -> Result<Vec<TrackerManga>, TrackerError> {
-        let mut tracker_token = self.repo.get_user_tracker_token(tracker, user_id).await?;
-
-        for _ in 0..2 {
-            let search_result = self.repo.search_manga(&tracker_token, tracker, title).await;
-            match search_result {
-                Ok(manga) => {
-                    return Ok(manga);
-                }
-                Err(TrackerRepositoryError::Unauthorized) => {
-                    let token = self
-                        .repo
-                        .refresh_token(tracker, &tracker_token.refresh_token)
-                        .await?;
-
-                    self.repo
-                        .insert_tracker_credential(user_id, tracker, token)
-                        .await?;
-
-                    tracker_token = self.repo.get_user_tracker_token(tracker, user_id).await?;
-                }
-                Err(e) => {
-                    warn!("search manga '{}' on {} failed: {e}", title, tracker);
-                    return Err(e.into());
-                }
-            }
-        }
-
-        Err(TrackerError::Other("failed to search manga".to_string()))
+        self.with_token(user_id, tracker, |token| async move {
+            self.repo.search_manga(&token, tracker, title).await
+        })
+        .await
+        .inspect_err(|e| warn!("search manga '{title}' on {tracker} failed: {e}"))
     }
 
+    /// Calls the tracker with the user's token, and once more with a new token
+    /// if it refused the first.
+    async fn with_token<T, F>(
+        &self,
+        user_id: i64,
+        tracker: &str,
+        call: impl Fn(Token) -> F,
+    ) -> Result<T, TrackerError>
+    where
+        F: Future<Output = Result<T, TrackerRepositoryError>>,
+    {
+        let token = self.repo.get_user_tracker_token(tracker, user_id).await?;
+        let refused = token.access_token.clone();
+        match call(token).await {
+            Err(TrackerRepositoryError::Unauthorized) => {}
+            result => return Ok(result?),
+        }
+
+        let locks = self.locks(user_id, tracker)?;
+        let lock = locks.refresh.lock().await;
+        // Another request can have refreshed it already.
+        let mut token = self.repo.get_user_tracker_token(tracker, user_id).await?;
+        if token.access_token == refused {
+            let new = self
+                .repo
+                .refresh_token(tracker, &token.refresh_token)
+                .await?;
+            // Fails if the user signed out meanwhile. A new sign in is kept.
+            token = self.repo.get_user_tracker_token(tracker, user_id).await?;
+            if token.access_token == refused {
+                token = new;
+                self.repo
+                    .insert_tracker_credential(user_id, tracker, token.clone())
+                    .await?;
+            }
+        }
+        drop(lock);
+
+        Ok(call(token).await?)
+    }
+
+    async fn fetch_tracker_status(
+        &self,
+        user_id: i64,
+        tracker: &str,
+        tracker_manga_id: &str,
+    ) -> Result<Option<TrackerStatus>, TrackerError> {
+        let tracker_manga_id = parse_tracker_manga_id(tracker_manga_id)?;
+        let manga = self
+            .with_token(user_id, tracker, |token| async move {
+                self.repo
+                    .fetch_manga_details(&token.access_token, tracker, tracker_manga_id)
+                    .await
+            })
+            .await?;
+
+        Ok(manga.tracker_status)
+    }
+
+    /// One tracker that fails doesn't hide the others.
     pub async fn fetch_manga_tracking_status(
         &self,
         user_id: i64,
         manga_id: i64,
-    ) -> Result<Vec<TrackerStatus>, TrackerError> {
+    ) -> Result<Vec<MangaTracker>, TrackerError> {
         let tracked_manga = self.repo.get_tracked_manga_id(user_id, manga_id).await?;
 
-        let mut data: Vec<TrackerStatus> = vec![];
-        for manga in tracked_manga {
-            let mut tracker_token = self
-                .repo
-                .get_user_tracker_token(&manga.tracker, user_id)
-                .await?;
+        let trackers = tracked_manga.into_iter().map(|manga| async move {
+            let unknown = TrackerStatus {
+                tracker: manga.tracker.clone(),
+                tracker_manga_id: manga.tracker_manga_id.clone(),
+                ..Default::default()
+            };
+            let Some(id) = manga.tracker_manga_id else {
+                return MangaTracker {
+                    status: unknown,
+                    error: None,
+                };
+            };
 
-            let mut status: Option<TrackerStatus> = None;
-            if let Some(tracker_manga_id) = manga
-                .tracker_manga_id
-                .clone()
-                .and_then(|id| id.parse::<i64>().ok())
+            match self
+                .fetch_tracker_status(user_id, &manga.tracker, &id)
+                .await
             {
-                for _ in 0..2 {
-                    let fetch_result = self
-                        .repo
-                        .fetch_manga_details(
-                            &tracker_token.access_token,
-                            &manga.tracker,
-                            tracker_manga_id,
-                        )
-                        .await;
-
-                    match fetch_result {
-                        Ok(res) => status = res.tracker_status,
-                        Err(TrackerRepositoryError::Unauthorized) => {
-                            let token = self
-                                .repo
-                                .refresh_token(&manga.tracker, &tracker_token.refresh_token)
-                                .await?;
-
-                            self.repo
-                                .insert_tracker_credential(user_id, &manga.tracker, token)
-                                .await?;
-
-                            tracker_token = self
-                                .repo
-                                .get_user_tracker_token(&manga.tracker, user_id)
-                                .await?;
+                Ok(status) => MangaTracker {
+                    status: status.unwrap_or(unknown),
+                    error: None,
+                },
+                Err(e) => {
+                    warn!("fetch manga details failed for tracker {}: {e}", manga.tracker);
+                    let error = match e {
+                        TrackerError::RepositoryError(TrackerRepositoryError::Unauthorized) => {
+                            "Sign in to this tracker again. Chapters you read are sent after that."
                         }
-                        Err(e) => {
-                            warn!("fetch manga details failed for tracker {}: {e}", manga.tracker);
-                            return Err(e.into());
-                        }
+                        _ => "This tracker isn't working right now. Chapters you read are sent later.",
+                    };
+                    MangaTracker {
+                        status: unknown,
+                        error: Some(error.to_string()),
                     }
                 }
             }
+        });
 
-            data.push(status.unwrap_or_else(|| TrackerStatus {
-                tracker: manga.tracker,
-                ..Default::default()
-            }));
-        }
-
-        Ok(data)
+        Ok(join_all(trackers).await)
     }
 
+    /// The trackers that the server is set up for.
+    pub fn trackers(&self) -> Vec<&'static str> {
+        self.repo.trackers()
+    }
+
+    /// Wakes the workers that send the progress.
+    pub fn notify_new_progress(&self) {
+        self.new_progress.send_replace(());
+    }
+
+    pub fn new_progress(&self) -> watch::Receiver<()> {
+        self.new_progress.subscribe()
+    }
+
+    /// Sends the chapters read here to a tracker. Returns if it has them all.
+    pub async fn send_progress(&self, tracker: &str) -> bool {
+        let pending = match self.repo.get_pending_progress(tracker).await {
+            Ok(pending) => pending,
+            Err(e) => {
+                warn!("failed to get the progress to send to {tracker}: {e}");
+                return false;
+            }
+        };
+
+        let mut is_sent = true;
+        for progress in pending {
+            let manga = &progress.tracker_manga_id;
+            if let Err(e) = self.send_manga_progress(tracker, &progress).await {
+                warn!("failed to send the progress of manga {manga} to {tracker}: {e}");
+                is_sent = false;
+            }
+        }
+        is_sent
+    }
+
+    /// Never lowers the progress at the tracker, such as when rereading.
+    async fn send_manga_progress(
+        &self,
+        tracker: &str,
+        pending: &PendingProgress,
+    ) -> Result<(), TrackerError> {
+        let (user_id, manga_id) = (pending.user_id, &pending.tracker_manga_id);
+        let locks = self.locks(user_id, tracker)?;
+        let _lock = locks.change.lock().await;
+        let status = self
+            .fetch_tracker_status(user_id, tracker, manga_id)
+            .await?;
+        let sent = status.and_then(|status| status.num_chapters_read);
+        if sent.is_none_or(|sent| sent < pending.progress) {
+            // The user may have corrected it while others were sent.
+            let still_pending = self.repo.get_pending_progress(tracker).await?;
+            if !still_pending.contains(pending) {
+                return Ok(());
+            }
+            let update = TrackerStatusUpdate {
+                progress: Some(pending.progress),
+                ..Default::default()
+            };
+            self.update_tracker_status(user_id, tracker, manga_id, update)
+                .await?;
+        }
+
+        self.repo.clear_pending_progress(tracker, pending).await?;
+        Ok(())
+    }
+
+    /// A change that the user made. It can also lower the progress, and
+    /// replaces progress that wasn't sent yet.
     pub async fn update_manga_tracking_status(
         &self,
         user_id: i64,
@@ -259,49 +385,50 @@ where
         tracker_manga_id: String,
         update: TrackerStatusUpdate,
     ) -> Result<(), TrackerError> {
-        let mut tracker_token = self.repo.get_user_tracker_token(tracker, user_id).await?;
-
-        let tracker_manga_id: i64 = tracker_manga_id
-            .parse()
-            .map_err(|e| TrackerError::Other(format!("{e}")))?;
-
-        for _ in 0..2 {
-            let update_result = self
-                .repo
-                .update_manga_tracking_status(
-                    &tracker_token.access_token,
-                    tracker,
-                    tracker_manga_id,
-                    update.clone(),
-                )
-                .await;
-
-            match update_result {
-                Ok(()) => {
-                    return Ok(());
-                }
-                Err(TrackerRepositoryError::Unauthorized) => {
-                    let token = self
-                        .repo
-                        .refresh_token(tracker, &tracker_token.refresh_token)
-                        .await?;
-
-                    self.repo
-                        .insert_tracker_credential(user_id, tracker, token)
-                        .await?;
-
-                    tracker_token = self.repo.get_user_tracker_token(tracker, user_id).await?;
-                }
-                Err(e) => {
-                    warn!("update tracker status for manga {tracker_manga_id} on {tracker} failed: {e}");
-                    return Err(e.into());
-                }
-            }
+        let locks = self.locks(user_id, tracker)?;
+        let _lock = locks.change.lock().await;
+        // A chapter that is finished during the change is still sent.
+        let mut replaced = vec![];
+        if update.progress.is_some() {
+            replaced = self.repo.get_pending_progress(tracker).await?;
+            replaced.retain(|pending| {
+                pending.user_id == user_id && pending.tracker_manga_id == tracker_manga_id
+            });
+        }
+        self.update_tracker_status(user_id, tracker, &tracker_manga_id, update)
+            .await
+            .inspect_err(|e| {
+                warn!("update tracker status for manga {tracker_manga_id} on {tracker} failed: {e}")
+            })?;
+        for pending in &replaced {
+            self.repo.clear_pending_progress(tracker, pending).await?;
         }
 
-        Err(TrackerError::Other(
-            "failed to update manga tracking".to_string(),
-        ))
+        Ok(())
+    }
+
+    async fn update_tracker_status(
+        &self,
+        user_id: i64,
+        tracker: &str,
+        tracker_manga_id: &str,
+        update: TrackerStatusUpdate,
+    ) -> Result<(), TrackerError> {
+        let tracker_manga_id = parse_tracker_manga_id(tracker_manga_id)?;
+        self.with_token(user_id, tracker, |token| {
+            let update = update.clone();
+            async move {
+                self.repo
+                    .update_manga_tracking_status(
+                        &token.access_token,
+                        tracker,
+                        tracker_manga_id,
+                        update,
+                    )
+                    .await
+            }
+        })
+        .await
     }
 
     pub async fn track_manga(

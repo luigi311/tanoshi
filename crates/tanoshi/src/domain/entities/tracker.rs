@@ -13,6 +13,22 @@ pub struct TrackedManga {
     pub tracker_manga_id: Option<String>,
 }
 
+/// A chapter that a tracker still has to be told about.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingProgress {
+    pub user_id: i64,
+    pub tracker_manga_id: String,
+    pub progress: i64,
+}
+
+/// What a tracker has for a manga.
+#[derive(Debug, Clone)]
+pub struct MangaTracker {
+    pub status: tanoshi_tracker::TrackerStatus,
+    /// Why the status is missing, for the user.
+    pub error: Option<String>,
+}
+
 /// Fields of a tracked manga to update on the remote tracker; `None` fields
 /// are left unchanged.
 #[derive(Debug, Clone, Default)]

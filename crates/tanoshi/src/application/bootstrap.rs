@@ -46,6 +46,8 @@ pub struct App {
     pub server_builder: ServerBuilder,
     pub update_worker_handle: JoinHandle<()>,
     pub download_worker_handle: JoinHandle<()>,
+    /// One for each tracker. The server works without them.
+    pub tracker_worker_handles: Vec<JoinHandle<()>>,
     /// Long-running Telegram bot loop; present when telegram is configured.
     /// Callers must poll or spawn it for Telegram notifications to work.
     pub telegram_bot: Option<BoxFuture<'static, ()>>,
@@ -215,6 +217,8 @@ async fn bootstrap_inner(config: Config) -> Result<App> {
 
     let tracker_repo = TrackerRepositoryImpl::new(pool.clone(), mal_client.clone(), al_client);
     let tracker_svc = TrackerService::new(tracker_repo.clone());
+    let tracker_worker_handles =
+        worker::trackers::start(&tracker_svc, worker::trackers::FIRST_RETRY);
 
     let image_repo = ImageRepositoryImpl::new(extension_manager.clone());
     let image_cache_repo = ImageCacheRepositoryImpl::new(&config.cache_path);
@@ -257,6 +261,7 @@ async fn bootstrap_inner(config: Config) -> Result<App> {
         server_builder,
         update_worker_handle,
         download_worker_handle,
+        tracker_worker_handles,
         telegram_bot,
     })
 }

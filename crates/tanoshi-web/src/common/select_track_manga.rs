@@ -13,6 +13,8 @@ pub struct TrackerStatus {
     pub status: Option<String>,
     pub score: Option<i64>,
     pub num_chapters_read: Option<i64>,
+    /// Why the status is missing.
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -56,6 +58,7 @@ pub fn SelectTrackMangaModal(
                 status: t.status,
                 score: t.score,
                 num_chapters_read: t.num_chapters_read,
+                error: t.error,
             })
             .collect();
         Some(trackers)
@@ -190,7 +193,9 @@ fn TrackerEntry(
                     button { onclick: move |_| on_add.call(name.clone()), "Add" }
                 }
             }
-            if tracker.tracker_manga_id.is_some() {
+            if let Some(error) = &tracker.error {
+                div { style: "padding: 0 0.5rem 0.5rem;", "{error}" }
+            } else if tracker.tracker_manga_id.is_some() {
                 table { style: "width: 100%; padding: 0.25rem; background-color: var(--background-color-100); border: var(--list-group-border); border-radius: 0.375rem;",
                     tr {
                         for _ in 0..6 {

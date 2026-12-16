@@ -5,13 +5,13 @@ use async_trait::async_trait;
 use chrono::{Datelike, NaiveDate, NaiveDateTime, NaiveTime};
 use oauth2::{
     basic::BasicClient, AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
-    PkceCodeVerifier, RedirectUrl, RefreshToken, TokenUrl,
+    PkceCodeVerifier, RedirectUrl, TokenUrl,
 };
 use reqwest::StatusCode;
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::{oauth_http_client, Error, OAuthClient, Tracker, TrackerManga, TrackerStatus};
+use crate::{api_http_client, oauth_http_client, Error, OAuthClient, Tracker, TrackerManga, TrackerStatus};
 
 use super::{Session, Token};
 
@@ -112,7 +112,9 @@ impl From<Media> for TrackerManga {
 }
 
 pub struct AniList {
+    pub api_url: String,
     pub oauth_client: OAuthClient,
+    api_client: reqwest::Client,
     // oauth2's re-exported reqwest, used for token exchanges.
     oauth_http_client: oauth2::reqwest::Client,
 }
@@ -149,14 +151,7 @@ impl Tracker for AniList {
     }
 
     async fn refresh_token(&self, refresh_token: String) -> Result<Token, Error> {
-        let token = self
-            .oauth_client
-            .exchange_refresh_token(&RefreshToken::new(refresh_token))
-            .request_async(&self.oauth_http_client)
-            .await
-            .map_err(|e| anyhow!("{e}"))?;
-        let token_str = serde_json::to_string(&token).map_err(|e| anyhow!("{e}"))?;
-        Ok(serde_json::from_str(&token_str).map_err(|e| anyhow!("{e}"))?)
+        crate::refresh_token(&self.oauth_client, &self.oauth_http_client, refresh_token).await
     }
 
     async fn search_manga(
@@ -277,7 +272,9 @@ impl AniList {
             .set_redirect_uri(redirect_url);
 
         Ok(Self {
+            api_url: "https://graphql.anilist.co/".to_string(),
             oauth_client: client,
+            api_client: api_http_client()?,
             oauth_http_client: oauth_http_client()?,
         })
     }
@@ -430,21 +427,31 @@ impl AniList {
         token: String,
         body: &serde_json::Value,
     ) -> Result<serde_json::Value, Error> {
-        Ok(reqwest::Client::new()
-            .post("https://graphql.anilist.co/")
+        let response = self
+            .api_client
+            .post(&self.api_url)
             .bearer_auth(token)
             .json(body)
             .send()
             .await
-            .map_err(|e| {
-                if e.status() == Some(StatusCode::UNAUTHORIZED) {
-                    Error::Unauthorized
-                } else {
-                    Error::Other(anyhow!("{e}"))
-                }
-            })?
-            .json::<serde_json::Value>()
-            .await
-            .map_err(|e| anyhow!("{e}"))?)
+            .map_err(|e| anyhow!("{e}"))?;
+
+        let status = response.status();
+        let body = response.json::<serde_json::Value>().await;
+        // AniList can also refuse with a 200, and says why in the body.
+        let error = body.as_ref().ok().and_then(|body| body["errors"].get(0));
+        let message = error.map_or("", |error| error["message"].as_str().unwrap_or_default());
+        // It answers 400 to a token that is wrong or too old.
+        if status == StatusCode::UNAUTHORIZED
+            || error.is_some_and(|error| error["status"] == 401)
+            || message == "Invalid token"
+        {
+            return Err(Error::Unauthorized);
+        }
+        if !status.is_success() || error.is_some() {
+            return Err(anyhow!("AniList refused the request: {status} {message}").into());
+        }
+
+        Ok(body.map_err(|e| anyhow!("{e}"))?)
     }
 }

@@ -1,6 +1,6 @@
 use std::{
+    cmp::Ordering,
     collections::HashMap,
-    fs::{DirEntry, ReadDir},
     path::{Component, Path, PathBuf},
     time::UNIX_EPOCH,
 };
@@ -21,6 +21,9 @@ pub static SUPPORTED_FILES: phf::Set<&'static str> = phf::phf_set! {
     "cbr",
     "cb7"
 };
+
+/// The number of chapters that have none in their name. It puts them last.
+pub const UNNUMBERED: f64 = 10000.0;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LocalMangaInfo {
@@ -57,57 +60,97 @@ impl Local {
         Ok(path)
     }
 }
-fn default_cover_url() -> String {
-    "/images/cover-placeholder.jpg".to_string()
+
+/// macOS puts a `._` file beside each file on other disks and in archives. It
+/// has the same extension, but isn't an image or an archive.
+fn is_macos_sidecar(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.as_encoded_bytes().starts_with(b"._"))
 }
 
-fn filter_supported_files_and_folders(entry: Result<DirEntry, std::io::Error>) -> Option<DirEntry> {
-    let entry = entry.ok()?;
-    if entry.path().is_dir()
-        || SUPPORTED_FILES.contains(entry.path().extension()?.to_string_lossy().as_ref())
-    {
-        Some(entry)
-    } else {
-        None
-    }
+pub fn is_image(path: &Path) -> bool {
+    mime_guess::from_path(path)
+        .first()
+        .is_some_and(|mime| mime.type_() == mime::IMAGE)
+        && !is_macos_sidecar(path)
 }
 
-// find first image from an archvie
-fn find_cover_from_archive(path: &Path) -> String {
-    let mut archive = match ArchiveReader::open(path) {
-        Ok(archive) => archive,
-        Err(e) => {
-            error!("error open {}, reason {e}", path.display());
-            return default_cover_url();
+fn is_archive(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| SUPPORTED_FILES.contains(extension.to_ascii_lowercase().as_str()))
+        && !is_macos_sidecar(path)
+}
+
+/// Titles and chapters are folders or archives.
+fn is_folder_or_archive(path: &Path) -> bool {
+    path.is_dir() || is_archive(path)
+}
+
+/// Compares names like a person would: 9 comes before 10, and case only matters
+/// for names that are the same otherwise.
+fn compare_names(a: &str, b: &str) -> Ordering {
+    name_parts(&a.to_lowercase())
+        .cmp(name_parts(&b.to_lowercase()))
+        .then_with(|| a.cmp(b))
+}
+
+/// Splits a name in characters and numbers. A number is a '0' with its length
+/// and digits, so that the longer one is greater whatever its size.
+fn name_parts(name: &str) -> impl Iterator<Item = (char, usize, &str)> {
+    let mut rest = name;
+    std::iter::from_fn(move || {
+        let first = rest.chars().next()?;
+        let text = rest.trim_start_matches(|c: char| c.is_ascii_digit());
+        let digits = &rest[..rest.len() - text.len()];
+        if digits.is_empty() {
+            rest = &rest[first.len_utf8()..];
+            return Some((first, 0, ""));
         }
+        rest = text;
+        let number = digits.trim_start_matches('0');
+        Some(('0', number.len(), number))
+    })
+}
+
+/// Lists a folder in the same order each time.
+fn read_dir_sorted(path: &Path) -> Result<Vec<PathBuf>> {
+    // A part of the folder would look like the rest was removed.
+    let mut entries = path
+        .read_dir()?
+        .map(|entry| Ok(entry?.path()))
+        .collect::<Result<Vec<_>>>()?;
+    entries.sort_by(|a, b| {
+        let [a, b] = [a, b].map(|path| path.file_name().unwrap_or_default().to_string_lossy());
+        compare_names(&a, &b)
+    });
+    Ok(entries)
+}
+
+fn first_page(path: &Path) -> Result<Option<String>> {
+    if path.is_dir() {
+        return Ok(images_in_dir(path)?.next());
+    }
+    let pages = get_pages_from_archive(path)?;
+    Ok(pages.into_iter().min_by(|a, b| compare_names(a, b)))
+}
+
+/// The first page of the first chapter that has one.
+fn find_cover_url(path: &Path) -> Option<String> {
+    let chapters = if path.is_dir() {
+        read_dir_sorted(path).ok()?
+    } else {
+        vec![path.to_path_buf()]
     };
 
-    let mut cover_url = default_cover_url();
-    if let Ok(files) = archive.list_files() {
-        for file in files {
-            let file = PathBuf::from(&file);
-            let res = mime_guess::from_path(&file);
-            debug!("{} {:?}", file.display(), res.first());
-            if res
-                .first()
-                .is_some_and(|m| m.type_() == mime::IMAGE)
-            {
-                cover_url = path.join(file).display().to_string();
-                break;
-            }
-        }
-    }
-
-    cover_url
-}
-
-// find first image from a directory
-fn find_cover_from_dir(path: &Path) -> String {
-    path.read_dir()
-        .ok()
-        .map(sort_dir)
-        .and_then(|dir| dir.into_iter().next())
-        .map_or_else(default_cover_url, |entry| entry.path().display().to_string())
+    chapters
+        .iter()
+        .filter(|path| is_folder_or_archive(path))
+        .find_map(|path| {
+            first_page(path)
+                .inspect_err(|e| error!("error open {}, reason {e}", path.display()))
+                .ok()?
+        })
 }
 
 // find details from an archvie
@@ -120,57 +163,6 @@ fn find_details_from_archive(path: &Path) -> Option<Vec<u8>> {
 // find first image from a directory
 fn find_details_from_dir(path: &Path) -> Option<Vec<u8>> {
     std::fs::read(path.join("details.json")).ok()
-}
-
-fn sort_dir(dir: ReadDir) -> Vec<DirEntry> {
-    sort_read_dir_with_reverse(dir, false)
-}
-
-#[allow(dead_code)]
-fn sort_dir_reverse(dir: ReadDir) -> Vec<DirEntry> {
-    sort_read_dir_with_reverse(dir, true)
-}
-
-fn sort_read_dir_with_reverse(dir: ReadDir, reverse: bool) -> Vec<DirEntry> {
-    let mut dir: Vec<DirEntry> = dir.into_iter().filter_map(Result::ok).collect();
-    dir.sort_by(|a, b| {
-        human_sort::compare(
-            a.path().display().to_string().as_str(),
-            b.path().display().to_string().as_str(),
-        )
-    });
-    if reverse {
-        dir.reverse();
-    }
-    dir
-}
-
-fn find_cover_url(entry: &Path) -> String {
-    if entry.is_file() {
-        return find_cover_from_archive(entry);
-    }
-
-    let Ok(entry_read_dir) = entry.read_dir() else {
-       return default_cover_url();
-    };
-
-    let path = match entry_read_dir
-        .into_iter()
-        .find_map(filter_supported_files_and_folders)
-    {
-        Some(entry) => entry.path(),
-        None => {
-            return default_cover_url();
-        }
-    };
-
-    if path.is_dir() {
-        find_cover_from_dir(&path)
-    } else if path.is_file() {
-        find_cover_from_archive(&path)
-    } else {
-        default_cover_url()
-    }
 }
 
 fn find_details(path: &Path) -> Option<Vec<u8>> {
@@ -187,12 +179,7 @@ fn find_details(path: &Path) -> Option<Vec<u8>> {
 fn split_archive_path(path: &str) -> Option<(&str, &str)> {
     path.match_indices(['/', '\\']).find_map(|(index, _)| {
         let archive = Path::new(&path[..index]);
-        let is_archive = archive
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| SUPPORTED_FILES.contains(extension))
-            && archive.is_file();
-        is_archive.then(|| (&path[..index], &path[index + 1..]))
+        (is_archive(archive) && archive.is_file()).then(|| (&path[..index], &path[index + 1..]))
     })
 }
 
@@ -210,11 +197,7 @@ pub fn get_pages_from_archive(path: &Path) -> Result<Vec<String>, anyhow::Error>
         Ok(files) => {
             let pages = files
                 .into_iter()
-                .filter(|p| {
-                    mime_guess::from_path(p)
-                        .first()
-                        .is_some_and(|m| m.type_() == mime::IMAGE)
-                })
+                .filter(|p| is_image(Path::new(p)))
                 .map(|p| path.join(p).display().to_string())
                 .collect();
             Ok(pages)
@@ -223,13 +206,12 @@ pub fn get_pages_from_archive(path: &Path) -> Result<Vec<String>, anyhow::Error>
     }
 }
 
-fn get_pages_from_dir(path: &Path) -> Result<Vec<String>, anyhow::Error> {
-    let pages = path
-        .read_dir()?
-        .filter_map(Result::ok)
-        .filter_map(|f| (f.path().is_file()).then(|| f.path().display().to_string()))
-        .collect();
-    Ok(pages)
+fn images_in_dir(path: &Path) -> Result<impl Iterator<Item = String>> {
+    let images = read_dir_sorted(path)?
+        .into_iter()
+        .filter(|path| is_image(path) && path.is_file())
+        .map(|path| path.display().to_string());
+    Ok(images)
 }
 
 fn map_entry_to_chapter(source_id: i64, path: &Path) -> Option<ChapterInfo> {
@@ -252,7 +234,7 @@ fn map_entry_to_chapter(source_id: i64, path: &Path) -> Option<ChapterInfo> {
     let file_name = path.file_stem()?.to_string_lossy().to_string();
     let number = match number_re.find(&file_name).ok().and_then(|m| m) {
         Some(mat) => mat.as_str().parse().unwrap_or(0_f64),
-        None => 10000_f64,
+        None => UNNUMBERED,
     };
 
     Some(ChapterInfo {
@@ -310,39 +292,23 @@ impl Extension for Local {
         _filters: Option<Vec<Input>>,
     ) -> Result<Vec<MangaInfo>> {
         let id = self.id;
-        let path = self.path.clone();
         let offset = (page - 1) * 20;
+        let keyword = query.map(|keyword| keyword.to_lowercase());
 
-        let read_dir = match std::fs::read_dir(&path) {
-            Ok(read_dir) => read_dir,
-            Err(e) => {
-                return Err(anyhow!("{e}"));
-            }
-        };
-
-        let mut data: Box<dyn Iterator<Item = _>> = Box::new(
-            read_dir
-                .into_iter()
-                .filter_map(filter_supported_files_and_folders),
-        );
-
-        if let Some(keyword) = query {
-            data = Box::new(data.filter(move |entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .to_lowercase()
-                    .contains(&keyword)
-            }));
-        }
-
-        let manga = data
+        let manga = read_dir_sorted(&self.path)?
+            .into_iter()
+            .filter(|path| is_folder_or_archive(path))
+            .filter(|path| {
+                let title = path.file_stem().unwrap_or_default().to_string_lossy();
+                keyword
+                    .as_ref()
+                    .is_none_or(|keyword| title.to_lowercase().contains(keyword))
+            })
             .skip(offset as _)
             .take(20)
-            .map(|entry| MangaInfo {
+            .map(|path| MangaInfo {
                 source_id: id,
-                title: entry
-                    .path()
+                title: path
                     .file_stem()
                     .map(|s| s.to_string_lossy().to_string())
                     .unwrap_or_default(),
@@ -350,8 +316,8 @@ impl Extension for Local {
                 genre: vec![],
                 status: None,
                 description: None,
-                path: entry.path().to_string_lossy().to_string(),
-                cover_url: find_cover_url(&entry.path()),
+                path: path.to_string_lossy().to_string(),
+                cover_url: find_cover_url(&path).unwrap_or_default(),
             })
             .collect::<Vec<_>>();
 
@@ -366,7 +332,7 @@ impl Extension for Local {
             .file_stem()
             .map_or(String::new(), |s| s.to_string_lossy().to_string());
 
-        let cover_url = find_cover_url(&path);
+        let cover_url = find_cover_url(&path).unwrap_or_default();
 
         let mut manga = MangaInfo {
             source_id: id,
@@ -411,17 +377,10 @@ impl Extension for Local {
             return Ok(vec![data]);
         }
 
-        let read_dir = match std::fs::read_dir(&path) {
-            Ok(read_dir) => read_dir,
-            Err(e) => {
-                return Err(anyhow!("{e}"));
-            }
-        };
-
-        let mut data: Vec<ChapterInfo> = read_dir
+        let mut data: Vec<ChapterInfo> = read_dir_sorted(&path)?
             .into_iter()
-            .filter_map(filter_supported_files_and_folders)
-            .filter_map(|entry| map_entry_to_chapter(source_id, &entry.path()))
+            .filter(|path| is_folder_or_archive(path))
+            .filter_map(|entry| map_entry_to_chapter(source_id, &entry))
             .collect();
 
         data.sort_by(|a, b| a.number.total_cmp(&b.number));
@@ -432,21 +391,13 @@ impl Extension for Local {
 
     fn get_pages(&self, filename: String) -> Result<Vec<String>> {
         let path = self.resolve(filename)?;
-        let mut pages = if path.is_dir() {
-            match get_pages_from_dir(&path) {
-                Ok(pages) => pages,
-                Err(e) => return Err(anyhow!("{e}")),
-            }
-        } else if path.is_file() {
-            match get_pages_from_archive(&path) {
-                Ok(pages) => pages,
-                Err(e) => return Err(anyhow!("{e}")),
-            }
-        } else {
-            return Err(anyhow!("filename neither file or dir"));
-        };
+        if path.is_dir() {
+            return Ok(images_in_dir(&path)?.collect());
+        }
+        ensure!(path.is_file(), "filename neither file or dir");
 
-        pages.sort_by(|a, b| human_sort::compare(a, b));
+        let mut pages = get_pages_from_archive(&path)?;
+        pages.sort_by(|a, b| compare_names(a, b));
 
         Ok(pages)
     }
@@ -543,6 +494,98 @@ mod test {
             let manga = local.get_manga_detail(title.display().to_string()).unwrap();
             assert!(read(Path::new(&manga.cover_url)).is_err(), "{cover}");
         }
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn names_are_compared_like_a_person_would() {
+        let names = [
+            "1.jpg",
+            "2.jpg",
+            "010.jpg",
+            "10.jpg",
+            "12.jpg",
+            "100.jpg",
+            "20240101120000.jpg",
+            "99999999999999999999999.jpg",
+            "a.jpg",
+            "B.jpg",
+            "b.jpg",
+            "b2.jpg",
+            "b10.jpg",
+            "é.jpg",
+        ];
+        for (i, a) in names.iter().enumerate() {
+            for (j, b) in names.iter().enumerate() {
+                assert_eq!(compare_names(a, b), i.cmp(&j), "{a} {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn pages_are_images_in_order() {
+        let dir = std::env::temp_dir().join(format!("tanoshi-local-{:016x}", rand::random::<u64>()));
+        let chapter = dir.join("Title").join("1");
+        std::fs::create_dir_all(chapter.join("folder.jpg")).unwrap();
+        for file in [".DS_Store", "._1.png", "0.txt", "ComicInfo.xml", "notes.txt"] {
+            std::fs::write(chapter.join(file), "").unwrap();
+        }
+        let pages: Vec<_> = (1..=300).map(|page| format!("{page}.PNG")).collect();
+        for page in &pages {
+            std::fs::write(chapter.join(page), "").unwrap();
+        }
+        // The same in an archive, in the order of the folder.
+        let mut archive = zip::ZipWriter::new(std::fs::File::create(dir.join("Book.CBZ")).unwrap());
+        for file in chapter.read_dir().unwrap() {
+            let name = file.unwrap().file_name().into_string().unwrap();
+            let options = zip::write::SimpleFileOptions::default();
+            if name != "folder.jpg" {
+                archive.start_file(name, options).unwrap();
+            }
+        }
+        archive.finish().unwrap();
+
+        let local = Local::new(1, "Local".to_string(), &dir);
+        for (title, chapter) in [("Title", chapter), ("Book.CBZ", dir.join("Book.CBZ"))] {
+            let want: Vec<_> = pages
+                .iter()
+                .map(|page| chapter.join(page).display().to_string())
+                .collect();
+            let path = |path: &Path| path.display().to_string();
+            assert_eq!(local.get_pages(path(&chapter)).unwrap(), want);
+            assert!(local.get_image_bytes(want[0].clone()).is_ok());
+            let manga = local.get_manga_detail(path(&dir.join(title))).unwrap();
+            assert_eq!(manga.cover_url, want[0]);
+        }
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn titles_are_listed_in_order() {
+        let dir = std::env::temp_dir().join(format!("tanoshi-local-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for file in ["notes.txt", "._Title 1.CBZ"] {
+            std::fs::write(dir.join(file), "").unwrap();
+        }
+        let titles: Vec<_> = (1..=45).map(|number| format!("Title {number}")).collect();
+        for (index, title) in titles.iter().enumerate() {
+            match index % 3 {
+                0 => std::fs::create_dir(dir.join(title)).unwrap(),
+                1 => std::fs::write(dir.join(format!("{title}.CBZ")), "").unwrap(),
+                _ => std::fs::write(dir.join(format!("{title}.cbz")), "").unwrap(),
+            }
+        }
+
+        let local = Local::new(1, "Local".to_string(), &dir);
+        let search = |page, query: Option<&str>| -> Vec<_> {
+            let manga = local.search_manga(page, query.map(str::to_string), None);
+            manga.unwrap().into_iter().map(|manga| manga.title).collect()
+        };
+        assert_eq!([1, 2, 3, 4].map(|page| search(page, None)).concat(), titles);
+        assert_eq!(search(1, Some("tITLE 4")), [&titles[3..4], &titles[39..]].concat());
+        assert!(search(1, Some("cbz")).is_empty());
 
         std::fs::remove_dir_all(dir).unwrap();
     }

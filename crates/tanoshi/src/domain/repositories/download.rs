@@ -2,7 +2,10 @@ use async_trait::async_trait;
 
 use thiserror::Error;
 
-use crate::domain::entities::download::{DownloadQueue, DownloadQueueEntry, DownloadedChapter};
+use crate::domain::entities::{
+    download::{DownloadQueue, DownloadQueueEntry, DownloadedChapter, DownloadedChapterCursor},
+    page::Page,
+};
 
 #[derive(Debug, Error)]
 pub enum DownloadRepositoryError {
@@ -14,30 +17,10 @@ pub enum DownloadRepositoryError {
 pub trait DownloadRepository: Send + Sync {
     async fn notify_download_status_changed(&self) {}
 
-    async fn get_first_downloaded_chapters(
-        &self,
-        after_timestamp: i64,
-        after_id: i64,
-        before_timestamp: i64,
-        before_id: i64,
-        first: i32,
-    ) -> Result<Vec<DownloadedChapter>, DownloadRepositoryError>;
-
-    async fn get_last_downloaded_chapters(
-        &self,
-        after_timestamp: i64,
-        after_id: i64,
-        before_timestamp: i64,
-        before_id: i64,
-        last: i32,
-    ) -> Result<Vec<DownloadedChapter>, DownloadRepositoryError>;
-
+    /// Newest first.
     async fn get_downloaded_chapters(
         &self,
-        after_timestamp: i64,
-        after_id: i64,
-        before_timestamp: i64,
-        before_id: i64,
+        page: Page<DownloadedChapterCursor>,
     ) -> Result<Vec<DownloadedChapter>, DownloadRepositoryError>;
 
     async fn get_chapter_downloaded_path(

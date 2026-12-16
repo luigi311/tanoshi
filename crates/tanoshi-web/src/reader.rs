@@ -5,7 +5,7 @@
 
 use std::rc::Rc;
 
-use dioxus::core::{Runtime, RuntimeGuard, ScopeId, Task, current_scope_id, spawn_forever};
+use dioxus::core::{Runtime, RuntimeGuard, ScopeId, Task, current_scope_id};
 use dioxus::prelude::*;
 use dioxus::web::WebEventExt;
 use gloo_timers::future::TimeoutFuture;
@@ -17,10 +17,10 @@ use web_sys::{
 
 use crate::common::{
     Background, Direction, DisplayMode, Fit, ReaderMode, ReaderSettings, ReaderSettingsSheet,
-    Spinner, icons, snackbar,
+    Spinner, icons,
 };
-use crate::fast_dom;
-use crate::query;
+use crate::progress::{self, Progress};
+use crate::{account, fast_dom, query};
 use crate::utils::{
     EventListenerGuard, SetNeq, body, document, format_number_title, go_back, is_pending,
     monotonic_now_ms, proxied_image_url, replace_url, report, request_animation_frame,
@@ -45,7 +45,9 @@ enum PageStatus {
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum ContinuousLoaded {
     Initial,
-    Loaded,
+    /// Opened at the current page, with this scroll position. Images that load
+    /// above it move it, so it is scrolled to again until the user scrolls.
+    Restored(f64),
     Scrolled,
 }
 
@@ -72,6 +74,14 @@ struct DoublePageLayout {
     show_second: bool,
     prev_page: Option<usize>,
     next_page: Option<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct PageTurn {
+    user_id: Option<i64>,
+    chapter_id: i64,
+    page: usize,
+    is_complete: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -153,7 +163,8 @@ struct ReaderState {
     is_zooming: CopyValue<bool>,
     completion_sent: CopyValue<bool>,
     progress_task: CopyValue<Option<Task>>,
-    pending_progress: CopyValue<Option<(i64, usize, bool, f64)>>,
+    /// The last page turn, and when to save it unless another one follows.
+    pending_progress: CopyValue<Option<(PageTurn, f64)>>,
     opened: CopyValue<bool>,
     already_read: CopyValue<bool>,
     page_turned: CopyValue<bool>,
@@ -172,6 +183,16 @@ fn scroll_y() -> f64 {
 
 fn page_element(index: usize) -> Option<WebElement> {
     document().get_element_by_id(&index.to_string())
+}
+
+/// Only ever in continuous mode.
+fn chapter_end_in_view() -> bool {
+    document()
+        .get_element_by_id("chapter-end-sentinel")
+        .is_some_and(|sentinel| {
+            let rect = sentinel.get_bounding_client_rect();
+            rect.top() < viewport_h() && rect.bottom() > 0.0
+        })
 }
 
 fn continuous_style_parts(
@@ -351,22 +372,52 @@ impl ReaderState {
         }
     }
 
-    fn scroll_to_page(self, page: usize) {
-        if let Some(nodes) = &self.continuous_dom.peek().nodes {
-            fast_dom::reader_scroll_to_prev(nodes, page as u32);
-            return;
+    /// Saves the last page turn without waiting for another one.
+    fn flush_progress(mut self) {
+        let turn = self.pending_progress.take();
+        self.cancel_progress();
+        if let Some((turn, _)) = turn {
+            self.save_progress(turn);
         }
-        let top = page
-            .checked_sub(1)
-            .and_then(page_element)
-            .and_then(|el| el.dyn_into::<web_sys::HtmlElement>().ok())
-            .map(|el| el.offset_top() as f64)
-            .unwrap_or_default();
-        window().scroll_to_with_x_and_y(0.0, top);
+    }
+
+    fn leave_chapter(self) {
+        if *self.page_turned.peek() {
+            self.flush_progress();
+        } else {
+            // It was only opened for a moment.
+            self.cancel_progress();
+        }
+    }
+
+    fn save_progress(mut self, turn: PageTurn) {
+        let chapter_id = turn.chapter_id;
+        if turn.is_complete {
+            self.completion_sent.set(true);
+        }
+        progress::save(Progress {
+            user_id: turn.user_id,
+            chapter_id,
+            page: turn.page,
+            on_completion_error: turn.is_complete.then(|| {
+                Box::new(move || {
+                    if self.chapter_id.try_peek().is_ok_and(|id| *id == chapter_id) {
+                        self.completion_sent.set(false);
+                    }
+                }) as Box<dyn FnOnce()>
+            }),
+        });
+    }
+
+    fn scroll_to_page(mut self, page: usize) {
+        if let Some(nodes) = &self.continuous_dom.peek().nodes {
+            fast_dom::reader_scroll_to(nodes, page as u32);
+        }
+        self.pages_loaded.set(ContinuousLoaded::Restored(scroll_y()));
     }
 
     fn load_chapter(mut self, chapter_id: i64, nav: Nav) {
-        self.cancel_progress();
+        self.leave_chapter();
         self.completion_sent.set(false);
         self.chapter_id.set_neq(chapter_id);
         self.pages.write().clear();
@@ -450,37 +501,43 @@ impl ReaderState {
         } else {
             page
         };
-        let is_complete = paged && !opened && !*self.already_read.peek() && page + 1 == pages_len;
+        let completion_sent = *self.completion_sent.peek();
+        let is_complete = paged
+            && !opened
+            && !completion_sent
+            && !*self.already_read.peek()
+            && page + 1 == pages_len;
         let chapter_id = *self.chapter_id.peek();
         replace_url(&format!("/chapter/{chapter_id}#{}", page + 1));
-        if *self.completion_sent.peek() {
+        // The end was saved as the last page, even if another one fills more of
+        // the screen.
+        if completion_sent && chapter_end_in_view() {
             return;
         }
+        let turn = PageTurn {
+            user_id: account::user_id(),
+            chapter_id,
+            page,
+            is_complete,
+        };
         let deadline = monotonic_now_ms() + 500.0;
-        self.pending_progress
-            .set(Some((chapter_id, page, is_complete, deadline)));
+        self.pending_progress.set(Some((turn, deadline)));
         if self.progress_task.peek().is_some() {
             return;
         }
         let task = self.spawn(async move {
             loop {
-                let Some((cid, pg, complete, target_ms)) = *self.pending_progress.peek() else {
+                let Some((turn, deadline)) = *self.pending_progress.peek() else {
                     break;
                 };
-                let wait = target_ms - monotonic_now_ms();
+                let wait = deadline - monotonic_now_ms();
                 if wait > 1.0 {
                     TimeoutFuture::new(wait.ceil() as u32).await;
                     continue;
                 }
                 self.pending_progress.set(None);
                 self.progress_task.set(None);
-                if complete {
-                    self.complete_chapter();
-                    return;
-                }
-                spawn_forever(async move {
-                    report(query::update_page_read_at(cid, pg as i64, false).await, "");
-                });
+                self.save_progress(turn);
                 return;
             }
             self.progress_task.set(None);
@@ -506,18 +563,12 @@ impl ReaderState {
         if !last_loaded || !self.is_continuous() {
             return;
         }
-        let sentinel_in_view = document()
-            .get_element_by_id("chapter-end-sentinel")
-            .is_some_and(|sentinel| {
-                let rect = sentinel.get_bounding_client_rect();
-                rect.top() < viewport_h() && rect.bottom() > 0.0
-            });
-        if sentinel_in_view {
+        if chapter_end_in_view() {
             self.complete_chapter();
         }
     }
 
-    fn complete_chapter(mut self) {
+    fn complete_chapter(self) {
         let Some(page) = self.pages.peek().len().checked_sub(1) else {
             return;
         };
@@ -525,16 +576,13 @@ impl ReaderState {
             return;
         }
         let chapter_id = *self.chapter_id.peek();
-        self.completion_sent.set(true);
         self.cancel_progress();
         replace_url(&format!("/chapter/{chapter_id}#{}", page + 1));
-        spawn_forever(async move {
-            if let Err(err) = query::update_page_read_at(chapter_id, page as i64, true).await {
-                if self.chapter_id.try_peek().is_ok_and(|id| *id == chapter_id) {
-                    self.completion_sent.set(false);
-                }
-                snackbar::show(format!("{err}"));
-            }
+        self.save_progress(PageTurn {
+            user_id: account::user_id(),
+            chapter_id,
+            page,
+            is_complete: true,
         });
     }
 
@@ -577,8 +625,11 @@ impl ReaderState {
         if last + 2 >= pages_len {
             self.maybe_complete_chapter();
         }
+        // Where the chapter was opened, a later page can be in the middle of the
+        // screen. Staying there doesn't turn the page.
+        let scrolled = *self.pages_loaded.peek() == ContinuousLoaded::Scrolled;
         let is_last_page = pages_len == hint + 1;
-        if !(is_last_page && page_no == 0) && page_no != hint {
+        if scrolled && !(is_last_page && page_no == 0) && page_no != hint {
             self.current_page.set(page_no);
             self.sync_indicator(page_no);
             self.update_page_read(page_no);
@@ -875,8 +926,14 @@ fn ReaderPage(chapter_id: i64, page: usize) -> Element {
         };
         let _ = body().style().set_property("background-color", color);
     });
+    // This has to run before `AppShell` sends what is waiting.
+    use_window_listener_with("visibilitychange", true, move |_| {
+        if document().hidden() {
+            reader.flush_progress();
+        }
+    });
     use_drop(move || {
-        reader.cancel_progress();
+        reader.leave_chapter();
         let _ = body()
             .style()
             .set_property("background-color", "var(--background-color)");
@@ -1205,9 +1262,9 @@ fn Continuous() -> Element {
     let mut sentinel = use_signal(|| None::<WebElement>);
     let mut listeners = use_hook(|| CopyValue::new(None::<PageListListeners>));
 
-    use_window_listener_with("scroll", true, move |_| {
+    use_window_listener("scroll", move |_| {
         if !reader.pages.peek().is_empty()
-            && *reader.pages_loaded.peek() == ContinuousLoaded::Initial
+            && *reader.pages_loaded.peek() != ContinuousLoaded::Restored(scroll_y())
         {
             reader.pages_loaded.set(ContinuousLoaded::Scrolled);
         }
@@ -1307,6 +1364,8 @@ fn Continuous() -> Element {
         listeners.set(None);
         end_observer.set(None);
         reader.continuous_dom.set(ContinuousDom::default());
+        // Coming back from the paged mode opens the chapter at its page again.
+        reader.pages_loaded.set(ContinuousLoaded::Initial);
         reader.viewport_update_pending.set(false);
         reader.viewport_update_dirty.set(false);
     });
@@ -1335,13 +1394,8 @@ fn Continuous() -> Element {
                         if let Some(nodes) = &reader.continuous_dom.peek().nodes {
                             fast_dom::reader_op(nodes, 1, idx as u32, "");
                         }
-                        if *reader.pages_loaded.peek() == ContinuousLoaded::Initial {
-                            reader.pages_loaded.set(ContinuousLoaded::Loaded);
-                            let page = *reader.current_page.peek();
-                            if page > 0 {
-                                reader.scroll_to_page(page);
-                                reader.pages_loaded.set(ContinuousLoaded::Scrolled);
-                            }
+                        if *reader.pages_loaded.peek() != ContinuousLoaded::Scrolled {
+                            reader.scroll_to_page(*reader.current_page.peek());
                         }
                         reader.schedule_continuous_page_update(false);
                     },

@@ -5,7 +5,7 @@ use chrono::{NaiveDateTime, Utc};
 use super::ChapterRepositoryImpl;
 use crate::{
     domain::{
-        entities::chapter::Chapter,
+        entities::{chapter::Chapter, page::Page},
         repositories::{chapter::ChapterRepository, download::DownloadRepository},
     },
     infrastructure::{
@@ -149,7 +149,12 @@ impl Fixture {
 
     async fn downloaded_ids(&self) -> Vec<i64> {
         DownloadRepositoryImpl::new(self.pool.clone())
-            .get_first_downloaded_chapters(Utc::now().timestamp() + 1, i64::MAX, 0, 0, 10)
+            .get_downloaded_chapters(Page {
+                after: None,
+                before: None,
+                first: Some(10),
+                last: None,
+            })
             .await
             .unwrap()
             .into_iter()

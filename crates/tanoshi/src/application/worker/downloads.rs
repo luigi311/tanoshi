@@ -11,7 +11,8 @@ use crate::{
         },
     },
     infrastructure::{
-        domain::repositories::user::UserRepositoryImpl, local::LocalMangaInfo,
+        domain::repositories::user::UserRepositoryImpl,
+        local::{self, LocalMangaInfo},
         notification::Notification,
     },
 };
@@ -75,20 +76,30 @@ fn page_prefix(rank: i64) -> String {
     format!("{rank:04}_")
 }
 
+/// `infer` doesn't know SVGs. Other text can have one in it, like the page of an
+/// error.
+fn is_svg(data: &[u8]) -> bool {
+    let data = data.trim_ascii_start();
+    data.starts_with(b"<svg")
+        || data.starts_with(b"<?xml") && data.windows(4).any(|tag| tag == b"<svg")
+}
+
 /// A page's name in the archive. Browsers cache pages by name, so it identifies
 /// the image: downloading a chapter again reuses the pages that are the same
-/// and shows the ones that changed.
-fn page_name(rank: i64, url: &Url, data: &[u8]) -> String {
+/// and shows the ones that changed. Fails if the data isn't an image.
+fn page_name(rank: i64, url: &Url, data: &[u8]) -> Result<String> {
     let hash = Sha256::digest(data);
     let hash = u64::from_be_bytes(hash[..8].try_into().expect("a SHA-256 hash has 32 bytes"));
-    // The reader recognizes images by their extension.
-    let extension = url
-        .path_segments()
-        .and_then(Iterator::last)
-        .and_then(|name| name.rsplit_once('.'))
-        .map(|(_, extension)| format!(".{extension}"))
-        .unwrap_or_default();
-    format!("{}{hash:016x}{extension}", page_prefix(rank))
+    // The reader recognizes images by their extension. Don't trust the one of
+    // the address: it can be missing or wrong, or lead to an error message.
+    let extension = match infer::get(data) {
+        Some(kind) if kind.extension() != "xml" => kind.extension(),
+        _ if is_svg(data) => "svg",
+        _ => "",
+    };
+    let name = format!("{}{hash:016x}.{extension}", page_prefix(rank));
+    anyhow::ensure!(local::is_image(Path::new(&name)), "{url} is not an image");
+    Ok(name)
 }
 
 #[derive(Debug)]
@@ -421,6 +432,7 @@ where
         spawn_blocking(move || {
             #[cfg(test)]
             tests::before_archive_write(&tmp);
+            let name = page_name(rank, &url, &data)?;
             fs::create_dir_all(manga_path)?;
             let mut zip = if append {
                 ZipWriter::new_append(fs::OpenOptions::new().read(true).write(true).open(tmp)?)?
@@ -428,7 +440,7 @@ where
                 ZipWriter::new(File::create(tmp)?)
             };
             zip.start_file(
-                page_name(rank, &url, &data),
+                name,
                 SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
             )?;
             zip.write_all(&data)?;
@@ -554,7 +566,14 @@ where
             }
             Err(error) => return Err(error),
         };
-        if archive.as_ref().map_or(0, |archive| archive.len()) < progress.downloaded as usize {
+        let readable_pages: Vec<String> = archive
+            .iter()
+            .flat_map(|archive| archive.file_names())
+            .filter_map(|name| name.ok())
+            .filter(|name| local::is_image(Path::new(name.as_ref())))
+            .map(Into::into)
+            .collect();
+        if readable_pages.len() < progress.downloaded as usize {
             drop(archive);
             self.restart_chapter(&queue, &tmp).await?;
             return Ok(true);
@@ -569,11 +588,7 @@ where
         // If the app stopped after writing the page but before updating SQLite,
         // keep the existing entry instead of appending a duplicate.
         let prefix = page_prefix(queue.rank);
-        let already_written = archive.as_ref().is_some_and(|archive| {
-            archive
-                .file_names()
-                .any(|name| name.is_ok_and(|name| name.starts_with(&prefix)))
-        });
+        let already_written = readable_pages.iter().any(|name| name.starts_with(&prefix));
         let append = archive.is_some();
         drop(archive);
         if !already_written {

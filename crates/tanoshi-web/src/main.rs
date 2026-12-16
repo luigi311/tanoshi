@@ -13,6 +13,7 @@ mod library_list;
 mod login;
 mod manga;
 mod migration;
+mod progress;
 mod query;
 mod reader;
 mod route;
@@ -21,12 +22,13 @@ mod settings_categories;
 mod settings_download_queue;
 mod settings_migrate;
 mod settings_source;
+mod storage;
 mod tracker_login;
 mod tracker_redirect;
 mod utils;
 
 use dioxus::prelude::*;
-use utils::{apply_theme_color, initialize_urls, local_storage, window};
+use utils::{apply_theme_color, initialize_urls, window};
 use wasm_bindgen::{JsCast, prelude::*};
 use web_sys::MediaQueryListEvent;
 
@@ -43,7 +45,7 @@ fn main() {
         utils::body().class_list().add_1("tauri").unwrap_throw();
     }
 
-    utils::apply_theme(local_storage().get("theme").unwrap_throw());
+    utils::apply_theme(storage::get("theme"));
 
     let closure = Closure::wrap(Box::new(|e: MediaQueryListEvent| {
         let mut status_bar_color = "#5b749b";

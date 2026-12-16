@@ -18,8 +18,8 @@ use crate::fast_dom;
 use crate::query;
 use crate::route::{Route, SourcePath};
 use crate::utils::{
-    EventListenerGuard, detach_report, format_number_title, go_back, is_pending, parse_date,
-    proxied_image_url, report,
+    EventListenerGuard, cover_image_url, detach_report, format_number_title, go_back, is_pending,
+    parse_date, report,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -106,7 +106,7 @@ macro_rules! detail {
             title: $result.title,
             author: $result.author,
             genre: $result.genre,
-            cover_url: proxied_image_url(&$result.cover_url, $source_id),
+            cover_url: cover_image_url(&$result.cover_url, $source_id),
             description: $result.description,
             link: $result.link,
             status: $result.status,

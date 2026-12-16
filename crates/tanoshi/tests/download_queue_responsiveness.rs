@@ -376,44 +376,6 @@ async fn web_page_queries_return_existing_data() {
 }
 
 #[tokio::test]
-async fn downloaded_chapters_without_limits_respect_cursor_bounds() {
-    let fixture = Fixture::new(27).await;
-    fixture.seed_downloaded_chapters(25).await;
-    let chapters = fixture
-        .repo
-        .get_downloaded_chapters(Utc::now().timestamp(), 1, 0, 0)
-        .await
-        .unwrap();
-    assert_eq!(
-        chapters
-            .iter()
-            .map(|chapter| chapter.id)
-            .collect::<Vec<_>>(),
-        (1..=25).rev().collect::<Vec<_>>()
-    );
-
-    let timestamp = chapters[0].date_added.and_utc().timestamp();
-    let window = fixture
-        .repo
-        .get_downloaded_chapters(timestamp, 21, timestamp, 5)
-        .await
-        .unwrap();
-    assert_eq!(
-        window.iter().map(|chapter| chapter.id).collect::<Vec<_>>(),
-        (6..=20).rev().collect::<Vec<_>>()
-    );
-    assert!(
-        fixture
-            .repo
-            .get_downloaded_chapters(timestamp, 5, timestamp, 4)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    fixture.close().await;
-}
-
-#[tokio::test]
 async fn downloaded_chapters_graphql_supports_omitted_and_explicit_limits() {
     let fixture = Fixture::new(27).await;
     fixture.seed_downloaded_chapters(25).await;

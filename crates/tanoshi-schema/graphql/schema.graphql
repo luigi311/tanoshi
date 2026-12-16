@@ -1,514 +1,633 @@
-schema {
-  query: QueryRoot
-  mutation: MutationRoot
-  subscription: SubscriptionRoot
-}
-
-# What carried over when a library entry moved to another manga.
-type MangaMigration {
-  # Destination manga id.
-  mangaId: Int!
-
-  # Chapters the user had progress on in the old manga.
-  readChapters: Int!
-
-  # How many of those the destination also has.
-  matchedChapters: Int!
-
-  # Trackers linked to a different entry on each manga. The destination's
-  # link was kept.
-  replacedTrackers: [String!]!
-}
-
 type Category {
-  id: Int
-  name: String!
-  count: Int!
+	id: Int
+	name: String!
+	count: Int!
 }
 
 input ChangePasswordInput {
-  oldPassword: String!
-  newPassword: String!
+	oldPassword: String!
+	newPassword: String!
 }
 
 type Chapter {
-  id: Int!
-  title: String!
-  path: String!
-  number: Float!
-  scanlator: String!
-  prev: Int
-  next: Int
-  readProgress: ReadProgress
-  uploaded: NaiveDateTime!
-  dateAdded: NaiveDateTime!
-  source: Source!
-  manga: Manga!
-  pages(
-    # fetch from source
-    fetch: Boolean! = false
-
-    # encrypt url
-    encrypt: Boolean! = true
-  ): [String!]!
-  downloadedPath: String
-
-  # The source no longer lists this chapter. It can only be read if it is
-  # downloaded.
-  isRemoved: Boolean!
-  downloadStatus: DownloadQueueEntry
+	id: Int!
+	title: String!
+	path: String!
+	number: Float!
+	scanlator: String!
+	prev: Int
+	next: Int
+	readProgress: ReadProgress
+	uploaded: NaiveDateTime!
+	dateAdded: NaiveDateTime!
+	source: Source!
+	manga: Manga!
+	pages(
+		"""
+		fetch from source
+		"""
+		fetch: Boolean! = false,
+		"""
+		encrypt url
+		"""
+		encrypt: Boolean! = true
+	): [String!]!
+	downloadedPath: String
+	"""
+	The source no longer lists this chapter. It can only be read if it is
+	downloaded.
+	"""
+	isRemoved: Boolean!
+	downloadStatus: DownloadQueueEntry
 }
 
 type ChapterConnection {
-  # Information to aid in pagination.
-  pageInfo: PageInfo!
-
-  # A list of edges.
-  edges: [ChapterEdge!]!
-
-  # A list of nodes.
-  nodes: [Chapter!]!
+	"""
+	Information to aid in pagination.
+	"""
+	pageInfo: PageInfo!
+	"""
+	A list of edges.
+	"""
+	edges: [ChapterEdge!]!
+	"""
+	A list of nodes.
+	"""
+	nodes: [Chapter!]!
 }
 
-# An edge in a connection.
+"""
+An edge in a connection.
+"""
 type ChapterEdge {
-  # A cursor for use in pagination
-  cursor: String!
-
-  # The item at the end of the edge
-  node: Chapter!
+	"""
+	The item at the end of the edge
+	"""
+	node: Chapter!
+	"""
+	A cursor for use in pagination
+	"""
+	cursor: String!
 }
 
 type DownloadQueueEntry {
-  sourceId: Int!
-  sourceName: String!
-  mangaId: Int!
-  mangaTitle: String!
-  chapterId: Int!
-  chapterTitle: String!
-  downloaded: Int!
-  total: Int!
-  priority: Int!
-  dateAdded: Int!
+	sourceId: Int!
+	sourceName: String!
+	mangaId: Int!
+	mangaTitle: String!
+	chapterId: Int!
+	chapterTitle: String!
+	downloaded: Int!
+	total: Int!
+	priority: Int!
+	dateAdded: Int!
 }
 
 type DownloadQueueUpdate {
-  snapshot: Boolean!
-  fromVersion: Int!
-  version: Int!
-  updates: [DownloadQueueEntry!]!
-  removedIds: [Int!]!
-  resyncRequired: Boolean!
-  downloadStatus: Boolean!
+	snapshot: Boolean!
+	fromVersion: Int!
+	version: Int!
+	updates: [DownloadQueueEntry!]!
+	removedIds: [Int!]!
+	resyncRequired: Boolean!
+	downloadStatus: Boolean!
 }
 
 scalar InputList
 
 input LoginInput {
-  username: String!
-  password: String!
+	username: String!
+	password: String!
 }
 
 type Manga {
-  id: Int!
-  title: String!
-  author: [String!]!
-  genre: [String!]!
-  status: String
-  description: String
-  link: String!
-  path: String!
-  coverUrl: String!
-  isFavorite: Boolean!
-  dateAdded: NaiveDateTime!
-  unreadChapterCount: Int!
-  lastReadAt: NaiveDateTime
-  source: Source!
-  chapters(
-    # refresh data from source
-    refresh: Boolean! = false
-  ): [Chapter!]!
-  chapter(
-    # chapter id
-    id: Int!
-  ): Chapter!
-  nextChapter: Chapter
-  trackers: [Tracker!]!
+	id: Int!
+	title: String!
+	author: [String!]!
+	genre: [String!]!
+	status: String
+	description: String
+	link: String!
+	path: String!
+	coverUrl: String!
+	isFavorite: Boolean!
+	dateAdded: NaiveDateTime!
+	unreadChapterCount: Int!
+	lastReadAt: NaiveDateTime
+	source: Source!
+	chapters(
+		"""
+		refresh data from source
+		"""
+		refresh: Boolean! = false
+	): [Chapter!]!
+	chapter(
+		"""
+		chapter id
+		"""
+		id: Int!
+	): Chapter!
+	nextChapter: Chapter
+	trackers: [Tracker!]!
+}
+
+"""
+What carried over when a library entry moved to another manga.
+"""
+type MangaMigration {
+	"""
+	Destination manga id.
+	"""
+	mangaId: Int!
+	"""
+	Chapters the user had progress on in the old manga.
+	"""
+	readChapters: Int!
+	"""
+	How many of those the destination also has.
+	"""
+	matchedChapters: Int!
+	"""
+	Trackers linked to a different entry on each manga. The destination's
+	link was kept.
+	"""
+	replacedTrackers: [String!]!
 }
 
 type MutationRoot {
-  addToLibrary(
-    # manga id
-    mangaId: Int!
-
-    # category ids
-    categoryIds: [Int!]!
-  ): Int!
-  deleteFromLibrary(
-    # manga id
-    mangaId: Int!
-  ): Int!
-
-  # Migrate a manga to another source: moves the library entry with its
-  # categories and trackers to the manga at `to_path` on `to_source_id`, and
-  # copies read progress to matching chapters. The old manga leaves the
-  # library but keeps its reading history. Fails without changing anything
-  # if the destination has no chapters.
-  migrateManga(
-    # manga id to migrate from
-    mangaId: Int!
-
-    # destination source id
-    toSourceId: Int!
-
-    # destination manga path
-    toPath: String!
-  ): MangaMigration!
-  updatePageReadAt(
-    # chapter id
-    chapterId: Int!
-
-    # page
-    page: Int!
-
-    # is_complete
-    isComplete: Boolean!
-  ): Int!
-  markChapterAsRead(
-    # chapter ids
-    chapterIds: [Int!]!
-  ): Int!
-  markChapterAsUnread(
-    # chapter ids
-    chapterIds: [Int!]!
-  ): Int!
-  refreshChapters(
-    # manga id
-    mangaId: Int
-
-    # wait for updates
-    wait: Boolean! = false
-  ): Boolean!
-  createCategory(
-    # category name
-    name: String!
-  ): Category!
-  updateCategory(
-    # category id
-    id: Int!
-
-    # category name
-    name: String!
-  ): Category!
-  deleteCategory(
-    # category id
-    id: Int!
-  ): Int!
-  # The first account needs no sign in and is always an admin. Later ones
-  # are created by an admin.
-  register(
-    login: LoginInput!
-
-    # role
-    isAdmin: Boolean! = false
-  ): Int!
-  deleteUser(
-    # user id
-    userId: Int!
-  ): Int!
-  # Signs out every session of the user, and returns a new token for the
-  # caller.
-  changePassword(input: ChangePasswordInput!): String!
-  updateProfile(input: ProfileInput!): Int!
-  trackerLogout(tracker: String!): Int!
-  installSource(sourceId: Int!): Int!
-  uninstallSource(sourceId: Int!): Int!
-  updateSource(sourceId: Int!): Int!
-  setPreferences(sourceId: Int!, preferences: InputList!): Int!
-  pauseDownload: Boolean!
-  resumeDownload: Boolean!
-  downloadChapters(ids: [Int!]!): Int!
-  seedDownloadQueueRepro(runId: String!, chapters: Int! = 5000, pagesPerChapter: Int! = 30): [Int!]!
-  clearDownloadQueueRepro(runId: String!): Int!
-  removeChaptersFromQueue(ids: [Int!]!): Int!
-  removeDownloadedChapters(ids: [Int!]!): Int!
-  moveChapterInQueue(id: Int!, up: Boolean!): Boolean!
-  trackManga(tracker: String!, mangaId: Int!, trackerMangaId: String!): Int!
-  untrackManga(tracker: String!, mangaId: Int!): Int!
-  updateTrackerStatus(
-    tracker: String!
-    trackerMangaId: String!
-    status: TrackerStatusInput!
-  ): Boolean!
+	addToLibrary(
+		"""
+		manga id
+		"""
+		mangaId: Int!,
+		"""
+		category ids
+		"""
+		categoryIds: [Int!]!
+	): Int!
+	deleteFromLibrary(
+		"""
+		manga id
+		"""
+		mangaId: Int!
+	): Int!
+	"""
+	Migrate a manga to another source: moves the library entry with its
+	categories and trackers to the manga at `to_path` on `to_source_id`, and
+	copies read progress to matching chapters. The old manga leaves the
+	library but keeps its reading history. Fails without changing anything
+	if the destination has no chapters.
+	"""
+	migrateManga(
+		"""
+		manga id to migrate from
+		"""
+		mangaId: Int!,
+		"""
+		destination source id
+		"""
+		toSourceId: Int!,
+		"""
+		destination manga path
+		"""
+		toPath: String!
+	): MangaMigration!
+	updatePageReadAt(
+		"""
+		chapter id
+		"""
+		chapterId: Int!,
+		"""
+		page
+		"""
+		page: Int!,
+		"""
+		is_complete
+		"""
+		isComplete: Boolean!
+	): Int!
+	markChapterAsRead(
+		"""
+		chapter ids
+		"""
+		chapterIds: [Int!]!
+	): Int!
+	markChapterAsUnread(
+		"""
+		chapter ids
+		"""
+		chapterIds: [Int!]!
+	): Int!
+	refreshChapters(
+		"""
+		manga id
+		"""
+		mangaId: Int,
+		"""
+		wait for updates
+		"""
+		wait: Boolean! = false
+	): Boolean!
+	createCategory(
+		"""
+		category name
+		"""
+		name: String!
+	): Category!
+	updateCategory(
+		"""
+		category id
+		"""
+		id: Int!,
+		"""
+		category name
+		"""
+		name: String!
+	): Category!
+	deleteCategory(
+		"""
+		category id
+		"""
+		id: Int!
+	): Int!
+	"""
+	The first account needs no sign in and is always an admin. Later ones
+	are created by an admin.
+	"""
+	register(		login: LoginInput!,
+		"""
+		role
+		"""
+		isAdmin: Boolean! = false
+	): Int!
+	deleteUser(
+		"""
+		user id
+		"""
+		userId: Int!
+	): Int!
+	"""
+	Signs out every session of the user, and returns a new token for the
+	caller.
+	"""
+	changePassword(input: ChangePasswordInput!): String!
+	updateProfile(input: ProfileInput!): Int!
+	trackerLogout(tracker: String!): Int!
+	installSource(sourceId: Int!): Int!
+	uninstallSource(sourceId: Int!): Int!
+	updateSource(sourceId: Int!): Int!
+	setPreferences(sourceId: Int!, preferences: InputList!): Int!
+	"""
+	Seed bogus queue entries for a manual responsiveness test. Pause downloads first.
+	"""
+	seedDownloadQueueRepro(runId: String!, chapters: Int! = 5000, pagesPerChapter: Int! = 30): [Int!]!
+	"""
+	Remove the remaining dummy entries belonging to one test run.
+	"""
+	clearDownloadQueueRepro(runId: String!): Int!
+	pauseDownload: Boolean!
+	resumeDownload: Boolean!
+	downloadChapters(ids: [Int!]!): Int!
+	removeChaptersFromQueue(ids: [Int!]!): Int!
+	removeDownloadedChapters(ids: [Int!]!): Int!
+	moveChapterInQueue(id: Int!, up: Boolean!): Boolean!
+	trackManga(tracker: String!, mangaId: Int!, trackerMangaId: String!): Int!
+	untrackManga(tracker: String!, mangaId: Int!): Int!
+	updateTrackerStatus(tracker: String!, trackerMangaId: String!, status: TrackerStatusInput!): Boolean!
 }
 
-# ISO 8601 combined date and time without timezone.
-#
-# # Examples
-#
-# * `2015-07-01T08:59:60.123`,
+"""
+ISO 8601 combined date and time without timezone.
+
+# Examples
+
+* `2015-07-01T08:59:60.123`,
+"""
 scalar NaiveDateTime
 
-# Information about pagination in a connection
+"""
+Information about pagination in a connection
+"""
 type PageInfo {
-  # When paginating backwards, are there more items?
-  hasPreviousPage: Boolean!
-
-  # When paginating forwards, are there more items?
-  hasNextPage: Boolean!
-
-  # When paginating backwards, the cursor to continue.
-  startCursor: String
-
-  # When paginating forwards, the cursor to continue.
-  endCursor: String
+	"""
+	When paginating backwards, are there more items?
+	"""
+	hasPreviousPage: Boolean!
+	"""
+	When paginating forwards, are there more items?
+	"""
+	hasNextPage: Boolean!
+	"""
+	When paginating backwards, the cursor to continue.
+	"""
+	startCursor: String
+	"""
+	When paginating forwards, the cursor to continue.
+	"""
+	endCursor: String
 }
 
 input ProfileInput {
-  telegramChatId: Int
-  pushoverUserKey: String
-  gotifyToken: String
+	telegramChatId: Int
+	pushoverUserKey: String
+	gotifyToken: String
 }
 
 type QueryRoot {
-  installedSources(checkUpdate: Boolean!): [Source!]!
-  availableSources: [Source!]!
-  source(sourceId: Int!): Source!
-  getPopularManga(
-    # source id
-    sourceId: Int!
-
-    # page
-    page: Int!
-  ): [Manga!]!
-  getLatestManga(
-    # source id
-    sourceId: Int!
-
-    # page
-    page: Int!
-  ): [Manga!]!
-  browseSource(
-    # source id
-    sourceId: Int!
-
-    # page
-    page: Int!
-
-    # query
-    query: String
-
-    # filters
-    filters: InputList
-  ): [Manga!]!
-  mangaBySourcePath(
-    # source id
-    sourceId: Int!
-
-    # path to manga in source
-    path: String!
-  ): Manga!
-  manga(
-    # manga id
-    id: Int!
-
-    # refresh data from source
-    refresh: Boolean! = false
-  ): Manga!
-  chapter(
-    # chapter id
-    id: Int!
-  ): Chapter!
-  library(
-    # category id
-    categoryId: Int
-  ): [Manga!]!
-  recentUpdates(
-    after: String
-    before: String
-    first: Int
-    last: Int
-  ): RecentUpdateConnection!
-  recentChapters(
-    after: String
-    before: String
-    first: Int
-    last: Int
-  ): RecentChapterConnection!
-  getCategories: [Category!]!
-  getCategory(id: Int): Category!
-  login(login: LoginInput!): String!
-  users: [User!]!
-  me: User!
-  serverStatus: Status!
-  testTelegram(
-    # telegram chat id
-    chatId: Int!
-  ): Boolean!
-  testPushover(
-    # pushover user key
-    userKey: String!
-  ): Boolean!
-  testGotify(
-    # gotify app token
-    token: String!
-  ): Boolean!
-  downloadStatus: Boolean!
-  downloadQueue: [DownloadQueueEntry!]!
-  getDownloadedChapters(
-    after: String
-    before: String
-    first: Int
-    last: Int
-  ): ChapterConnection!
-  myanimelistLoginStart: Session!
-  myanimelistLoginEnd(code: String!, state: String!): String!
-  anilistLoginStart: Session!
-  anilistLoginEnd(code: String!, state: String!): String!
-  searchTrackerManga(tracker: String!, title: String!): [TrackerManga!]!
-  mangaTrackerStatus(mangaId: Int!): [TrackerStatus!]!
+	installedSources(checkUpdate: Boolean!): [Source!]!
+	availableSources: [Source!]!
+	source(sourceId: Int!): Source!
+	getPopularManga(
+		"""
+		source id
+		"""
+		sourceId: Int!,
+		"""
+		page
+		"""
+		page: Int!
+	): [Manga!]!
+	getLatestManga(
+		"""
+		source id
+		"""
+		sourceId: Int!,
+		"""
+		page
+		"""
+		page: Int!
+	): [Manga!]!
+	browseSource(
+		"""
+		source id
+		"""
+		sourceId: Int!,
+		"""
+		page
+		"""
+		page: Int!,
+		"""
+		query
+		"""
+		query: String,
+		"""
+		filters
+		"""
+		filters: InputList
+	): [Manga!]!
+	mangaBySourcePath(
+		"""
+		source id
+		"""
+		sourceId: Int!,
+		"""
+		path to manga in source
+		"""
+		path: String!
+	): Manga!
+	manga(
+		"""
+		manga id
+		"""
+		id: Int!,
+		"""
+		refresh data from source
+		"""
+		refresh: Boolean! = false
+	): Manga!
+	chapter(
+		"""
+		chapter id
+		"""
+		id: Int!
+	): Chapter!
+	library(
+		"""
+		category id
+		"""
+		categoryId: Int
+	): [Manga!]!
+	recentUpdates(after: String, before: String, first: Int, last: Int): RecentUpdateConnection!
+	recentChapters(after: String, before: String, first: Int, last: Int): RecentChapterConnection!
+	getCategories: [Category!]!
+	getCategory(id: Int): Category!
+	login(login: LoginInput!): String!
+	"""
+	Leaves out notification keys, which only their owner gets from `me`.
+	"""
+	users: [User!]!
+	me: User!
+	serverStatus: Status!
+	testTelegram(
+		"""
+		telegram chat id
+		"""
+		chatId: Int!
+	): Boolean!
+	testPushover(
+		"""
+		pushover user key
+		"""
+		userKey: String!
+	): Boolean!
+	testGotify(
+		"""
+		gotify app token
+		"""
+		token: String!
+	): Boolean!
+	downloadStatus: Boolean!
+	downloadQueue: [DownloadQueueEntry!]!
+	getDownloadedChapters(after: String, before: String, first: Int, last: Int): ChapterConnection!
+	myanimelistLoginStart: Session!
+	myanimelistLoginEnd(code: String!, state: String!): String!
+	anilistLoginStart: Session!
+	anilistLoginEnd(code: String!, state: String!): String!
+	searchTrackerManga(tracker: String!, title: String!): [TrackerManga!]!
+	mangaTrackerStatus(mangaId: Int!): [TrackerStatus!]!
 }
 
 type ReadProgress {
-  at: NaiveDateTime!
-  lastPage: Int!
-  isComplete: Boolean!
+	at: NaiveDateTime!
+	lastPage: Int!
+	isComplete: Boolean!
 }
 
 type RecentChapter {
-  mangaId: Int!
-  chapterId: Int!
-  mangaTitle: String!
-  coverUrl: String!
-  chapterTitle: String!
-  readAt: NaiveDateTime!
-  lastPageRead: Int!
-  sourceId: Int!
-
-  # The source no longer lists this chapter and it is not downloaded, so it
-  # cannot be opened.
-  isUnavailable: Boolean!
+	mangaId: Int!
+	chapterId: Int!
+	mangaTitle: String!
+	coverUrl: String!
+	chapterTitle: String!
+	readAt: NaiveDateTime!
+	lastPageRead: Int!
+	sourceId: Int!
+	"""
+	The source no longer lists this chapter and it is not downloaded, so it
+	cannot be opened.
+	"""
+	isUnavailable: Boolean!
 }
 
 type RecentChapterConnection {
-  # Information to aid in pagination.
-  pageInfo: PageInfo!
-
-  # A list of edges.
-  edges: [RecentChapterEdge!]!
-
-  # A list of nodes.
-  nodes: [RecentChapter!]!
+	"""
+	Information to aid in pagination.
+	"""
+	pageInfo: PageInfo!
+	"""
+	A list of edges.
+	"""
+	edges: [RecentChapterEdge!]!
+	"""
+	A list of nodes.
+	"""
+	nodes: [RecentChapter!]!
 }
 
-# An edge in a connection.
+"""
+An edge in a connection.
+"""
 type RecentChapterEdge {
-  # A cursor for use in pagination
-  cursor: String!
-
-  # The item at the end of the edge
-  node: RecentChapter!
+	"""
+	The item at the end of the edge
+	"""
+	node: RecentChapter!
+	"""
+	A cursor for use in pagination
+	"""
+	cursor: String!
 }
 
 type RecentUpdate {
-  mangaId: Int!
-  chapterId: Int!
-  mangaTitle: String!
-  coverUrl: String!
-  chapterTitle: String!
-  uploaded: NaiveDateTime!
-  sourceId: Int!
+	mangaId: Int!
+	chapterId: Int!
+	mangaTitle: String!
+	coverUrl: String!
+	chapterTitle: String!
+	uploaded: NaiveDateTime!
+	sourceId: Int!
 }
 
 type RecentUpdateConnection {
-  # Information to aid in pagination.
-  pageInfo: PageInfo!
-
-  # A list of edges.
-  edges: [RecentUpdateEdge!]!
-
-  # A list of nodes.
-  nodes: [RecentUpdate!]!
+	"""
+	Information to aid in pagination.
+	"""
+	pageInfo: PageInfo!
+	"""
+	A list of edges.
+	"""
+	edges: [RecentUpdateEdge!]!
+	"""
+	A list of nodes.
+	"""
+	nodes: [RecentUpdate!]!
 }
 
-# An edge in a connection.
+"""
+An edge in a connection.
+"""
 type RecentUpdateEdge {
-  # A cursor for use in pagination
-  cursor: String!
-
-  # The item at the end of the edge
-  node: RecentUpdate!
+	"""
+	The item at the end of the edge
+	"""
+	node: RecentUpdate!
+	"""
+	A cursor for use in pagination
+	"""
+	cursor: String!
 }
 
 type Session {
-  authorizeUrl: String!
+	authorizeUrl: String!
 }
 
 type Source {
-  id: Int!
-  name: String!
-  url: String!
-  version: String!
-  icon: String!
-  hasUpdate: Boolean!
-  filters: InputList!
-  preferences: InputList!
+	id: Int!
+	name: String!
+	url: String!
+	version: String!
+	icon: String!
+	hasUpdate: Boolean!
+	filters: InputList!
+	"""
+	These can include the account used to sign in to the source.
+	"""
+	preferences: InputList!
 }
 
 type Status {
-  activated: Boolean!
-  version: String!
-  loggedin: Boolean!
-
-  # Whether the signed in user is an admin.
-  isAdmin: Boolean!
+	activated: Boolean!
+	version: String!
+	loggedin: Boolean!
+	"""
+	Whether the signed in user is an admin.
+	"""
+	isAdmin: Boolean!
 }
 
 type SubscriptionRoot {
-  downloadQueueUpdates: DownloadQueueUpdate!
-  recentUpdatesSubscription: RecentUpdate!
+	recentUpdatesSubscription: RecentUpdate!
+	downloadQueueUpdates: DownloadQueueUpdate!
 }
 
 type Tracker {
-  tracker: String!
-  trackerMangaId: String
+	tracker: String!
+	trackerMangaId: String
 }
 
 type TrackerManga {
-  tracker: String!
-  trackerMangaId: String!
-  title: String!
-  synopsis: String!
-  coverUrl: String!
-  status: String!
+	tracker: String!
+	trackerMangaId: String!
+	title: String!
+	synopsis: String!
+	coverUrl: String!
+	status: String!
 }
 
 type TrackerStatus {
-  tracker: String!
-  trackerMangaId: String
-  trackerMangaTitle: String
-  status: String
-  score: Int
-  numChaptersRead: Int
-  startDate: NaiveDateTime
-  finishDate: NaiveDateTime
+	tracker: String!
+	trackerMangaId: String
+	trackerMangaTitle: String
+	status: String
+	score: Int
+	numChaptersRead: Int
+	startDate: NaiveDateTime
+	finishDate: NaiveDateTime
+	"""
+	Why the status is missing.
+	"""
+	error: String
 }
 
 input TrackerStatusInput {
-  status: String
-  score: Int
-  numChaptersRead: Int
-  startDate: NaiveDateTime
-  finishDate: NaiveDateTime
+	status: String
+	score: Int
+	numChaptersRead: Int
+	startDate: NaiveDateTime
+	finishDate: NaiveDateTime
 }
 
 type User {
-  id: Int!
-  username: String!
-  isAdmin: Boolean!
-  telegramChatId: Int
-  pushoverUserKey: String
-  gotifyToken: String
-  myanimelistStatus: Boolean!
-  anilistStatus: Boolean!
+	id: Int!
+	username: String!
+	isAdmin: Boolean!
+	telegramChatId: Int
+	pushoverUserKey: String
+	gotifyToken: String
+	myanimelistStatus: Boolean!
+	anilistStatus: Boolean!
+}
+
+"""
+Directs the executor to include this field or fragment only when the `if` argument is true.
+"""
+directive @include(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
+"""
+Directs the executor to skip this field or fragment when the `if` argument is true.
+"""
+directive @skip(if: Boolean!) on FIELD | FRAGMENT_SPREAD | INLINE_FRAGMENT
+schema {
+	query: QueryRoot
+	mutation: MutationRoot
+	subscription: SubscriptionRoot
 }

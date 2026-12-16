@@ -1,4 +1,4 @@
-query FetchSourceDetail($sourceId: Int) {
+query FetchSourceDetail($sourceId: Int!) {
   source(sourceId: $sourceId) {
     id
     name

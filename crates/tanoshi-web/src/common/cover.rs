@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::fast_dom;
 use crate::route::{Route, SourcePath};
-use crate::utils::proxied_image_url;
+use crate::utils::cover_image_url;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Cover {
@@ -31,7 +31,7 @@ impl Cover {
         last_read_at: Option<NaiveDateTime>,
         unread_chapter_count: i64,
     ) -> Self {
-        let cover_url = proxied_image_url(&cover_url, source_id);
+        let cover_url = cover_image_url(&cover_url, source_id);
         Self {
             id,
             source_id,

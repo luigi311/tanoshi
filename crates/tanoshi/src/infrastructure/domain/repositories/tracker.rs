@@ -9,7 +9,7 @@ use tanoshi_tracker::{
 
 use crate::{
     domain::{
-        entities::tracker::{Token, TrackedManga, TrackerStatusUpdate},
+        entities::tracker::{PendingProgress, Token, TrackedManga, TrackerStatusUpdate},
         repositories::tracker::{TrackerRepository, TrackerRepositoryError},
     },
     infrastructure::database::Pool,
@@ -40,6 +40,10 @@ impl TrackerRepositoryImpl {
 
 #[async_trait]
 impl TrackerRepository for TrackerRepositoryImpl {
+    fn trackers(&self) -> Vec<&'static str> {
+        self.clients.keys().copied().collect()
+    }
+
     fn get_authorize_url(&self, tracker: &str) -> Result<Session, TrackerRepositoryError> {
         let session = self
             .clients
@@ -295,6 +299,53 @@ impl TrackerRepository for TrackerRepositoryImpl {
             Err(tanoshi_tracker::Error::Unauthorized) => Err(TrackerRepositoryError::Unauthorized),
             Err(e) => Err(TrackerRepositoryError::Other(anyhow::anyhow!("{e}"))),
         }
+    }
+
+    async fn get_pending_progress(
+        &self,
+        tracker: &str,
+    ) -> Result<Vec<PendingProgress>, TrackerRepositoryError> {
+        let rows = sqlx::query(
+            r#"
+            SELECT tm.user_id, tm.tracker_manga_id, tm.pending_progress
+            FROM tracker_manga tm
+                JOIN tracker_credential tc
+                    ON tc.user_id = tm.user_id AND tc.tracker = tm.tracker
+            WHERE tm.tracker = ? AND tm.pending_progress IS NOT NULL"#,
+        )
+        .bind(tracker)
+        .fetch_all(self.pool.read())
+        .await?
+        .iter()
+        .map(|row| PendingProgress {
+            user_id: row.get(0),
+            tracker_manga_id: row.get(1),
+            progress: row.get(2),
+        })
+        .collect();
+
+        Ok(rows)
+    }
+
+    async fn clear_pending_progress(
+        &self,
+        tracker: &str,
+        pending: &PendingProgress,
+    ) -> Result<(), TrackerRepositoryError> {
+        sqlx::query(
+            r#"
+            UPDATE tracker_manga SET pending_progress = NULL
+            WHERE user_id = ? AND tracker = ? AND tracker_manga_id = ?
+                AND pending_progress = ?"#,
+        )
+        .bind(pending.user_id)
+        .bind(tracker)
+        .bind(&pending.tracker_manga_id)
+        .bind(pending.progress)
+        .execute(self.pool.write())
+        .await?;
+
+        Ok(())
     }
 
     async fn update_tracker_manga_id(

@@ -206,3 +206,16 @@ different binary, or `TANOSHI_WEB_DIST` to test another build.
 ```sh
 node --test crates/tanoshi-web/scripts/queue-repro.test.cjs
 ```
+
+## GraphQL schema
+
+The web app's GraphQL types are generated from
+`crates/tanoshi-schema/graphql/schema.graphql`, which is the server's own
+schema. After changing the API on the server, update the file:
+
+```sh
+UPDATE_SCHEMA=1 cargo test -p tanoshi --test web_operations
+```
+
+Without `UPDATE_SCHEMA`, the same test fails if the file is out of date or one of
+the web app's operations is not valid.

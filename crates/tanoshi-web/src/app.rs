@@ -1,13 +1,14 @@
 use dioxus::prelude::*;
 use gloo_timers::future::TimeoutFuture;
-use wasm_bindgen::{JsCast, UnwrapThrowExt};
+use wasm_bindgen::JsCast;
 
 use crate::{
     account,
     common::{Bottombar, LibrarySettings, ServerStatus, Snackbar, snackbar},
-    query,
+    progress, query,
     route::Route,
-    utils::{local_storage, report, use_window_listener},
+    storage,
+    utils::{document, report, use_window_listener},
 };
 
 /// App wide state, provided by [`AppShell`].
@@ -114,7 +115,7 @@ pub fn AppShell() -> Element {
         }
         if !status.activated {
             info!("server inactivated, go to login");
-            local_storage().delete("token").unwrap_throw();
+            storage::delete(account::TOKEN_KEY);
         }
         query::clear_prefetched();
         account::clear_page_data();
@@ -129,9 +130,18 @@ pub fn AppShell() -> Element {
     // whole storage.
     use_window_listener("storage", move |e| {
         if e.dyn_ref::<web_sys::StorageEvent>()
-            .is_some_and(|e| e.key().is_none_or(|key| key == "token"))
+            .is_some_and(|e| e.key().is_none_or(|key| key == account::TOKEN_KEY))
         {
+            storage::follow_other_tabs(account::TOKEN_KEY);
             app.recheck_session();
+        }
+    });
+
+    // The browser may be about to close the page. Saves can still be waiting
+    // after their reader was left.
+    use_window_listener("visibilitychange", |_| {
+        if document().hidden() {
+            progress::send_waiting();
         }
     });
 
@@ -165,11 +175,7 @@ fn UpdatesSubGate() -> Element {
     let Some(status) = app.server_status() else {
         return rsx! {};
     };
-    let token = local_storage()
-        .get("token")
-        .ok()
-        .flatten()
-        .unwrap_or_default();
+    let token = query::current_token();
     if status.activated && status.loggedin && !token.is_empty() {
         rsx! { RecentUpdatesSubscription { token } }
     } else {

@@ -2,7 +2,8 @@ use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::common::{OptionButtons, SettingsSheet, SheetHeader};
-use crate::utils::{document, load_json, local_storage, manga_key, save_json};
+use crate::storage;
+use crate::utils::{document, load_json, manga_key, save_json};
 
 const KEY: &str = "settings:reader";
 
@@ -93,7 +94,7 @@ impl ReaderSettings {
     /// Drops the manga's override and makes these settings the global default.
     fn save_as_default(&self, manga_id: i64) {
         if manga_id > 0 {
-            let _ = local_storage().delete(&manga_key(KEY, manga_id));
+            storage::delete(&manga_key(KEY, manga_id));
         }
         self.save(0);
     }
