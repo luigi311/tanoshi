@@ -7,6 +7,7 @@ use crate::{
         entities::{
             download::{
                 DownloadQueue, DownloadQueueEntry, DownloadedChapter, DownloadedChapterCursor,
+                MAX_VALIDATION_FAILURES,
             },
             page::Page,
         },
@@ -201,11 +202,17 @@ impl DownloadRepository for DownloadRepositoryImpl {
                     url,
                     priority,
                     date_added 
-                FROM download_queue
+                FROM download_queue AS q
+                WHERE NOT EXISTS (
+                    SELECT 1 FROM download_queue bad
+                    WHERE bad.chapter_id = q.chapter_id AND bad.validation_failures > 0
+                        AND bad.validation_failures >= ?
+                )
                 ORDER BY priority ASC, date_added ASC, chapter_id ASC,
                     downloaded IS true ASC, rank ASC
                 LIMIT 1"#,
         )
+        .bind(MAX_VALIDATION_FAILURES)
         .fetch_optional(self.pool.read())
         .await?
         .map(|row| DownloadQueue {
@@ -239,6 +246,27 @@ impl DownloadRepository for DownloadRepositoryImpl {
         .await?;
 
         Ok(row.get(0))
+    }
+
+    async fn record_validation_failure(&self, id: i64) -> Result<bool, DownloadRepositoryError> {
+        let mutation = self.updates.mutation().await;
+        let row: Option<(i64, i64)> = sqlx::query_as(
+            "UPDATE download_queue SET validation_failures = validation_failures + 1
+             WHERE id = ? RETURNING chapter_id, validation_failures",
+        )
+        .bind(id)
+        .fetch_optional(self.pool.write())
+        .await?;
+        match row {
+            Some((chapter, failures)) if failures >= MAX_VALIDATION_FAILURES => {
+                mutation.complete([chapter]);
+                Ok(true)
+            }
+            _ => {
+                mutation.unchanged();
+                Ok(false)
+            }
+        }
     }
 
     async fn mark_single_download_queue_as_completed(
@@ -303,7 +331,8 @@ impl DownloadRepository for DownloadRepositoryImpl {
             COALESCE(SUM(dq.downloaded), 0),
             COUNT(1),
             dq.priority,
-            dq.date_added
+            dq.date_added,
+            MAX(dq.validation_failures) >= ?
         FROM download_queue dq"#
             .to_string();
 
@@ -321,7 +350,7 @@ impl DownloadRepository for DownloadRepositoryImpl {
             ORDER BY dq.priority ASC, dq.date_added ASC, dq.chapter_id ASC"#
         );
 
-        let mut query = sqlx::query(AssertSqlSafe(query));
+        let mut query = sqlx::query(AssertSqlSafe(query)).bind(MAX_VALIDATION_FAILURES);
         for chapter_id in chapter_ids {
             query = query.bind(chapter_id);
         }
@@ -341,6 +370,7 @@ impl DownloadRepository for DownloadRepositoryImpl {
                 total: row.get(7),
                 priority: row.get(8),
                 date_added: row.get(9),
+                failed: row.get(10),
             })
             .collect();
 

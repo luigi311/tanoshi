@@ -38,7 +38,7 @@ pub trait TrackerRepository: Send + Sync {
 
     async fn insert_tracker_credential(
         &self,
-        user_id: i64,
+        account_id: i64,
         tracker: &str,
         token: Token,
     ) -> Result<(), TrackerRepositoryError>;
@@ -47,7 +47,7 @@ pub trait TrackerRepository: Send + Sync {
         &self,
         tracker: &str,
         user_id: i64,
-    ) -> Result<Token, TrackerRepositoryError>;
+    ) -> Result<(i64, Token), TrackerRepositoryError>;
 
     async fn delete_user_tracker_login(
         &self,
@@ -94,6 +94,28 @@ pub trait TrackerRepository: Send + Sync {
         &self,
         tracker: &str,
     ) -> Result<Vec<PendingProgress>, TrackerRepositoryError>;
+
+    async fn is_pending(
+        &self,
+        tracker: &str,
+        pending: &PendingProgress,
+    ) -> Result<bool, TrackerRepositoryError>;
+
+    /// Start recording completions that arrive during a manual correction.
+    async fn begin_correction(
+        &self,
+        user_id: i64,
+        tracker: &str,
+        tracker_manga_id: &str,
+    ) -> Result<(), TrackerRepositoryError>;
+
+    /// Replace the old pending progress only after the tracker accepts the change.
+    async fn finish_correction(
+        &self,
+        user_id: i64,
+        tracker: &str,
+        tracker_manga_id: &str,
+    ) -> Result<(), TrackerRepositoryError>;
 
     /// Forgets pending progress, if it is still this chapter.
     async fn clear_pending_progress(

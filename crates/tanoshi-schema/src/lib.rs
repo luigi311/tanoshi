@@ -74,6 +74,13 @@ pub struct FetchChapter;
 #[derive(GraphQLQuery)]
 #[graphql(
     schema_path = "graphql/schema.graphql",
+    query_path = "graphql/reader_session.graphql"
+)]
+pub struct ReaderSession;
+
+#[derive(GraphQLQuery)]
+#[graphql(
+    schema_path = "graphql/schema.graphql",
     query_path = "graphql/add_to_library.graphql",
     response_derives = "Debug"
 )]

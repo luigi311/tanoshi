@@ -52,6 +52,8 @@ pub struct MangaMigration {
     pub read_chapters: i64,
     /// How many of those the destination also has.
     pub matched_chapters: i64,
+    /// Read chapters skipped because the match was not one-to-one.
+    pub ambiguous_chapters: i64,
     /// Trackers linked to a different entry on each manga. The destination's
     /// link was kept.
     pub replaced_trackers: Vec<String>,

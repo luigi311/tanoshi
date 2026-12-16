@@ -329,6 +329,7 @@ fn CataloguePage(source_id: i64, latest: bool, query: Option<String>) -> Element
             snackbar::show(migration::summary(
                 result.matched_chapters,
                 result.read_chapters,
+                result.ambiguous_chapters,
                 &result.replaced_trackers,
             ));
             migration_state.set(None);

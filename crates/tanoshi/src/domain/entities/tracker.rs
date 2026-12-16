@@ -33,6 +33,8 @@ pub struct MangaTracker {
 /// are left unchanged.
 #[derive(Debug, Clone, Default)]
 pub struct TrackerStatusUpdate {
+    /// Already fetched when checking whether a completed chapter advances progress.
+    pub previous: Option<tanoshi_tracker::TrackerStatus>,
     pub status: Option<String>,
     pub score: Option<i64>,
     pub progress: Option<i64>,

@@ -16,17 +16,21 @@ const [token, otherToken] = [tokenOf(1), tokenOf(2)];
 
 // What the server saved for each chapter, the saves in the order they came in,
 // and how it answers one: after a promise, or with an error.
-let saved, saves, answer;
+let saved, saves, answer, orders, activate, waitForChapter;
 let pageCount, pageHeight;
+let session = 1_800_000_000_000_000;
 
 const readProgress = (id) => saved[id] && { at: "2026-01-02T00:00:00", ...saved[id] };
 
 async function resolve(operation, variables) {
   switch (operation) {
     case "FetchServerStatus": return { serverStatus: { activated: true, loggedin: true, isAdmin: true, version: "test" } };
+    case "ReaderSession": return activate(++session);
     case "FetchChapter": {
       const id = variables.chapterId;
-      return { chapter: {
+      const readerSession = ++session;
+      await waitForChapter?.(id);
+      return { readerSession, chapter: {
         title: `Chapter ${id}`, number: id, prev: id > 1 ? id - 1 : null, next: id < 3 ? id + 1 : null,
         source: { id: 1, url: "https://fixture.invalid" }, manga: { id: 1, title: "Manga" }, readProgress: readProgress(id),
         pages: Array.from({ length: pageCount }, (_, index) => `${id}-${index}.svg`),
@@ -42,7 +46,14 @@ async function resolve(operation, variables) {
       const { chapterId, page, isComplete } = variables;
       saves.push([chapterId, page + 1, isComplete]);
       if (await answer?.(saves.length) === "error") return null;
-      saved[chapterId] = { lastPage: page, isComplete: isComplete || !!saved[chapterId]?.isComplete };
+      const { readerId, sequence } = variables;
+      const prior = orders[chapterId];
+      if (prior && (readerId < prior.readerId || (prior.readerId === readerId && prior.sequence >= sequence))) {
+        saved[chapterId].isComplete ||= isComplete;
+      } else {
+        orders[chapterId] = { readerId, sequence };
+        saved[chapterId] = { lastPage: page, isComplete: isComplete || !!saved[chapterId]?.isComplete };
+      }
       return { updatePageReadAt: 1 };
     }
     default: return null;
@@ -118,8 +129,14 @@ after(async () => {
 
 beforeEach(() => {
   saved = {};
+  orders = {};
   saves = [];
   answer = null;
+  activate = async (readerSession) => {
+    await delay(800); // The first turn is ready to save before activation finishes.
+    return { readerSession };
+  };
+  waitForChapter = null;
   pageCount = 10;
   pageHeight = 800;
 });
@@ -189,6 +206,74 @@ class Reader {
   }
 }
 
+test("returning to a tab starts a new session while an older save is in flight", async (t) => {
+  const reader = await Reader.open(t, "single");
+  await eventually(() => orders[1]);
+  const original = orders[1].readerId;
+  let release;
+  answer = (count) => count === 2 && new Promise((resolve) => { release = resolve; });
+  await reader.turnTo(3);
+  await eventually(() => release);
+  await resolve("UpdatePageReadAt", { chapterId: 1, readerId: ++session, sequence: 1, page: 6, isComplete: false });
+  release();
+  await delay(200);
+  assert.equal(saved[1].lastPage, 6);
+  await reader.evaluate('document.dispatchEvent(new Event("visibilitychange", { bubbles: true }))');
+  await reader.turnTo(5);
+  await eventually(() => saved[1].lastPage === 4);
+  assert.notEqual(orders[1].readerId, original);
+});
+
+for (const displaced of [false, true]) {
+  test(`reactivation retries a failed request (displaced: ${displaced})`, async (t) => {
+    const reader = await Reader.open(t, "single");
+    await eventually(() => orders[1]);
+    if (displaced) {
+      await resolve("UpdatePageReadAt", { chapterId: 1, readerId: ++session, sequence: 1, page: 6, isComplete: false });
+    }
+    const previous = orders[1].readerId;
+    let attempts = 0;
+    activate = (readerSession) => ++attempts === 1 ? null : { readerSession };
+    await reader.evaluate('document.dispatchEvent(new Event("visibilitychange", { bubbles: true }))');
+    await reader.turnTo(5);
+    await eventually(() => saved[1].lastPage === 4);
+    assert.equal(attempts, 2);
+    assert.ok(orders[1].readerId > previous);
+  });
+}
+
+test("a reader can keep saving when both activation attempts fail", async (t) => {
+  const reader = await Reader.open(t, "single");
+  await eventually(() => orders[1]);
+  const original = orders[1].readerId;
+  let attempts = 0;
+  activate = () => { attempts++; return null; };
+  await reader.evaluate('document.dispatchEvent(new Event("visibilitychange", { bubbles: true }))');
+  await reader.turnTo(5);
+  await eventually(() => saved[1].lastPage === 4);
+  assert.equal(attempts, 2);
+  assert.equal(orders[1].readerId, original);
+});
+
+test("a slow chapter response preserves the newer tab activation", async (t) => {
+  const reader = await Reader.open(t, "single");
+  let release, activation;
+  waitForChapter = (id) => id === 2 && new Promise((done) => { release = done; });
+  activate = (readerSession) => {
+    activation = readerSession;
+    return { readerSession };
+  };
+  await reader.evaluate('document.getElementById("next-chapter-btn").click()');
+  await eventually(() => release);
+  await reader.evaluate('document.dispatchEvent(new Event("visibilitychange", { bubbles: true }))');
+  await eventually(() => activation);
+  release();
+  await reader.opened(2);
+  await reader.turnTo(5);
+  await eventually(() => saved[2]?.lastPage === 4);
+  assert.equal(orders[2].readerId, activation);
+});
+
 for (const mode of ["single", "double", "continuous"]) {
   test(`${mode}: leaving right after a page turn saves it`, { timeout: 20000 }, async (t) => {
     const reader = await Reader.open(t, mode);
@@ -237,7 +322,10 @@ for (const mode of ["single", "double", "continuous"]) {
     await call("Page.navigate", { url: "about:blank" }, reader.sessionId);
     await eventually(() => saves.length === 3);
     assert.deepEqual(saves[2], [1, 7, false]);
+    await eventually(() => saved[1]?.lastPage === 6);
     release();
+    await delay(200);
+    assert.equal(saved[1].lastPage, 6);
   });
 
   test(`${mode}: a completed chapter stays completed when going back`, { timeout: 20000 }, async (t) => {
@@ -378,4 +466,13 @@ test("nothing is saved for whoever signs in next", { timeout: 20000 }, async (t)
   await reader.turnTo(5, `localStorage.setItem("token", ${JSON.stringify(otherToken)}); history.back();`);
   await delay(700);
   assert.deepEqual(saves, []);
+});
+
+test("turning back before the debounce keeps completion", { timeout: 20000 }, async (t) => {
+  const reader = await Reader.open(t, "single");
+  await eventually(() => saves.length === 1);
+  await reader.turnTo(10);
+  await reader.turnTo(6);
+  await eventually(() => saved[1]?.lastPage === 5);
+  assert.equal(saved[1].isComplete, true);
 });

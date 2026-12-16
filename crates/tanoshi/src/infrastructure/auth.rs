@@ -20,6 +20,7 @@ const SESSION_LENGTH: Duration = Duration::from_secs(31 * 24 * 60 * 60);
 #[derive(Debug, Clone)]
 pub struct Claims {
     pub sub: i64,
+    pub account_id: i64,
     pub username: String,
     pub is_admin: bool,
     pub exp: usize,
@@ -30,6 +31,7 @@ pub struct Claims {
 #[derive(Serialize, Deserialize)]
 struct Session {
     sub: i64,
+    account_id: Option<i64>,
     /// Ties the token to the account and its current password.
     key: String,
     exp: usize,
@@ -55,6 +57,7 @@ fn now() -> Duration {
 pub fn issue_token(secret: &str, user: &User) -> Result<String> {
     let session = Session {
         sub: user.id,
+        account_id: Some(user.account_id),
         key: session_key(user),
         exp: (now() + SESSION_LENGTH).as_secs() as usize,
     };
@@ -85,8 +88,11 @@ pub async fn authenticate<R: UserRepository>(
         Err(UserError::UserNotFound) => return Ok(None),
         Err(error) => return Err(error),
     };
-    Ok((session.key == session_key(&user)).then_some(Claims {
+    let valid = session.key == session_key(&user)
+        && session.account_id.is_none_or(|id| id == user.account_id);
+    Ok(valid.then_some(Claims {
         sub: user.id,
+        account_id: user.account_id,
         username: user.username,
         is_admin: user.is_admin,
         exp: session.exp,

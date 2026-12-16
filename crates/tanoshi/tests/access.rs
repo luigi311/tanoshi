@@ -119,6 +119,7 @@ fn request(query: &str, is_admin: Option<bool>) -> Request {
     match is_admin {
         Some(is_admin) => Request::new(query).data(Claims {
             sub: 1,
+            account_id: 1,
             username: "user".into(),
             is_admin,
             exp: 0,
@@ -129,7 +130,8 @@ fn request(query: &str, is_admin: Option<bool>) -> Request {
 
 #[tokio::test]
 async fn operations_require_the_right_account() {
-    // Without services, a call that is let through fails for another reason.
+    // Operations that need a service fail after passing the guard.
+    // A reader activation can succeed without any services.
     let schema = SchemaBuilder::new().build();
     let mut public = BTreeSet::new();
     let mut admin = BTreeSet::new();
@@ -141,6 +143,11 @@ async fn operations_require_the_right_account() {
                 .next()
                 .await
                 .unwrap();
+            if name == "readerSession" && is_admin.is_some() {
+                assert!(response.errors.is_empty(), "{query}: {:?}", response.errors);
+                refused.push(false);
+                continue;
+            }
             let error = &response.errors.first().expect(&query).message;
             let is_refused = error == "Forbidden" || error.contains("please login");
             assert!(

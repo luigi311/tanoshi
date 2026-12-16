@@ -41,11 +41,10 @@ impl AppState {
         self.server_status.restart();
     }
 
-    /// The server accepted a sign-in, which confirms the session: shows the
-    /// pages right away instead of after the refresh.
-    pub fn signed_in(mut self) {
+    /// A local sign-out takes effect even when the refresh fails.
+    pub fn set_signed_in(mut self, signed_in: bool) {
         if let Some(mut status) = self.server_status() {
-            status.loggedin = true;
+            status.loggedin = signed_in;
             // This may still be the previous account's status.
             status.is_admin = false;
             self.last_status.set(Some(status.clone()));

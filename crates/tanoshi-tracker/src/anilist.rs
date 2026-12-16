@@ -82,6 +82,7 @@ impl From<Media> for TrackerManga {
                     tracker: NAME.to_string(),
                     tracker_manga_id: Some(other.id.to_string()),
                     tracker_manga_title: Some(title),
+                    entry_id: Some(status.id),
                     status: status.status.and_then(|s| match s {
                         MediaListStatus::Current => Some("reading".to_string()),
                         MediaListStatus::Planning => Some("plan_to_read".to_string()),
@@ -213,6 +214,7 @@ impl Tracker for AniList {
         &self,
         token: String,
         tracker_manga_id: i64,
+        previous: Option<&TrackerStatus>,
         status: Option<String>,
         score: Option<i64>,
         progress: Option<i64>,
@@ -233,10 +235,14 @@ impl Tracker for AniList {
         let completed_at =
             completed_at.map(|at| (at.year() as i64, at.month() as i64, at.day() as i64));
 
-        let id = self
-            .get_media_details(token.clone(), tracker_manga_id)
-            .await
-            .map(|res| res.media_list_entry.map(|entry| entry.id))?;
+        let id = match previous {
+            Some(status) => status.entry_id,
+            None => self
+                .get_media_details(token.clone(), tracker_manga_id)
+                .await?
+                .media_list_entry
+                .map(|entry| entry.id),
+        };
 
         self.save_entry(
             token,
@@ -417,8 +423,10 @@ impl AniList {
             )
             .await?;
 
-        debug!("res: {res:?}");
-
+        let saved = res["data"]["SaveMediaListEntry"]["id"].as_i64();
+        if !saved.is_some_and(|id| id > 0) || id.is_some() && saved != id {
+            return Err(anyhow!("AniList did not confirm the saved list entry").into());
+        }
         Ok(())
     }
 

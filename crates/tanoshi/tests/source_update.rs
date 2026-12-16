@@ -91,6 +91,12 @@ impl Fixture {
         fixture
     }
 
+    fn preferences(&self) -> PathBuf {
+        self.dir
+            .join("plugins/preferences")
+            .join(format!("{ID}.json"))
+    }
+
     fn service(&self) -> SourceService<SourceRepositoryImpl> {
         SourceService::new(SourceRepositoryImpl::new(self.manager.clone()))
     }
@@ -138,10 +144,14 @@ impl Fixture {
             .filter(|name| !name.starts_with(".tanoshi-staged-"))
             .collect::<Vec<_>>();
         files.sort();
-        // Where the plugin sorts depends on the platform's extension.
-        let mut expected = ["json", PLUGIN_EXTENSION].map(|ext| format!("test source.{ext}"));
-        expected.sort();
-        assert_eq!(files, expected);
+        assert_eq!(
+            files,
+            [
+                "preferences".to_string(),
+                format!("test source.{PLUGIN_EXTENSION}")
+            ]
+        );
+        assert!(self.preferences().is_file());
 
         let restarted = ExtensionManager::new(&plugins);
         restarted.load_all().await.unwrap();
@@ -216,6 +226,40 @@ async fn a_failed_update_keeps_the_installed_source() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_update_cannot_silently_discard_unreadable_preferences() {
+    let fixture = Fixture::new().await;
+    let path = fixture.preferences();
+    fs::write(&path, "{").unwrap();
+    fixture.publish("2.0.0", Some(plugin(ID, "2.0.0", "accept", NAME)));
+    assert!(
+        fixture
+            .update()
+            .await
+            .unwrap_err()
+            .contains("invalid preferences")
+    );
+    assert_eq!(pages(&fixture.manager).await, ["1.10.0", "saved"]);
+    let restarted = ExtensionManager::new(fixture.dir.join("plugins"));
+    restarted.load_all().await.unwrap();
+    assert_eq!(pages(&restarted).await, ["1.10.0", ""]);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "{");
+
+    restarted
+        .set_preferences(
+            ID,
+            vec![Input::Text {
+                name: "token".into(),
+                state: Some("repaired".into()),
+            }],
+        )
+        .await
+        .unwrap();
+    let repaired = ExtensionManager::new(fixture.dir.join("plugins"));
+    repaired.load_all().await.unwrap();
+    assert_eq!(pages(&repaired).await, ["1.10.0", "repaired"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_update_must_be_a_newer_version() {
     let fixture = Fixture::new().await;
     for version in ["1.9.0", "1.10.0"] {
@@ -233,14 +277,76 @@ async fn a_renamed_source_replaces_the_old_file() {
     fixture.publish_as("Renamed", "2.0.0", Some(renamed));
     fixture.update().await.unwrap();
 
-    let restarted = ExtensionManager::new(fixture.dir.join("plugins"));
+    let plugins = fixture.dir.join("plugins");
+    let restarted = ExtensionManager::new(&plugins);
     restarted.load_all().await.unwrap();
     for manager in [&fixture.manager, &restarted] {
         let sources = manager.list().await.unwrap();
         assert_eq!(sources.len(), 1);
         assert_eq!(sources[0].name, "Renamed");
-        assert_eq!(pages(manager).await[0], "2.0.0");
+        assert_eq!(pages(manager).await, ["2.0.0", "saved"]);
     }
+
+    // A version that already renamed the source used its new display name.
+    let stable = fixture.preferences();
+    let stale = plugins.join("test source.json");
+    fs::rename(&stable, &stale).unwrap();
+    let latest = fs::read_to_string(&stale)
+        .unwrap()
+        .replace("saved", "latest");
+    fs::write(plugins.join("renamed.json"), latest).unwrap();
+    let legacy = ExtensionManager::new(&plugins);
+    legacy.load_all().await.unwrap();
+    assert_eq!(pages(&legacy).await, ["2.0.0", "latest"]);
+    assert!(stable.is_file());
+
+    let restarted = ExtensionManager::new(&plugins);
+    restarted.load_all().await.unwrap();
+    assert_eq!(pages(&restarted).await, ["2.0.0", "latest"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_installed_source_migrates_its_legacy_preferences_on_startup() {
+    let fixture = Fixture::new().await;
+    let plugins = fixture.dir.join("plugins");
+    let legacy = plugins.join("test source.json");
+    fs::rename(fixture.preferences(), &legacy).unwrap();
+    fs::remove_dir(plugins.join("preferences")).unwrap();
+
+    let restarted = ExtensionManager::new(&plugins);
+    restarted.load_all().await.unwrap();
+    assert_eq!(pages(&restarted).await, ["1.10.0", "saved"]);
+    assert!(fixture.preferences().is_file());
+    assert!(!legacy.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reinstalling_a_renamed_source_keeps_its_settings() {
+    let fixture = Fixture::new().await;
+    fixture.publish_as(
+        "Renamed",
+        "2.0.0",
+        Some(plugin(ID, "2.0.0", "accept", "Renamed")),
+    );
+    fixture.update().await.unwrap();
+    fixture
+        .manager
+        .set_preferences(
+            ID,
+            vec![Input::Text {
+                name: "token".into(),
+                state: Some("latest".into()),
+            }],
+        )
+        .await
+        .unwrap();
+    fixture.service().uninstall_source(ID).await.unwrap();
+    fixture
+        .service()
+        .install_source(&fixture.repo_url, ID)
+        .await
+        .unwrap();
+    assert_eq!(pages(&fixture.manager).await, ["2.0.0", "latest"]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -261,4 +367,166 @@ async fn installing_a_source_does_not_replace_another_with_the_same_name() {
     let error = install.unwrap_err().to_string();
     assert!(error.contains("already used by Test Source (7)"), "{error}");
     fixture.assert_running("1.10.0").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reused_filename_does_not_shadow_another_sources_display_settings() {
+    for (startup, other_has_settings) in [(true, true), (true, false), (false, true)] {
+        let fixture = Fixture::new().await;
+        let plugins = fixture.dir.join("plugins");
+        fixture.publish_as(
+            "Renamed",
+            "2.0.0",
+            Some(plugin(ID, "2.0.0", "accept", "Renamed")),
+        );
+        fixture.update().await.unwrap();
+        fs::rename(fixture.preferences(), plugins.join("renamed.json")).unwrap();
+        // The file named "renamed" now identifies itself as "Other".
+        fs::write(
+            plugins.join(format!("renamed.{PLUGIN_EXTENSION}")),
+            plugin(8, "1.0.0", "accept", "Other"),
+        )
+        .unwrap();
+        let other = fs::read_to_string(plugins.join("renamed.json"))
+            .unwrap()
+            .replace("saved", "other");
+        if other_has_settings {
+            fs::write(plugins.join("other.json"), other).unwrap();
+        }
+
+        if startup {
+            let restarted = ExtensionManager::new(&plugins);
+            if !other_has_settings {
+                restarted.load("renamed").await.unwrap();
+            }
+            restarted.load_all().await.unwrap();
+            assert_eq!(pages(&restarted).await, ["2.0.0", "saved"]);
+            let expected = if other_has_settings { "other" } else { "" };
+            assert_eq!(
+                restarted.get_pages(8, String::new()).await.unwrap(),
+                ["1.0.0", expected]
+            );
+        } else {
+            fixture.publish_as(
+                "Renamed",
+                "3.0.0",
+                Some(plugin(ID, "3.0.0", "accept", "Renamed")),
+            );
+            fixture.update().await.unwrap();
+            assert_eq!(pages(&fixture.manager).await, ["3.0.0", "saved"]);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn saving_preferences_preserves_private_file_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new().await;
+    fs::set_permissions(fixture.preferences(), fs::Permissions::from_mode(0o600)).unwrap();
+    fixture
+        .manager
+        .set_preferences(
+            ID,
+            vec![Input::Text {
+                name: "token".into(),
+                state: Some("updated".into()),
+            }],
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::metadata(fixture.preferences())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_identity_probe_keeps_legacy_preferences_in_place() {
+    for (name, has_display) in [("unrelated", false), ("renamed", true), ("unrelated", true)] {
+        let fixture = Fixture::new().await;
+        fixture.publish_as(
+            "Renamed",
+            "2.0.0",
+            Some(plugin(ID, "2.0.0", "accept", "Renamed")),
+        );
+        fixture.update().await.unwrap();
+        let plugins = fixture.dir.join("plugins");
+        let original = plugins.join("test source.json");
+        fs::rename(fixture.preferences(), &original).unwrap();
+        fs::write(plugins.join(format!("{name}.{PLUGIN_EXTENSION}")), "broken").unwrap();
+        let display = plugins.join("renamed.json");
+        if has_display {
+            fs::write(
+                &display,
+                fs::read_to_string(&original)
+                    .unwrap()
+                    .replace("saved", "ambiguous"),
+            )
+            .unwrap();
+        }
+
+        let restarted = ExtensionManager::new(&plugins);
+        restarted.load("test source").await.unwrap();
+        assert_eq!(pages(&restarted).await, ["2.0.0", "saved"]);
+        fixture.publish_as(
+            "Renamed",
+            "3.0.0",
+            Some(plugin(ID, "3.0.0", "accept", "Renamed")),
+        );
+        fixture.update().await.unwrap();
+        assert_eq!(pages(&fixture.manager).await, ["3.0.0", "saved"]);
+        assert!(original.is_file());
+        assert!(!fixture.preferences().exists());
+        if has_display {
+            assert!(fs::read_to_string(display).unwrap().contains("ambiguous"));
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn another_filename_can_claim_the_same_display_preferences() {
+    let fixture = Fixture::new().await;
+    fixture.publish_as(
+        "Renamed",
+        "2.0.0",
+        Some(plugin(ID, "2.0.0", "accept", "Renamed")),
+    );
+    fixture.update().await.unwrap();
+    let plugins = fixture.dir.join("plugins");
+    let display = plugins.join("renamed.json");
+    fs::rename(fixture.preferences(), &display).unwrap();
+    fs::write(
+        plugins.join(format!("other.{PLUGIN_EXTENSION}")),
+        plugin(8, "1.0.0", "accept", "Renamed"),
+    )
+    .unwrap();
+
+    let restarted = ExtensionManager::new(&plugins);
+    restarted.load("test source").await.unwrap();
+    assert_eq!(pages(&restarted).await, ["2.0.0", ""]);
+    assert!(display.is_file());
+
+    fixture.publish_as(
+        "Renamed",
+        "3.0.0",
+        Some(plugin(ID, "3.0.0", "accept", "Renamed")),
+    );
+    fixture.update().await.unwrap();
+    assert_eq!(pages(&fixture.manager).await, ["3.0.0", ""]);
+    assert!(display.is_file());
+    assert!(!fixture.preferences().exists());
+
+    // The other source cannot take the file even if its filename matches.
+    fs::rename(
+        plugins.join(format!("other.{PLUGIN_EXTENSION}")),
+        plugins.join(format!("renamed.{PLUGIN_EXTENSION}")),
+    )
+    .unwrap();
+    restarted.load("renamed").await.unwrap();
+    assert!(display.is_file());
 }

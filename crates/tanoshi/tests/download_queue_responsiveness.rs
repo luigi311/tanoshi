@@ -170,6 +170,7 @@ impl Fixture {
             .data(config)
             .data(Claims {
                 sub: 1,
+                account_id: 1,
                 username: "queue-test-admin".into(),
                 is_admin: true,
                 exp: usize::MAX,
@@ -802,6 +803,7 @@ async fn queue_subscription_requires_an_administrator() {
             .schema
             .execute_stream(Request::new(SUBSCRIBE_QUERY).data(Claims {
                 sub: 2,
+                account_id: 2,
                 username: "reader".into(),
                 is_admin: false,
                 exp: usize::MAX,
@@ -1282,6 +1284,7 @@ async fn queue_repro_requires_admin_pause_and_valid_parameters() {
             .schema
             .execute(request.data(Claims {
                 sub: 2,
+                account_id: 2,
                 username: "reader".into(),
                 is_admin: false,
                 exp: usize::MAX,

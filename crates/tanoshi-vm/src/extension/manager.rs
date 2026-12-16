@@ -10,7 +10,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use bytes::Bytes;
 use fnv::FnvHashMap;
 use tanoshi_lib::prelude::{ChapterInfo, Input, Lang, MangaInfo, SourceInfo, Version};
@@ -208,16 +208,16 @@ fn cleanup_managed_libraries(dir: &Path) {
     }
 }
 
-/// A downloaded plugin, deleted unless it was moved into place.
-struct TemporaryPlugin(PathBuf);
+/// A staged file, deleted unless it was moved into place.
+struct TemporaryFile(PathBuf);
 
-impl Drop for TemporaryPlugin {
+impl Drop for TemporaryFile {
     fn drop(&mut self) {
         if let Err(error) = std::fs::remove_file(&self.0)
             && error.kind() != std::io::ErrorKind::NotFound
         {
             warn!(
-                "failed to remove downloaded extension {}: {error}",
+                "failed to remove temporary file {}: {error}",
                 self.0.display()
             );
         }
@@ -973,8 +973,7 @@ impl ExtensionManager {
             .error_for_status()?
             .bytes()
             .await?;
-        let temporary =
-            TemporaryPlugin(self.unique_managed_path(&plugin_path, INSTALL_TEMP_PREFIX)?);
+        let temporary = TemporaryFile(self.unique_managed_path(&plugin_path, INSTALL_TEMP_PREFIX)?);
         let mut file = tokio::fs::File::create(&temporary.0).await?;
         file.write_all(&contents).await?;
         // The content must be on disk before the file replaces a working one.
@@ -1058,7 +1057,12 @@ impl ExtensionManager {
                 "the downloaded version {new} is not newer than the installed version {old}"
             );
         }
-        self.apply_saved_preferences(entry).await?;
+        if let Some(preferences) = self
+            .read_preferences(source_id, installed.map(Arc::as_ref))
+            .await?
+        {
+            self.apply_preferences(entry, preferences).await?;
+        }
 
         let plugin_path = entry
             .plugin_path()
@@ -1127,24 +1131,131 @@ impl ExtensionManager {
         )))
     }
 
-    /// Applies the source's persisted preferences to a freshly loaded entry
-    /// before it is published in the source map.
-    async fn apply_saved_preferences(&self, entry: &Arc<SourceEntry>) -> Result<()> {
-        let source_name = entry.source_info.name.to_lowercase();
-        let Some(preferences) =
-            tokio::fs::read_to_string(self.dir.join(&source_name).with_extension("json"))
-                .await
-                .ok()
-                .and_then(|s| serde_json::from_str::<Vec<Input>>(&s).ok())
-        else {
-            return Ok(());
-        };
+    fn preferences_path(&self, source_id: i64) -> PathBuf {
+        self.dir
+            .join("preferences")
+            .join(format!("{source_id}.json"))
+    }
 
-        info!("set preferences for {source_name}");
+    fn display_preferences(&self, entry: &SourceEntry) -> PathBuf {
+        self.dir
+            .join(normalize_plugin_name(entry.source_name()))
+            .with_extension("json")
+    }
+
+    // A plugin's filename can outlive its display name. Resolve the current
+    // identity even if startup has not registered this file yet.
+    async fn preference_identity(&self, plugin: &Path) -> Result<Option<(i64, PathBuf)>> {
+        let identity = |entry: &SourceEntry| (entry.source_id, self.display_preferences(entry));
+        if let Some(entry) = self
+            .read()?
+            .values()
+            .find(|entry| entry.plugin_path() == Some(plugin))
+        {
+            return Ok(Some(identity(entry)));
+        }
+        let entry = match self.load_worker_from_path(plugin, plugin.to_owned()).await {
+            Ok(entry) => entry,
+            Err(error) => {
+                warn!(
+                    "cannot identify {} for preference migration: {error:#}",
+                    plugin.display()
+                );
+                return Ok(None);
+            }
+        };
+        if let Some(worker) = entry.worker() {
+            worker.shutdown().await;
+        }
+        Ok(Some(identity(&entry)))
+    }
+
+    async fn read_preferences(
+        &self,
+        source_id: i64,
+        installed: Option<&SourceEntry>,
+    ) -> Result<Option<Vec<Input>>> {
+        let path = self.preferences_path(source_id);
+        let mut saved_path = path.clone();
+        let mut ownership_known = true;
+        if let Some(installed) = installed
+            && !tokio::fs::try_exists(&path).await?
+        {
+            // Older versions saved edits under the display name even when
+            // an update kept the original library filename. Only trust names
+            // from the installed source, never from a downloaded candidate.
+            let original = self
+                .dir
+                .join(entry_plugin_name(installed))
+                .with_extension("json");
+            let display = self.display_preferences(installed);
+            let has_display = tokio::fs::try_exists(&display).await?;
+            let mut display_claimed = false;
+            let mut original_claimed = false;
+            // Another plugin can use either name even when its library has
+            // a different filename. Probe each installed identity only once.
+            if has_display || (display != original && tokio::fs::try_exists(&original).await?) {
+                let mut files = tokio::fs::read_dir(&self.dir).await?;
+                while let Some(file) = files.next_entry().await? {
+                    let candidate = file.path();
+                    if candidate
+                        .extension()
+                        .is_none_or(|ext| ext != PLUGIN_EXTENSION)
+                        || is_managed_library_name(&file.file_name().to_string_lossy())
+                        || Some(candidate.as_path()) == installed.plugin_path()
+                    {
+                        continue;
+                    }
+                    let Some((id, settings)) = self.preference_identity(&candidate).await? else {
+                        ownership_known = false;
+                        continue;
+                    };
+                    if id != source_id {
+                        display_claimed |= settings == display;
+                        original_claimed |= settings == original;
+                    }
+                }
+            }
+            if has_display && ownership_known && !display_claimed {
+                saved_path = display;
+            } else if original_claimed {
+                return Ok(None);
+            } else {
+                // An unknown identity still allows recovery by the installed
+                // filename, but the file must stay in place.
+                saved_path = original;
+            }
+        }
+        let saved = match tokio::fs::read(&saved_path).await {
+            Ok(saved) => saved,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(e).with_context(|| format!("cannot read {}", saved_path.display()));
+            }
+        };
+        let preferences = serde_json::from_slice(&saved)
+            .with_context(|| format!("invalid preferences in {}", saved_path.display()))?;
+        if saved_path != path && ownership_known {
+            let migrate = async {
+                tokio::fs::create_dir_all(self.dir.join("preferences")).await?;
+                tokio::fs::rename(&saved_path, &path).await
+            };
+            if let Err(error) = migrate.await {
+                warn!("cannot migrate {}: {error}", saved_path.display());
+            }
+        }
+        Ok(Some(preferences))
+    }
+
+    async fn apply_preferences(
+        &self,
+        entry: &Arc<SourceEntry>,
+        preferences: Vec<Input>,
+    ) -> Result<()> {
         self.call_blocking_mut_entry(
             entry.clone(),
             ExtensionCall {
-                operation: "load_preferences",
+                operation: "set_preferences",
                 timeout: self.options.metadata_timeout,
                 quarantine_on_panic: true,
             },
@@ -1154,8 +1265,7 @@ impl ExtensionManager {
             decode_unit,
             move |extension| extension.set_preferences(preferences),
         )
-        .await?;
-        Ok(())
+        .await
     }
 
     pub async fn load(&self, name: &str) -> Result<()> {
@@ -1167,11 +1277,18 @@ impl ExtensionManager {
             .load_worker_from_path(&plugin_path, plugin_path.clone())
             .await?;
 
-        if let Err(error) = self.apply_saved_preferences(&entry).await {
-            if let Some(worker) = entry.worker() {
-                worker.shutdown().await;
+        match self.read_preferences(entry.source_id, Some(&entry)).await {
+            Ok(Some(preferences)) => {
+                if let Err(error) = self.apply_preferences(&entry, preferences).await {
+                    if let Some(worker) = entry.worker() {
+                        worker.shutdown().await;
+                    }
+                    return Err(error);
+                }
             }
-            return Err(error);
+            Ok(None) => {}
+            // Keep the installed source available so its settings can be repaired.
+            Err(error) => warn!("loading {plugin_name} with default preferences: {error:#}"),
         }
         let replaced = self.insert_entry(entry)?;
         if let Some(worker) = replaced.as_ref().and_then(|entry| entry.worker()) {
@@ -1201,14 +1318,6 @@ impl ExtensionManager {
             replaced.queue.close();
         }
         Ok(replaced)
-    }
-
-    fn entry_for_plugin(&self, plugin_name: &str) -> Result<Option<Arc<SourceEntry>>> {
-        Ok(self
-            .read()?
-            .values()
-            .find(|entry| entry_plugin_name(entry) == plugin_name)
-            .cloned())
     }
 
     pub async fn unload(&self, source_id: i64) -> Result<()> {
@@ -1332,9 +1441,7 @@ impl ExtensionManager {
     }
 
     pub async fn set_preferences(&self, source_id: i64, preferences: Vec<Input>) -> Result<()> {
-        let initial_entry = self.entry(source_id)?;
-        let plugin_name = entry_plugin_name(&initial_entry);
-        drop(initial_entry);
+        let plugin_name = entry_plugin_name(self.entry(source_id)?.as_ref());
 
         // The task owns the lifecycle guard so caller cancellation cannot
         // let an install pass the save while its worker request is still in
@@ -1342,7 +1449,7 @@ impl ExtensionManager {
         let manager = self.clone();
         let task = tokio::spawn(async move {
             manager
-                .set_preferences_for_plugin(plugin_name, preferences)
+                .set_preferences_for_plugin(source_id, plugin_name, preferences)
                 .await
         });
         task.await
@@ -1351,36 +1458,32 @@ impl ExtensionManager {
 
     async fn set_preferences_for_plugin(
         &self,
+        source_id: i64,
         plugin_name: String,
         preferences: Vec<Input>,
     ) -> Result<()> {
         let lifecycle_lock = self.lifecycle_lock(&plugin_name)?;
         let _lifecycle_guard = lifecycle_lock.lock_owned().await;
-        let entry = self
-            .entry_for_plugin(&plugin_name)?
-            .ok_or_else(missing_source_error)?;
-        let source_name = entry.source_info.name.to_lowercase();
-        let extension_preferences = preferences.clone();
-        self.call_blocking_mut_entry(
-            entry.clone(),
-            ExtensionCall {
-                operation: "set_preferences",
-                timeout: self.options.metadata_timeout,
-                quarantine_on_panic: true,
-            },
-            WorkerRequest::SetPreferences {
-                preferences: extension_preferences.clone(),
-            },
-            decode_unit,
-            move |extension| extension.set_preferences(extension_preferences),
-        )
-        .await?;
-
-        tokio::fs::write(
-            self.dir.join(source_name).with_extension("json"),
-            serde_json::to_string_pretty(&preferences)?,
-        )
-        .await?;
+        let entry = self.entry(source_id)?;
+        ensure!(
+            entry_plugin_name(&entry) == plugin_name,
+            "source changed during preference save"
+        );
+        let path = self.preferences_path(source_id);
+        tokio::fs::create_dir_all(self.dir.join("preferences")).await?;
+        let temporary = TemporaryFile(self.unique_managed_path(&path, INSTALL_TEMP_PREFIX)?);
+        let mut file = tokio::fs::File::create_new(&temporary.0).await?;
+        match tokio::fs::metadata(&path).await {
+            Ok(existing) => file.set_permissions(existing.permissions()).await?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        file.write_all(&serde_json::to_vec_pretty(&preferences)?)
+            .await?;
+        file.flush().await?;
+        drop(file);
+        self.apply_preferences(&entry, preferences).await?;
+        tokio::fs::rename(&temporary.0, path).await?;
 
         Ok(())
     }
@@ -1714,7 +1817,7 @@ mod tests {
         preference_save.await.unwrap();
         assert_eq!(old_calls.load(Ordering::Relaxed), 0);
         assert_eq!(new_calls.load(Ordering::Relaxed), 1);
-        assert!(dir.join("race source.json").is_file());
+        assert!(dir.join("preferences/1.json").is_file());
 
         std::fs::remove_dir_all(dir).unwrap();
     }

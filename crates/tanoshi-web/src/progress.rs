@@ -5,7 +5,7 @@
 use std::{cell::RefCell, pin::pin};
 
 use dioxus::core::spawn_forever;
-use futures::future::{Either, select};
+use futures::future::{Either, FutureExt, LocalBoxFuture, Shared, ready, select};
 use gloo_timers::future::TimeoutFuture;
 
 use crate::{account, query, utils::report};
@@ -13,7 +13,49 @@ use crate::{account, query, utils::report};
 /// How long a save can take, as the next ones wait for it.
 const TIMEOUT_MS: u32 = 30_000;
 
+/// Page turns queued during reactivation share its request, even after navigation.
+pub type Session = Shared<LocalBoxFuture<'static, i64>>;
+
+pub fn active(id: i64) -> Session {
+    ready(id).boxed_local().shared()
+}
+
+/// A chapter response can arrive after a newer activation, or while it is in flight.
+pub fn with_chapter(current: Session, id: i64) -> Session {
+    current
+        .map(move |previous| previous.max(id))
+        .boxed_local()
+        .shared()
+}
+
+async fn activate() -> Result<i64, Box<dyn std::error::Error>> {
+    // Leave room for a retry and the save within the save timeout.
+    let request = pin!(query::reader_session());
+    match select(request, TimeoutFuture::new(TIMEOUT_MS / 3)).await {
+        Either::Left((result, _)) => result,
+        Either::Right(_) => Err("The server didn't resume your reader in time".into()),
+    }
+}
+
+pub fn resume(previous: Session) -> Session {
+    let session = async move {
+        if let Ok(id) = activate().await {
+            return id;
+        }
+        TimeoutFuture::new(250).await;
+        match report(activate().await, "") {
+            Some(id) => id,
+            None => previous.await,
+        }
+    }
+    .boxed_local()
+    .shared();
+    spawn_forever(session.clone().map(drop));
+    session
+}
+
 pub struct Progress {
+    pub session: Session,
     /// Who read it. Nothing is saved once someone else is signed in.
     pub user_id: Option<i64>,
     pub chapter_id: i64,
@@ -31,6 +73,7 @@ struct Saves {
 
 thread_local! {
     static SAVES: RefCell<Saves> = RefCell::default();
+    static SEQUENCE: std::cell::Cell<i64> = const { std::cell::Cell::new(0) };
 }
 
 pub fn save(mut progress: Progress) {
@@ -81,11 +124,29 @@ fn start(progress: Progress) {
         return;
     }
     SAVES.with_borrow_mut(|saves| saves.running += 1);
-    let request = query::update_page_read_at(
-        progress.chapter_id,
-        progress.page as i64,
-        progress.on_completion_error.is_some(),
-    );
+    // A page unload can flush another turn while both wait for the same ID.
+    let sequence = SEQUENCE.replace(SEQUENCE.get() + 1);
+    let complete = progress.on_completion_error.is_some();
+    let send = move |id| {
+        query::update_page_read_at(
+            id,
+            sequence,
+            progress.chapter_id,
+            progress.page as i64,
+            complete,
+        )
+    };
+    // Dispatch synchronously on page unload whenever we already have the ID.
+    let request = match progress.session.clone().now_or_never() {
+        Some(id) => Either::Left(send(id)),
+        None => Either::Right(async move {
+            let id = progress.session.await;
+            if !account::is_current(progress.user_id) {
+                return Ok(());
+            }
+            send(id).await
+        }),
+    };
     spawn_forever(async move {
         let result = match select(pin!(request), TimeoutFuture::new(TIMEOUT_MS)).await {
             Either::Left((result, _)) => result,

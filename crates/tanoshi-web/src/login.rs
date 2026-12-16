@@ -43,7 +43,7 @@ pub fn Login() -> Element {
             match result {
                 Ok(token) => {
                     account::save_token(&token);
-                    app.signed_in();
+                    app.set_signed_in(true);
                     navigator().push(Route::Root {});
                 }
                 Err(e) => snackbar::show(format!("Login failed: {e}")),

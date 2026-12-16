@@ -60,7 +60,8 @@ test("image updates preserve unrelated reader pages", { timeout: 60000 }, async 
         const results = {
           FetchServerStatus: { serverStatus: { activated: true, loggedin: loggedIn || signedIn, isAdmin: true, version: signedIn ? "signed-in" : "test" } },
           UserLogin: { login: "new-token" },
-          FetchChapter: { chapter: {
+          ReaderSession: { readerSession: Date.now() },
+          FetchChapter: { readerSession: Date.now(), chapter: {
             title: "Reader fixture", number: 1, prev: null, next: null,
             source: { id: 1, url: "https://fixture.invalid" },
             manga: { id: 1, title: "Reader fixture" },

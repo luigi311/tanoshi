@@ -134,6 +134,7 @@ struct PagedDom {
 /// Reader state shared by its parts through context.
 #[derive(Clone, Copy)]
 struct ReaderState {
+    session: CopyValue<progress::Session>,
     scope: ScopeId,
     target: Signal<(i64, Nav)>,
     chapter_id: Signal<i64>,
@@ -396,6 +397,7 @@ impl ReaderState {
             self.completion_sent.set(true);
         }
         progress::save(Progress {
+            session: self.session.peek().clone(),
             user_id: turn.user_id,
             chapter_id,
             page: turn.page,
@@ -430,10 +432,13 @@ impl ReaderState {
 
     async fn fetch_chapter(mut self, chapter_id: i64, nav: Nav) {
         let current_page = *self.current_page.peek();
-        let Some((result, progress_failed)) = report(query::fetch_chapter(chapter_id).await, "")
+        let Some((result, progress_failed, session)) =
+            report(query::fetch_chapter(chapter_id).await, "")
         else {
             return;
         };
+        let current = self.session.peek().clone();
+        self.session.set(progress::with_chapter(current, session));
         let settings = if *self.manga_id.peek() != result.manga.id {
             let settings = ReaderSettings::load(result.manga.id);
             self.settings.set(settings);
@@ -514,8 +519,14 @@ impl ReaderState {
         if completion_sent && chapter_end_in_view() {
             return;
         }
+        let user_id = account::user_id();
+        // A quick turn back can replace the pending page before it is saved.
+        let is_complete = is_complete
+            || self.pending_progress.peek().is_some_and(|(turn, _)| {
+                turn.chapter_id == chapter_id && turn.user_id == user_id && turn.is_complete
+            });
         let turn = PageTurn {
-            user_id: account::user_id(),
+            user_id,
             chapter_id,
             page,
             is_complete,
@@ -847,6 +858,7 @@ pub fn Reader(chapter_id: i64, page: i64) -> Element {
 fn ReaderPage(chapter_id: i64, page: usize) -> Element {
     let initial_settings = ReaderSettings::load(0);
     let mut reader = use_context_provider(|| ReaderState {
+        session: CopyValue::new(progress::active(0)),
         scope: current_scope_id(),
         target: Signal::new((chapter_id, Nav::None)),
         chapter_id: Signal::new(chapter_id),
@@ -930,6 +942,9 @@ fn ReaderPage(chapter_id: i64, page: usize) -> Element {
     use_window_listener_with("visibilitychange", true, move |_| {
         if document().hidden() {
             reader.flush_progress();
+        } else {
+            let previous = reader.session.peek().clone();
+            reader.session.set(progress::resume(previous));
         }
     });
     use_drop(move || {

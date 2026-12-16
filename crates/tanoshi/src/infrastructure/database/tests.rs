@@ -117,6 +117,7 @@ async fn repository_writers_wait_without_consuming_reader_capacity() {
     let history = HistoryRepositoryImpl::new(fixture.pool.clone());
     let tracker = TrackerRepositoryImpl::new(fixture.pool.clone(), None, None);
     let download = DownloadRepositoryImpl::new(fixture.pool.clone());
+    let account_id = user.get_user_by_id(1).await.unwrap().account_id;
     let jobs: Vec<BoxFuture<'static, anyhow::Result<()>>> = vec![
         Box::pin(async move {
             user.update_password(1, "uncommitted", "updated").await?;
@@ -152,13 +153,13 @@ async fn repository_writers_wait_without_consuming_reader_capacity() {
             Ok(())
         }),
         Box::pin(async move {
-            history.insert_history_chapter(1, 1, 3, false).await?;
+            history.insert_history_chapter(1, 1, 3, false, None).await?;
             Ok(())
         }),
         Box::pin(async move {
             tracker
                 .insert_tracker_credential(
-                    1,
+                    account_id,
                     "test",
                     Token {
                         token_type: "Bearer".into(),

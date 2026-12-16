@@ -173,6 +173,15 @@ impl Connection {
     }
 }
 
+fn account_id(token: &str) -> i64 {
+    let key = DecodingKey::from_secret(SECRET.as_bytes());
+    jsonwebtoken::decode::<Value>(token, &key, &Validation::default())
+        .unwrap()
+        .claims["account_id"]
+        .as_i64()
+        .unwrap()
+}
+
 const ME: &str = "{ me { username } }";
 const SIGNED_OUT: &str = "token not exists, please login";
 
@@ -206,6 +215,7 @@ async fn changing_the_password_ends_other_sessions() {
 
     // The caller gets a new session, and other users keep theirs.
     let here = data["changePassword"].as_str().unwrap();
+    assert_eq!(account_id(here), account_id(&elsewhere));
     assert_eq!(server.status(here).await, (true, false));
     assert_eq!(server.connect(here).await.me().await, "reader");
     assert_eq!(admin_connection.me().await, "admin");
@@ -281,8 +291,9 @@ async fn a_deleted_account_cannot_be_used_even_if_its_id_is() {
     assert_eq!(data["register"], id, "the ID is used again");
     assert_eq!(server.status(&reader).await, (false, false));
     assert_eq!(server.call(&reader, ME).await, Err(SIGNED_OUT.into()));
-    let reader = server.login("reader", "password").await.unwrap();
-    assert_eq!(server.status(&reader).await, (true, true));
+    let replacement = server.login("reader", "password").await.unwrap();
+    assert_ne!(account_id(&reader), account_id(&replacement));
+    assert_eq!(server.status(&replacement).await, (true, true));
     server.pool.close().await;
 }
 

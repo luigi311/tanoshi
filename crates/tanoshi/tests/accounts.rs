@@ -67,6 +67,7 @@ impl Fixture {
         if let Some(is_admin) = is_admin {
             request = request.data(Claims {
                 sub: 1,
+                account_id: 1,
                 username: "reader".into(),
                 is_admin,
                 exp: usize::MAX,

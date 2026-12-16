@@ -1,6 +1,7 @@
 use async_trait::async_trait;
 use sha2::{Digest, Sha256};
 use std::{
+    io::Write,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -13,6 +14,9 @@ use crate::domain::{
 const MAX_AGE: Duration = Duration::from_hours(10 * 24);
 const FILE_PREFIX: &str = "tanoshi-";
 const FILE_SUFFIX: &str = ".cache";
+const STAGING_PREFIX: &str = ".tanoshi-image-cache-";
+const STAGING_SUFFIX: &str = ".tmp";
+const STAGING_ID_LEN: usize = 16;
 
 /// Keys come from requests, so they must not be used as paths. The name also
 /// tells cleanup which files in the directory belong to the cache.
@@ -24,7 +28,21 @@ fn file_name(key: &str) -> String {
     format!("{FILE_PREFIX}{hash}{FILE_SUFFIX}")
 }
 
+fn staging_file(dir: &Path) -> std::io::Result<tempfile::NamedTempFile> {
+    tempfile::Builder::new()
+        .prefix(STAGING_PREFIX)
+        .rand_bytes(STAGING_ID_LEN)
+        .suffix(STAGING_SUFFIX)
+        .tempfile_in(dir)
+}
+
 fn is_cache_file(name: &str) -> bool {
+    if let Some(id) = name
+        .strip_prefix(STAGING_PREFIX)
+        .and_then(|name| name.strip_suffix(STAGING_SUFFIX))
+    {
+        return id.len() == STAGING_ID_LEN && id.bytes().all(|b| b.is_ascii_alphanumeric());
+    }
     name.strip_prefix(FILE_PREFIX)
         .and_then(|name| name.strip_suffix(FILE_SUFFIX))
         .is_some_and(|hash| {
@@ -44,8 +62,7 @@ impl ImageCacheRepositoryImpl {
         }
     }
 
-    /// Delete cached images that are too old. The directory may hold other
-    /// files, which are left alone.
+    /// Delete expired images and abandoned writes, leaving unrelated files alone.
     pub async fn remove_expired(&self) -> Result<(), ImageCacheRepositoryError> {
         let mut read_dir = tokio::fs::read_dir(&self.path).await?;
         while let Some(entry) = read_dir.next_entry().await? {
@@ -78,7 +95,21 @@ impl ImageCacheRepositoryImpl {
 impl ImageCacheRepository for ImageCacheRepositoryImpl {
     async fn set(&self, key: &str, image: &Image) -> Result<(), ImageCacheRepositoryError> {
         let encoded = postcard::to_allocvec(image)?;
-        tokio::fs::write(self.path.join(file_name(key)), encoded).await?;
+        let path = self.path.clone();
+        let name = file_name(key);
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            let mut tmp = staging_file(&path)?;
+            tmp.write_all(&encoded)?;
+            // Close the writer and clear the Windows temporary attribute.
+            // Unlike tempfile::persist, std::fs::rename can replace a file
+            // that another reader still has open on Windows.
+            let staged = tmp.into_temp_path().keep()?;
+            std::fs::rename(&staged, staged.with_file_name(name)).inspect_err(|_| {
+                let _ = std::fs::remove_file(&staged);
+            })
+        })
+        .await
+        .map_err(std::io::Error::other)??;
 
         Ok(())
     }
@@ -132,6 +163,65 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn replacing_an_open_image_keeps_the_old_reader_valid() {
+        use std::io::Read;
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = ImageCacheRepositoryImpl::new(dir.path());
+        let first = image();
+        repo.set("key", &first).await.unwrap();
+        let mut reader = File::open(dir.path().join(file_name("key"))).unwrap();
+
+        let second = Image {
+            data: Bytes::from_static(b"replacement"),
+            ..image()
+        };
+        repo.set("key", &second).await.unwrap();
+        assert_eq!(repo.get("key").await.unwrap().data, second.data);
+
+        let mut original = Vec::new();
+        reader.read_to_end(&mut original).unwrap();
+        assert_eq!(original, postcard::to_allocvec(&first).unwrap());
+    }
+
+    #[tokio::test]
+    async fn failed_replacement_removes_the_staged_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = ImageCacheRepositoryImpl::new(dir.path());
+        let destination = dir.path().join(file_name("key"));
+        fs::create_dir(&destination).unwrap();
+
+        assert!(repo.set("key", &image()).await.is_err());
+        assert!(destination.is_dir());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_replacements_only_expose_complete_images() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = ImageCacheRepositoryImpl::new(dir.path());
+        let first = image();
+        let second = Image {
+            data: Bytes::from(vec![7; 256 * 1024]),
+            ..image()
+        };
+        repo.set("key", &first).await.unwrap();
+        let replace = async |value: &Image| {
+            for _ in 0..10 {
+                repo.set("key", value).await.unwrap();
+            }
+        };
+        let read = async {
+            for _ in 0..20 {
+                let cached = repo.get("key").await.unwrap();
+                assert!(cached.data == first.data || cached.data == second.data);
+            }
+        };
+        tokio::join!(replace(&first), replace(&second), read);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
     /// A write that is still going or was cut short must not be shown.
     #[tokio::test]
     async fn partial_files_are_ignored() {
@@ -174,6 +264,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cleanup_removes_only_abandoned_cache_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = ImageCacheRepositoryImpl::new(dir.path());
+        let mut fresh = staging_file(dir.path()).unwrap();
+        fresh
+            .write_all(&postcard::to_allocvec(&image()).unwrap())
+            .unwrap();
+        assert!(repo.get("key").await.is_err());
+
+        // Simulate a process exit between keeping the staging file and renaming it.
+        let abandoned = staging_file(dir.path())
+            .unwrap()
+            .into_temp_path()
+            .keep()
+            .unwrap();
+        File::options()
+            .write(true)
+            .open(&abandoned)
+            .unwrap()
+            .set_modified(SystemTime::now() - MAX_AGE)
+            .unwrap();
+        repo.remove_expired().await.unwrap();
+
+        assert!(!abandoned.exists());
+        assert!(fresh.path().is_file());
+    }
+
+    #[tokio::test]
     async fn only_expired_cache_files_are_removed() {
         let dir = temp_cache_dir("expired");
         let repo = ImageCacheRepositoryImpl::new(&dir);
@@ -184,6 +302,10 @@ mod tests {
         let mut kept = vec![
             "tanoshi.db".to_string(),
             "tanoshi-notes.cache".to_string(),
+            ".tmpABC123".to_string(),
+            ".tanoshi-image-cache-notes.tmp".to_string(),
+            ".tanoshi-image-cache-0123456789abcde_.tmp".to_string(),
+            ".tanoshi-image-cache-0123456789abcdef.tmp.bak".to_string(),
             hash.clone(),
             format!("{hash}.cache"),
             format!("tanoshi-{hash}"),

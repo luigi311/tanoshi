@@ -8,18 +8,20 @@ use crate::{catalogue, catalogue_list, common::snackbar, migration, query, stora
 
 pub const TOKEN_KEY: &str = "token";
 
-/// The signed in user's id, read from the stored token. The server checks the
-/// token; this only tells accounts apart.
+/// Read the persistent account ID from the token to tell accounts apart.
+/// The server checks the token on every request.
 pub fn user_id() -> Option<i64> {
     #[derive(Deserialize)]
     struct Session {
         sub: i64,
+        // Absent from sessions issued before accounts had permanent IDs.
+        account_id: Option<i64>,
     }
     let token = query::current_token();
     let session = URL_SAFE_NO_PAD.decode(token.split('.').nth(1)?).ok()?;
     serde_json::from_slice::<Session>(&session)
         .ok()
-        .map(|session| session.sub)
+        .map(|session| session.account_id.unwrap_or(session.sub))
 }
 
 /// Whether data saved for `user_id` belongs to the signed in user.

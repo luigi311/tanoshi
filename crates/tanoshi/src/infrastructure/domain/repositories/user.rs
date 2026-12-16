@@ -66,6 +66,7 @@ impl UserRepository for UserRepositoryImpl {
             .into_iter()
             .map(|row| User {
                 id: row.get(0),
+                account_id: row.get("account_id"),
                 username: row.get(1),
                 password: row.get(2),
                 is_admin: row.get(3),
@@ -96,6 +97,7 @@ impl UserRepository for UserRepositoryImpl {
         while let Some(row) = stream.try_next().await? {
             users.push(User {
                 id: row.get(0),
+                account_id: row.get("account_id"),
                 username: row.get(1),
                 password: row.get(2),
                 is_admin: row.get(3),
@@ -118,6 +120,7 @@ impl UserRepository for UserRepositoryImpl {
 
         Ok(User {
             id: row.get(0),
+            account_id: row.get("account_id"),
             username: row.get(1),
             password: row.get(2),
             is_admin: row.get(3),
@@ -137,6 +140,7 @@ impl UserRepository for UserRepositoryImpl {
 
         Ok(User {
             id: row.get(0),
+            account_id: row.get("account_id"),
             username: row.get(1),
             password: row.get(2),
             is_admin: row.get(3),

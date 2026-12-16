@@ -77,9 +77,10 @@ where
         chapter_id: i64,
         page: i64,
         is_complete: bool,
+        save_order: Option<(i64, i64)>,
     ) -> Result<(), HistoryError> {
         self.repo
-            .insert_history_chapter(user_id, chapter_id, page, is_complete)
+            .insert_history_chapter(user_id, chapter_id, page, is_complete, save_order)
             .await?;
 
         Ok(())

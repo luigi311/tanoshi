@@ -39,26 +39,26 @@ struct SignIn {
 struct SignIns(Mutex<HashMap<(i64, String), SignIn>>);
 
 impl SignIns {
-    fn start(&self, user_id: i64, tracker: &str, session: Session, now: Instant) {
+    fn start(&self, account_id: i64, tracker: &str, session: Session, now: Instant) {
         let sign_in = SignIn {
             state: session.csrf_state.into_secret(),
             pkce_code_verifier: session.pkce_code_verifier,
             started_at: now,
         };
         let mut sign_ins = self.0.lock().unwrap();
-        sign_ins.insert((user_id, tracker.to_string()), sign_in);
+        sign_ins.insert((account_id, tracker.to_string()), sign_in);
     }
 
     /// Can only be done once. Another state doesn't end the sign in, as it can
     /// come from an older tab.
     fn finish(
         &self,
-        user_id: i64,
+        account_id: i64,
         tracker: &str,
         state: &str,
         now: Instant,
     ) -> Result<SignIn, TrackerError> {
-        let key = (user_id, tracker.to_string());
+        let key = (account_id, tracker.to_string());
         let mut sign_ins = self.0.lock().unwrap();
         if sign_ins
             .get(&key)
@@ -143,11 +143,11 @@ where
     }
 
     /// Returns the address where the user can sign in.
-    pub fn login_start(&self, user_id: i64, tracker: &str) -> Result<String, TrackerError> {
+    pub fn login_start(&self, account_id: i64, tracker: &str) -> Result<String, TrackerError> {
         let session = self.repo.get_authorize_url(tracker)?;
         let authorize_url = session.authorize_url.clone();
         self.sign_ins
-            .start(user_id, tracker, session, Instant::now());
+            .start(account_id, tracker, session, Instant::now());
 
         Ok(authorize_url)
     }
@@ -155,6 +155,7 @@ where
     pub async fn login_end(
         &self,
         user_id: i64,
+        account_id: i64,
         tracker: &str,
         code: String,
         state: &str,
@@ -162,7 +163,7 @@ where
         // Otherwise a link could connect the user to someone else's account.
         let sign_in = self
             .sign_ins
-            .finish(user_id, tracker, state, Instant::now())?;
+            .finish(account_id, tracker, state, Instant::now())?;
         let token = self
             .repo
             .exchange_code(tracker, code, sign_in.pkce_code_verifier)
@@ -172,7 +173,7 @@ where
         let locks = self.locks(user_id, tracker)?;
         let _lock = locks.change.lock().await;
         self.repo
-            .insert_tracker_credential(user_id, tracker, token)
+            .insert_tracker_credential(account_id, tracker, token)
             .await?;
         // What was read while signed out is sent to whichever account signs in.
         self.notify_new_progress();
@@ -214,7 +215,7 @@ where
     where
         F: Future<Output = Result<T, TrackerRepositoryError>>,
     {
-        let token = self.repo.get_user_tracker_token(tracker, user_id).await?;
+        let (account_id, token) = self.repo.get_user_tracker_token(tracker, user_id).await?;
         let refused = token.access_token.clone();
         match call(token).await {
             Err(TrackerRepositoryError::Unauthorized) => {}
@@ -224,18 +225,25 @@ where
         let locks = self.locks(user_id, tracker)?;
         let lock = locks.refresh.lock().await;
         // Another request can have refreshed it already.
-        let mut token = self.repo.get_user_tracker_token(tracker, user_id).await?;
+        let (current, mut token) = self.repo.get_user_tracker_token(tracker, user_id).await?;
+        if current != account_id {
+            return Err(TrackerRepositoryError::Unauthorized.into());
+        }
         if token.access_token == refused {
             let new = self
                 .repo
                 .refresh_token(tracker, &token.refresh_token)
                 .await?;
             // Fails if the user signed out meanwhile. A new sign in is kept.
-            token = self.repo.get_user_tracker_token(tracker, user_id).await?;
+            let (current, saved) = self.repo.get_user_tracker_token(tracker, user_id).await?;
+            if current != account_id {
+                return Err(TrackerRepositoryError::Unauthorized.into());
+            }
+            token = saved;
             if token.access_token == refused {
                 token = new;
                 self.repo
-                    .insert_tracker_credential(user_id, tracker, token.clone())
+                    .insert_tracker_credential(account_id, tracker, token.clone())
                     .await?;
             }
         }
@@ -357,14 +365,14 @@ where
         let status = self
             .fetch_tracker_status(user_id, tracker, manga_id)
             .await?;
-        let sent = status.and_then(|status| status.num_chapters_read);
+        let sent = status.as_ref().and_then(|status| status.num_chapters_read);
         if sent.is_none_or(|sent| sent < pending.progress) {
-            // The user may have corrected it while others were sent.
-            let still_pending = self.repo.get_pending_progress(tracker).await?;
-            if !still_pending.contains(pending) {
+            // A correction or unlink may have superseded this item.
+            if !self.repo.is_pending(tracker, pending).await? {
                 return Ok(());
             }
             let update = TrackerStatusUpdate {
+                previous: status,
                 progress: Some(pending.progress),
                 ..Default::default()
             };
@@ -388,20 +396,24 @@ where
         let locks = self.locks(user_id, tracker)?;
         let _lock = locks.change.lock().await;
         // A chapter that is finished during the change is still sent.
-        let mut replaced = vec![];
-        if update.progress.is_some() {
-            replaced = self.repo.get_pending_progress(tracker).await?;
-            replaced.retain(|pending| {
-                pending.user_id == user_id && pending.tracker_manga_id == tracker_manga_id
-            });
+        let correcting = update.progress.is_some();
+        if correcting {
+            self.repo
+                .begin_correction(user_id, tracker, &tracker_manga_id)
+                .await?;
         }
         self.update_tracker_status(user_id, tracker, &tracker_manga_id, update)
             .await
             .inspect_err(|e| {
                 warn!("update tracker status for manga {tracker_manga_id} on {tracker} failed: {e}")
             })?;
-        for pending in &replaced {
-            self.repo.clear_pending_progress(tracker, pending).await?;
+        if correcting {
+            self.repo
+                .finish_correction(user_id, tracker, &tracker_manga_id)
+                .await?;
+            // A worker may already have read the old pending value before
+            // it waited for this correction to release the lock.
+            self.notify_new_progress();
         }
 
         Ok(())

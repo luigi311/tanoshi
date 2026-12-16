@@ -102,11 +102,12 @@ impl TrackerRepository for TrackerRepositoryImpl {
 
     async fn insert_tracker_credential(
         &self,
-        user_id: i64,
+        account_id: i64,
         tracker: &str,
         token: Token,
     ) -> Result<(), TrackerRepositoryError> {
-        sqlx::query(
+        // A user may have been deleted while the tracker exchanged the code.
+        let result = sqlx::query(
             r#"INSERT INTO tracker_credential(
                 user_id,
                 tracker,
@@ -114,21 +115,24 @@ impl TrackerRepository for TrackerRepositoryImpl {
                 expires_in,
                 access_token,
                 refresh_token
-            ) VALUES (?, ?, ?, ?, ?, ?)
+            ) SELECT id, ?, ?, ?, ?, ? FROM user WHERE account_id = ?
             ON CONFLICT(user_id, tracker) DO UPDATE SET
             token_type = excluded.token_type,
             expires_in = excluded.expires_in,
             access_token = excluded.access_token,
             refresh_token = excluded.refresh_token"#,
         )
-        .bind(user_id)
         .bind(tracker)
         .bind(token.token_type)
         .bind(token.expires_in)
         .bind(token.access_token)
         .bind(token.refresh_token)
+        .bind(account_id)
         .execute(self.pool.write())
         .await?;
+        if result.rows_affected() == 0 {
+            return Err(TrackerRepositoryError::Unauthorized);
+        }
 
         Ok(())
     }
@@ -137,21 +141,26 @@ impl TrackerRepository for TrackerRepositoryImpl {
         &self,
         tracker: &str,
         user_id: i64,
-    ) -> Result<Token, TrackerRepositoryError> {
+    ) -> Result<(i64, Token), TrackerRepositoryError> {
         let row = sqlx::query(
-            r#"SELECT token_type, access_token, refresh_token, expires_in FROM tracker_credential WHERE user_id = ? AND tracker = ?"#,
+            r#"SELECT token_type, access_token, refresh_token, expires_in, account_id
+               FROM tracker_credential JOIN user ON user.id = user_id
+               WHERE user_id = ? AND tracker = ?"#,
         )
         .bind(user_id)
         .bind(tracker)
         .fetch_one(self.pool.read())
         .await?;
 
-        Ok(Token {
-            token_type: row.get(0),
-            access_token: row.get(1),
-            refresh_token: row.get(2),
-            expires_in: row.get(3),
-        })
+        Ok((
+            row.get(4),
+            Token {
+                token_type: row.get(0),
+                access_token: row.get(1),
+                refresh_token: row.get(2),
+                expires_in: row.get(3),
+            },
+        ))
     }
 
     async fn delete_user_tracker_login(
@@ -287,6 +296,7 @@ impl TrackerRepository for TrackerRepositoryImpl {
             .update_tracker_status(
                 token.to_string(),
                 tracker_manga_id,
+                update.previous.as_ref(),
                 update.status,
                 update.score,
                 update.progress,
@@ -327,6 +337,64 @@ impl TrackerRepository for TrackerRepositoryImpl {
         Ok(rows)
     }
 
+    async fn is_pending(
+        &self,
+        tracker: &str,
+        pending: &PendingProgress,
+    ) -> Result<bool, TrackerRepositoryError> {
+        Ok(sqlx::query_scalar(
+            r#"SELECT EXISTS(SELECT 1 FROM tracker_manga
+                WHERE user_id = ? AND tracker = ? AND tracker_manga_id = ?
+                    AND pending_progress = ?)"#,
+        )
+        .bind(pending.user_id)
+        .bind(tracker)
+        .bind(&pending.tracker_manga_id)
+        .bind(pending.progress)
+        .fetch_one(self.pool.read())
+        .await?)
+    }
+
+    async fn begin_correction(
+        &self,
+        user_id: i64,
+        tracker: &str,
+        tracker_manga_id: &str,
+    ) -> Result<(), TrackerRepositoryError> {
+        // Leave pending_progress intact in case the request fails or is
+        // cancelled. Zero means no chapters have arrived since it began.
+        sqlx::query(
+            r#"UPDATE tracker_manga SET progress_during_change = 0
+            WHERE user_id = ? AND tracker = ? AND tracker_manga_id = ?"#,
+        )
+        .bind(user_id)
+        .bind(tracker)
+        .bind(tracker_manga_id)
+        .execute(self.pool.write())
+        .await?;
+        Ok(())
+    }
+
+    async fn finish_correction(
+        &self,
+        user_id: i64,
+        tracker: &str,
+        tracker_manga_id: &str,
+    ) -> Result<(), TrackerRepositoryError> {
+        sqlx::query(
+            r#"UPDATE tracker_manga SET pending_progress = NULLIF(progress_during_change, 0),
+                progress_during_change = NULL
+            WHERE user_id = ? AND tracker = ? AND tracker_manga_id = ?
+                AND progress_during_change IS NOT NULL"#,
+        )
+        .bind(user_id)
+        .bind(tracker)
+        .bind(tracker_manga_id)
+        .execute(self.pool.write())
+        .await?;
+        Ok(())
+    }
+
     async fn clear_pending_progress(
         &self,
         tracker: &str,
@@ -334,7 +402,7 @@ impl TrackerRepository for TrackerRepositoryImpl {
     ) -> Result<(), TrackerRepositoryError> {
         sqlx::query(
             r#"
-            UPDATE tracker_manga SET pending_progress = NULL
+            UPDATE tracker_manga SET pending_progress = NULL, progress_during_change = NULL
             WHERE user_id = ? AND tracker = ? AND tracker_manga_id = ?
                 AND pending_progress = ?"#,
         )

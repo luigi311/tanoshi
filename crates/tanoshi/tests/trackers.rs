@@ -149,6 +149,7 @@ async fn fake_anilist(tracker: &Shared) -> String {
         let request = if is_write { "write" } else { "read" };
         tracker.refusal(request, &headers).unwrap_or_else(|| {
             if is_write {
+                assert_eq!(body["variables"]["id"], 5);
                 tracker.progress = body["variables"]["progress"].as_i64().unwrap();
                 return Json(json!({ "data": { "SaveMediaListEntry": { "id": 5 } } }))
                     .into_response();
@@ -245,6 +246,7 @@ impl Fixture {
     async fn call(&self, query: String) -> Result<Value, String> {
         let request = Request::new(query).data(Claims {
             sub: 1,
+            account_id: 1,
             username: "reader".into(),
             is_admin: false,
             exp: usize::MAX,
@@ -595,7 +597,7 @@ async fn a_correction_wins_from_progress_that_is_being_sent() {
 #[tokio::test]
 async fn a_chapter_finished_during_a_correction_is_kept() {
     for tracker in TRACKERS {
-        for earlier in [None, Some(9)] {
+        for (earlier, finished) in [(None, 10), (Some(9), 10), (Some(10), 9), (Some(9), 9)] {
             let fixture = Fixture::new().await;
             if let Some(chapter) = earlier {
                 fixture.complete(chapter).await;
@@ -605,14 +607,35 @@ async fn a_chapter_finished_during_a_correction_is_kept() {
 
             let read = async {
                 fixture.wait_until_delayed(tracker).await;
-                fixture.complete(10).await;
+                fixture.complete(finished).await;
             };
             let (corrected, ()) = tokio::join!(fixture.set_progress(tracker, 1), read);
 
             corrected.unwrap();
-            assert_eq!(fixture.pending(tracker).await, Some(10));
+            assert_eq!(fixture.pending(tracker).await, Some(finished));
         }
     }
+}
+
+#[tokio::test]
+async fn a_worker_waiting_for_a_correction_rechecks_the_pending_chapter() {
+    let tracker = "myanimelist";
+    let fixture = Fixture::new().await;
+    fixture.use_only(tracker).await;
+    fixture.complete(10).await;
+    fixture.tracker(tracker, |state| state.delay = Duration::from_millis(300));
+
+    let read = async {
+        fixture.wait_until_delayed(tracker).await;
+        fixture.complete(9).await;
+        assert_eq!(fixture.pending(tracker).await, Some(10));
+        // The worker sees 10 but has to wait for the correction to finish.
+        worker::trackers::start(&fixture.tracker_svc, Duration::from_secs(60));
+    };
+    let (corrected, ()) = tokio::join!(fixture.set_progress(tracker, 1), read);
+    corrected.unwrap();
+    fixture.wait_until_sent(tracker).await;
+    assert_eq!(fixture.tracker(tracker, |state| state.progress), 9);
 }
 
 #[tokio::test]
@@ -688,4 +711,49 @@ async fn a_tracker_that_is_down_does_not_hide_the_other() {
         assert_eq!(status["error"].is_string(), is_down);
         assert_eq!(status["numChaptersRead"].is_null(), is_down);
     }
+}
+
+#[tokio::test]
+async fn anilist_must_confirm_the_write_before_pending_progress_is_cleared() {
+    let fixture = Fixture::new().await;
+    let tracker = "anilist";
+    fixture.complete(9).await;
+    fixture.refuse(
+        tracker,
+        StatusCode::OK,
+        json!({"data":{"Media":{"id":2,"mediaListEntry":{"id":5,"progress":3}}}}),
+    );
+    fixture.refuse(
+        tracker,
+        StatusCode::OK,
+        json!({"data":{"SaveMediaListEntry":null}}),
+    );
+    assert!(!fixture.tracker_svc.send_progress(tracker).await);
+    assert_eq!(fixture.requests(tracker), ["read", "write"]);
+    assert_eq!(fixture.pending(tracker).await, Some(9));
+
+    assert!(fixture.tracker_svc.send_progress(tracker).await);
+    assert_eq!(fixture.requests(tracker), ["read", "write"]);
+    assert_eq!(fixture.pending(tracker).await, None);
+}
+
+#[tokio::test]
+async fn a_delayed_completion_still_reaches_the_tracker() {
+    let fixture = Fixture::new().await;
+    let session = fixture.call("{ readerSession }".into()).await.unwrap()["readerSession"]
+        .as_i64()
+        .unwrap();
+    for (sequence, page, complete) in [(2, 5, false), (1, 9, true)] {
+        fixture.call(format!(
+            "mutation {{ updatePageReadAt(chapterId: 9, page: {page}, isComplete: {complete}, readerId: {session}, sequence: {sequence}) }}"
+        )).await.unwrap();
+    }
+    let saved: (i64, bool) = sqlx::query_as(
+        "SELECT last_page, is_complete FROM user_history WHERE user_id = 1 AND chapter_id = 9",
+    )
+    .fetch_one(fixture.pool.read())
+    .await
+    .unwrap();
+    assert_eq!(saved, (5, true));
+    assert_eq!(fixture.pending("anilist").await, Some(9));
 }

@@ -29,16 +29,25 @@ type Worker = DownloadWorker<
     LibraryRepositoryImpl,
 >;
 
-/// An image with this text in it, as far as the worker can tell.
+fn pixel(format: image::ImageFormat) -> Vec<u8> {
+    let mut file = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(1, 1)
+        .write_to(&mut file, format)
+        .unwrap();
+    file.into_inner()
+}
+
+/// A real GIF with the test's page identifier appended.
 fn image(content: &str) -> Bytes {
-    Bytes::from(format!("GIF89a{content}"))
+    static GIF: std::sync::LazyLock<Vec<u8>> =
+        std::sync::LazyLock::new(|| pixel(image::ImageFormat::Gif));
+    Bytes::from([GIF.as_slice(), content.as_bytes()].concat())
 }
 
 fn page_text(zip: &mut ZipArchive<File>, index: usize) -> String {
-    let mut page = String::new();
-    let mut file = zip.by_index(index).unwrap();
-    file.read_to_string(&mut page).unwrap();
-    page.strip_prefix("GIF89a").unwrap().to_string()
+    let mut page = Vec::new();
+    zip.by_index(index).unwrap().read_to_end(&mut page).unwrap();
+    String::from_utf8(page.strip_prefix(image("").as_ref()).unwrap().to_vec()).unwrap()
 }
 
 type ImageHandler = Arc<dyn Fn(String) -> Result<Bytes> + Send + Sync>;
@@ -1579,23 +1588,118 @@ async fn downloading_again_renames_only_the_pages_that_changed() {
     assert_ne!(bad[1], good[1]);
 }
 
-const PNG: &[u8] = b"\x89PNG\r\n\x1a\n";
-const JPEG: &[u8] = b"\xff\xd8\xff\xe0";
-const WEBP: &[u8] = b"RIFF\0\0\0\0WEBPVP8 ";
-const AVIF: &[u8] = b"\0\0\0\x18ftypavif\0\0\0\0avifmif1";
+#[test]
+fn svg_doctypes_are_supported_without_custom_entities() {
+    let svg = br#"<?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE svg PUBLIC "-//W3C//DTD SVG 1.1//EN" "http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd">
+        <svg width="100" height="100" xmlns="http://www.w3.org/2000/svg"><circle cx="50" cy="50" r="30"/></svg>"#;
+    assert_eq!(image_extension(svg).unwrap(), "svg");
+    let entities = br#"<!DOCTYPE svg [<!ENTITY label "text">]><svg>&label;</svg>"#;
+    assert!(image_extension(entities).is_err());
+}
+
+#[test]
+fn validate_every_frame_of_a_sixteen_bit_grayscale_apng() {
+    let mut data = Vec::new();
+    {
+        let mut encoder = png::Encoder::new(&mut data, 2, 1);
+        encoder.set_color(png::ColorType::Grayscale);
+        encoder.set_depth(png::BitDepth::Sixteen);
+        encoder.set_animated(2, 0).unwrap();
+        let mut writer = encoder.write_header().unwrap();
+        writer.write_image_data(&[0, 0, 255, 255]).unwrap();
+        writer.write_image_data(&[255, 255, 0, 0]).unwrap();
+        writer.finish().unwrap();
+    }
+    assert_eq!(image_extension(&data).unwrap(), "png");
+    let second = data.windows(4).position(|bytes| bytes == b"fdAT").unwrap();
+    data[second + 8] ^= 0xff;
+    assert!(image::load_from_memory(&data).is_ok());
+    assert!(image_extension(&data).is_err());
+}
+
+#[tokio::test]
+async fn a_truncated_second_frame_invalidates_the_entire_animation() {
+    let mut gif = Vec::new();
+    {
+        let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif);
+        for value in [0, 255] {
+            let frame = image::RgbaImage::from_pixel(32, 32, image::Rgba([value, 0, 0, 255]));
+            encoder.encode_frame(image::Frame::new(frame)).unwrap();
+        }
+    }
+    assert_eq!(image_extension(&gif).unwrap(), "gif");
+    gif.truncate(gif.len() - 8);
+    assert!(
+        image::load_from_memory(&gif).is_ok(),
+        "first frame is intact"
+    );
+    // The ZIP itself is intact, so recovery must also check the later frame.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("partial.cbz");
+    let mut archive = ZipWriter::new(File::create(&path).unwrap());
+    archive
+        .start_file("0000_page.gif", SimpleFileOptions::default())
+        .unwrap();
+    archive.write_all(&gif).unwrap();
+    drop(archive.finish().unwrap());
+    assert!(Worker::open_archive(&path, true).await.is_err());
+    assert_rejected_replacement(Bytes::from(gif)).await;
+}
+
+#[tokio::test]
+async fn a_truncated_jpeg_scan_cannot_replace_a_download() {
+    let image = image::RgbImage::from_fn(256, 256, |x, y| {
+        image::Rgb([x as u8, y as u8, (x ^ y) as u8])
+    });
+    let mut file = std::io::Cursor::new(Vec::new());
+    image.write_to(&mut file, image::ImageFormat::Jpeg).unwrap();
+    let jpeg = Bytes::from(file.into_inner());
+    assert_eq!(image_extension(&jpeg).unwrap(), "jpg");
+    assert!(image_extension(&jpeg[..jpeg.len() - 2]).is_err());
+    let half = jpeg.slice(..jpeg.len() / 2);
+    // Truncate the compressed scan, leaving the JPEG headers intact.
+    assert!(half.windows(2).any(|marker| marker == [0xff, 0xda]));
+    assert_rejected_replacement(half).await;
+}
+
+async fn assert_rejected_replacement(bytes: Bytes) {
+    let (fixture, _) = downloaded_chapter("1 - Chapter [1].cbz").await;
+    let original = reader_pages(&fixture).await;
+    let handler: ImageHandler = Arc::new(move |_| Ok(bytes.clone()));
+    let (mut worker, _) = fixture
+        .worker_with_pages(Some(handler), vec!["https://example.test/page".into()])
+        .await;
+    queue_first_chapter(&mut worker).await.unwrap();
+    assert!(worker.download().await.is_err());
+    assert_eq!(reader_pages(&fixture).await, original);
+    assert_eq!(
+        fixture.repo.get_download_queue(&[1]).await.unwrap()[0].downloaded,
+        0
+    );
+}
 
 #[test]
 fn page_names_have_the_extension_of_the_image() {
+    let png = pixel(image::ImageFormat::Png);
+    let jpeg = pixel(image::ImageFormat::Jpeg);
+    let webp = pixel(image::ImageFormat::WebP);
+    let avif = include_bytes!("../../../tests/fixtures/white.avif");
     let svg = b"<?xml version=\"1.0\"?><svg/>";
     let html = b"<!DOCTYPE html><html><svg/></html>";
     let text = b"<main>Too many requests <svg/></main>";
     let xml = b"<?xml version=\"1.0\"?><Error/>";
     for (address, data, expected) in [
-        ("1", PNG, Some("png")),
-        ("image.php?id=1.jpg", JPEG, Some("jpg")),
-        ("v1.2/page", WEBP, Some("webp")),
-        ("1.jpg", AVIF, Some("avif")),
+        ("1", png.as_slice(), Some("png")),
+        ("image.php?id=1.jpg", &jpeg, Some("jpg")),
+        ("v1.2/page", &webp, Some("webp")),
+        ("1.jpg", avif, Some("avif")),
         ("1", svg, Some("svg")),
+        ("1.jpg", &png[..8], None),
+        ("1.jpg", &jpeg[..jpeg.len() / 2], None),
+        ("1.jpg", &webp[..16], None),
+        ("1.jpg", &avif[..24], None),
+        ("1.jpg", b"<svg>", None),
         ("1.jpg", html, None),
         ("1.jpg", text, None),
         ("1.jpg", xml, None),
@@ -1637,11 +1741,86 @@ async fn pages_can_be_read_whatever_their_address_is() {
 }
 
 #[tokio::test]
+async fn repeated_invalid_pages_do_not_block_the_queue() {
+    let (fixture, _) = downloaded_chapter("1 - Chapter [1].cbz").await;
+    let original = reader_pages(&fixture).await;
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counter = attempts.clone();
+    let broken: ImageHandler = Arc::new(move |url| {
+        if url.ends_with("bad.png") {
+            counter.fetch_add(1, Ordering::Relaxed);
+            return Ok(Bytes::from_static(b"invalid image"));
+        }
+        Ok(image(&url))
+    });
+    let (mut worker, tx) = fixture
+        .worker_with_pages(Some(broken), vec!["https://example.test/bad.png".into()])
+        .await;
+    queue_first_chapter(&mut worker).await.unwrap();
+    let (mut other, _) = fixture
+        .worker_with_pages(None, vec!["https://example.test/good.png".into()])
+        .await;
+    let second = other.chapter_repo.get_chapter_by_id(2).await.unwrap();
+    other.insert_to_queue(&second).await.unwrap();
+    let task = tokio::spawn(worker.run());
+    // finish_chapter records the path before it removes the queue entry.
+    let finished = tokio::time::timeout(Duration::from_secs(3), async {
+        while !fixture
+            .repo
+            .get_download_queue(&[2])
+            .await
+            .unwrap()
+            .is_empty()
+        {
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    task.abort();
+    let _ = task.await;
+    drop(tx);
+    finished.expect("a later chapter should finish without intervention");
+    assert!(
+        fixture
+            .repo
+            .get_chapter_downloaded_path(2)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(attempts.load(Ordering::Relaxed), 3);
+    assert_eq!(reader_pages(&fixture).await, original);
+    let queue = fixture.repo.get_download_queue(&[]).await.unwrap();
+    assert_eq!(queue.len(), 1);
+    assert!(queue[0].failed);
+    assert_eq!(queue[0].downloaded, 0);
+    assert!(
+        !other.download().await.unwrap(),
+        "restart must skip failed chapters"
+    );
+
+    queue_first_chapter(&mut other).await.unwrap();
+    assert!(other.download().await.unwrap());
+    assert!(
+        fixture
+            .repo
+            .get_download_queue(&[])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        reader_pages(&fixture).await,
+        [image("https://example.test/good.png")]
+    );
+}
+
+#[tokio::test]
 async fn a_page_that_is_not_an_image_does_not_replace_the_download() {
     let (fixture, _) = downloaded_chapter("1 - Chapter [1].cbz").await;
     let original = reader_pages(&fixture).await;
     let pages = vec!["https://example.test/0.jpg".to_string()];
-    let error_page: ImageHandler = Arc::new(|_| Ok(Bytes::from("<html>Too many requests</html>")));
+    let error_page: ImageHandler = Arc::new(|_| Ok(Bytes::from_static(b"\x89PNG\r\n\x1a\n")));
     let (mut worker, _) = fixture
         .worker_with_pages(Some(error_page), pages.clone())
         .await;
@@ -1660,8 +1839,8 @@ async fn a_page_that_is_not_an_image_does_not_replace_the_download() {
 
 #[tokio::test]
 async fn a_chapter_with_unreadable_pages_is_not_finished() {
-    // The first page was saved without an extension, and maybe not recorded.
-    for recorded in [0, 1] {
+    // A previous worker could save a truncated image with a valid ZIP checksum.
+    for (recorded, name) in [(0, "0000_0"), (1, "0000_0"), (1, "0000_0.png")] {
         let (fixture, _) = downloaded_chapter("1 - Chapter [1].cbz").await;
         let pages = ["0", "1"].map(|name| format!("https://example.test/{name}"));
         let (mut worker, _) = fixture.worker_with_pages(None, pages.to_vec()).await;
@@ -1670,8 +1849,8 @@ async fn a_chapter_with_unreadable_pages_is_not_finished() {
             .dir
             .join("Test source/Manga/1 - Chapter [1].temp.cbz");
         let mut zip = ZipWriter::new(File::create(tmp).unwrap());
-        zip.start_file("0000_0", SimpleFileOptions::default())
-            .unwrap();
+        zip.start_file(name, SimpleFileOptions::default()).unwrap();
+        zip.write_all(b"\x89PNG\r\n\x1a\n").unwrap();
         zip.finish().unwrap();
         fixture.mark_pages(1, recorded).await;
 

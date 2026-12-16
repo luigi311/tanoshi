@@ -33,11 +33,15 @@ pub fn clear() {
 
 /// The message shown after a migration. A tracker is only mentioned when the old
 /// manga's link was dropped for a different one.
-pub fn summary(matched: i64, read: i64, replaced_trackers: &[String]) -> String {
+pub fn summary(matched: i64, read: i64, ambiguous: i64, replaced_trackers: &[String]) -> String {
     let mut message = "Migration complete.".to_string();
     if read > 0 {
         let chapters = if read == 1 { "chapter" } else { "chapters" };
         message.push_str(&format!(" {matched} of {read} read {chapters} matched."));
+    }
+    if ambiguous > 0 {
+        let matches = if ambiguous == 1 { "match" } else { "matches" };
+        message.push_str(&format!(" Skipped {ambiguous} ambiguous {matches}."));
     }
     if !replaced_trackers.is_empty() {
         let names: Vec<_> = replaced_trackers

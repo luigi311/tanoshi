@@ -14,8 +14,11 @@ use crate::{
             page::Page,
         },
         services::{
-            chapter::ChapterService, history::HistoryService, library::LibraryService,
-            manga::MangaService, tracker::TrackerService,
+            chapter::ChapterService,
+            history::HistoryService,
+            library::{LibraryError, LibraryService},
+            manga::MangaService,
+            tracker::TrackerService,
         },
     },
     infrastructure::{
@@ -46,6 +49,8 @@ pub struct MangaMigration {
     pub read_chapters: i64,
     /// How many of those the destination also has.
     pub matched_chapters: i64,
+    /// Read chapters skipped because the match was not one-to-one.
+    pub ambiguous_chapters: i64,
     /// Trackers linked to a different entry on each manga. The destination's
     /// link was kept.
     pub replaced_trackers: Vec<String>,
@@ -56,6 +61,18 @@ pub struct LibraryRoot;
 
 #[Object(guard = "UserGuard", cache_control(max_age = 30, private))]
 impl LibraryRoot {
+    /// Increasing ID for a reader activation. Older clients used random 31-bit IDs.
+    #[graphql(cache_control(no_cache))]
+    async fn reader_session(&self) -> i64 {
+        use std::sync::atomic::{AtomicI64, Ordering};
+        static LAST: AtomicI64 = AtomicI64::new(0);
+        let now = chrono::Utc::now().timestamp_micros();
+        let previous = LAST.update(Ordering::Relaxed, Ordering::Relaxed, |last| {
+            now.max(last + 1)
+        });
+        now.max(previous + 1)
+    }
+
     async fn library(
         &self,
         ctx: &Context<'_>,
@@ -254,17 +271,13 @@ impl LibraryMutationRoot {
             return Err("cannot migrate a manga to itself".into());
         }
 
-        // Make sure the destination chapters exist so read progress has
-        // something to map onto.
-        ctx.data::<ChapterService<ChapterRepositoryImpl>>()?
-            .fetch_chapters_by_manga_id(
-                to_source_id,
-                &to_manga.path,
-                to_manga.id,
-                Some(claims.sub),
-                true,
-            )
+        let listed = ctx
+            .data::<ChapterService<ChapterRepositoryImpl>>()?
+            .refresh_chapters(to_source_id, &to_manga.path, to_manga.id)
             .await?;
+        if listed == 0 {
+            return Err(LibraryError::EmptyDestination.into());
+        }
 
         let migration = ctx
             .data::<LibraryService<LibraryRepositoryImpl>>()?
@@ -275,6 +288,7 @@ impl LibraryMutationRoot {
             manga_id: to_manga.id,
             read_chapters: migration.read_chapters,
             matched_chapters: migration.matched_chapters,
+            ambiguous_chapters: migration.ambiguous_chapters,
             replaced_trackers: migration.replaced_trackers,
         })
     }
@@ -285,13 +299,22 @@ impl LibraryMutationRoot {
         #[graphql(desc = "chapter id")] chapter_id: i64,
         #[graphql(desc = "page")] page: i64,
         #[graphql(desc = "is_complete")] is_complete: bool,
+        #[graphql(desc = "Reader activation ID from readerSession, or a legacy random ID")]
+        reader_id: Option<i64>,
+        #[graphql(desc = "Increasing save number within the reader session")] sequence: Option<i64>,
     ) -> Result<u64> {
         let claims = ctx
             .data::<Claims>()
             .map_err(|_| "token not exists, please login")?;
 
         ctx.data::<HistoryService<ChapterRepositoryImpl, HistoryRepositoryImpl>>()?
-            .insert_chapter_to_history(claims.sub, chapter_id, page, is_complete)
+            .insert_chapter_to_history(
+                claims.sub,
+                chapter_id,
+                page,
+                is_complete,
+                reader_id.zip(sequence),
+            )
             .await?;
 
         if is_complete {

@@ -12,7 +12,7 @@ const { after, before, beforeEach, test } = require("node:test");
 const dist = path.resolve(process.env.TANOSHI_WEB_DIST || path.join(__dirname, "../dist/public"));
 const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const tokenOf = (id, key = "") => ["header", Buffer.from(JSON.stringify({ sub: id, key, exp: 1 })).toString("base64url"), "signature"].join(".");
+const tokenOf = (id, key = "", account_id = id) => ["header", Buffer.from(JSON.stringify({ sub: id, key, account_id, exp: 1 })).toString("base64url"), "signature"].join(".");
 const userOf = (token) => token ? JSON.parse(Buffer.from(token.split(".")[1], "base64url")).sub : null;
 const accounts = { alice: 1, bob: 2 };
 const sources = [1, 2].map((id) => ({ id, name: `Source ${id}`, version: "test", icon: "" }));
@@ -304,6 +304,12 @@ test("a global search only opens for the account that searched", async (t) => {
   await tab.until("document.querySelectorAll('.source-item').length === 2");
   assert.doesNotMatch(await tab.evaluate("document.body.innerText"), /private words/);
 
+  // SQLite can give the same row id to a new account.
+  await tab.evaluate(`localStorage.setItem('token', '${tokenOf(1, "replacement", 42)}')`);
+  await tab.open("/catalogue");
+  await tab.until("document.querySelectorAll('.source-item').length === 2");
+  assert.doesNotMatch(await tab.evaluate("document.body.innerText"), /private words/);
+
   // Nothing saved over it, so it is still hers until she signs out.
   await tab.evaluate(`localStorage.setItem('token', '${tokenOf(1)}')`);
   await tab.open("/catalogue");
@@ -315,6 +321,10 @@ test("a global search only opens for the account that searched", async (t) => {
   await tab.evaluate("document.querySelector('.uninstall-btn').click()");
   await tab.until("location.pathname === '/login'");
   assert.doesNotMatch(await tab.stored(), /private words/);
+  await tab.evaluate("history.back()");
+  await delay(300);
+  assert.equal(await tab.evaluate("location.pathname"), "/login");
+  assert.equal(await tab.evaluate("!!document.querySelector('.uninstall-btn')"), false);
 });
 
 test("other tabs forget the previous account too", async (t) => {
