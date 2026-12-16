@@ -2,6 +2,8 @@
 extern crate log;
 
 pub mod myanimelist;
+use std::time::Duration;
+
 use chrono::NaiveDateTime;
 pub use myanimelist::MyAnimeList;
 
@@ -11,7 +13,7 @@ pub use anilist::AniList;
 use async_trait::async_trait;
 // Its types are part of this crate's interface.
 pub use oauth2;
-use oauth2::{CsrfToken, PkceCodeVerifier};
+use oauth2::{CsrfToken, PkceCodeVerifier, RefreshToken, RequestTokenError};
 use serde::Deserialize;
 use thiserror::Error;
 
@@ -25,13 +27,24 @@ pub type OAuthClient = oauth2::basic::BasicClient<
     oauth2::EndpointSet,    // token url
 >;
 
+/// Limits a whole request, so that a tracker that doesn't answer can't hold it
+/// up forever.
+const TIMEOUT: Duration = Duration::from_secs(30);
+
+fn api_http_client() -> Result<reqwest::Client, Error> {
+    Ok(reqwest::ClientBuilder::new()
+        .timeout(TIMEOUT)
+        .build()
+        .map_err(|e| anyhow::anyhow!("{e}"))?)
+}
+
 /// Build the http client used for token exchanges. Redirects are disabled as
 /// recommended by oauth2 to prevent SSRF via the token endpoint, and a total
 /// timeout keeps a stalled token endpoint from hanging exchanges forever.
 fn oauth_http_client() -> Result<oauth2::reqwest::Client, Error> {
     Ok(oauth2::reqwest::ClientBuilder::new()
         .redirect(oauth2::reqwest::redirect::Policy::none())
-        .timeout(std::time::Duration::from_secs(30))
+        .timeout(TIMEOUT)
         .build()
         .map_err(|e| anyhow::anyhow!("{e}"))?)
 }
@@ -56,6 +69,25 @@ pub struct Token {
     pub expires_in: i64,
     pub access_token: String,
     pub refresh_token: String,
+}
+
+/// A refused refresh token is [`Error::Unauthorized`]: the user has to sign in
+/// again.
+async fn refresh_token(
+    oauth_client: &OAuthClient,
+    http_client: &oauth2::reqwest::Client,
+    refresh_token: String,
+) -> Result<Token, Error> {
+    let token = oauth_client
+        .exchange_refresh_token(&RefreshToken::new(refresh_token))
+        .request_async(http_client)
+        .await
+        .map_err(|e| match e {
+            RequestTokenError::ServerResponse(_) => Error::Unauthorized,
+            e => anyhow::anyhow!("{e}").into(),
+        })?;
+    let token_str = serde_json::to_string(&token).map_err(|e| anyhow::anyhow!("{e}"))?;
+    Ok(serde_json::from_str(&token_str).map_err(|e| anyhow::anyhow!("{e}"))?)
 }
 
 #[derive(Debug, Clone)]

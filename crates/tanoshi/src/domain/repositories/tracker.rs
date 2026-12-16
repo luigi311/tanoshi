@@ -18,6 +18,9 @@ pub enum TrackerRepositoryError {
 
 #[async_trait]
 pub trait TrackerRepository: Send + Sync {
+    /// The trackers that the server is set up for.
+    fn trackers(&self) -> Vec<&'static str>;
+
     fn get_authorize_url(&self, tracker: &str) -> Result<Session, TrackerRepositoryError>;
 
     async fn exchange_code(

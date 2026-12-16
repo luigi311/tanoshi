@@ -40,6 +40,10 @@ impl TrackerRepositoryImpl {
 
 #[async_trait]
 impl TrackerRepository for TrackerRepositoryImpl {
+    fn trackers(&self) -> Vec<&'static str> {
+        self.clients.keys().copied().collect()
+    }
+
     fn get_authorize_url(&self, tracker: &str) -> Result<Session, TrackerRepositoryError> {
         let session = self
             .clients

@@ -1,14 +1,14 @@
 use anyhow::{anyhow, Result};
 use async_trait::async_trait;
-use chrono::NaiveDateTime;
+use chrono::{NaiveDate, NaiveDateTime};
 use oauth2::{
     basic::BasicClient, AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken,
-    PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, RefreshToken, TokenUrl,
+    PkceCodeChallenge, PkceCodeVerifier, RedirectUrl, TokenUrl,
 };
-use reqwest::StatusCode;
+use reqwest::{RequestBuilder, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 
-use crate::{oauth_http_client, Error, OAuthClient, Tracker, TrackerManga, TrackerStatus};
+use crate::{api_http_client, oauth_http_client, Error, OAuthClient, Tracker, TrackerManga, TrackerStatus};
 
 use super::{Session, Token};
 
@@ -20,8 +20,14 @@ pub struct MyListStatus {
     pub status: Option<String>,
     pub score: i64,
     pub num_chapters_read: i64,
-    pub start_date: Option<NaiveDateTime>,
-    pub finish_date: Option<NaiveDateTime>,
+    pub start_date: Option<String>,
+    pub finish_date: Option<String>,
+}
+
+/// MyAnimeList can also send only the year or the month; those are left out.
+fn parse_date(date: String) -> Option<NaiveDateTime> {
+    let date: NaiveDate = date.parse().ok()?;
+    Some(date.into())
 }
 
 #[derive(Debug, Default, Clone, Deserialize)]
@@ -59,8 +65,8 @@ impl From<Manga> for TrackerManga {
                     status: status.status,
                     num_chapters_read: Some(status.num_chapters_read),
                     score: Some(status.score),
-                    start_date: status.start_date,
-                    finish_date: status.finish_date,
+                    start_date: status.start_date.and_then(parse_date),
+                    finish_date: status.finish_date.and_then(parse_date),
                 })
             } else {
                 Some(TrackerStatus {
@@ -86,6 +92,7 @@ pub struct GetMangaListResponse {
 
 #[derive(Debug, Clone)]
 pub struct MyAnimeList {
+    pub api_url: String,
     pub oauth_client: OAuthClient,
     // oauth2 re-exports its own reqwest (used for token exchanges); the API
     // client is this crate's reqwest.
@@ -132,14 +139,7 @@ impl Tracker for MyAnimeList {
     }
 
     async fn refresh_token(&self, refresh_token: String) -> Result<Token, Error> {
-        let token = self
-            .oauth_client
-            .exchange_refresh_token(&RefreshToken::new(refresh_token))
-            .request_async(&self.oauth_http_client)
-            .await
-            .map_err(|e| anyhow!("{e}"))?;
-        let token_str = serde_json::to_string(&token).map_err(|e| anyhow!("{e}"))?;
-        Ok(serde_json::from_str(&token_str).map_err(|e| anyhow!("{e}"))?)
+        crate::refresh_token(&self.oauth_client, &self.oauth_http_client, refresh_token).await
     }
 
     async fn search_manga(
@@ -227,9 +227,10 @@ impl MyAnimeList {
             .set_redirect_uri(redirect_url);
 
         Ok(Self {
+            api_url: "https://api.myanimelist.net/v2".to_string(),
             oauth_client: client,
             oauth_http_client: oauth_http_client()?,
-            api_client: reqwest::Client::new(),
+            api_client: api_http_client()?,
         })
     }
 
@@ -241,9 +242,9 @@ impl MyAnimeList {
         offset: i64,
         fields: String,
     ) -> Result<Vec<Manga>, Error> {
-        let res: GetMangaListResponse = self
+        let request = self
             .api_client
-            .get("https://api.myanimelist.net/v2/manga")
+            .get(format!("{}/manga", self.api_url))
             .bearer_auth(token)
             .query(&[
                 ("q", q),
@@ -251,16 +252,9 @@ impl MyAnimeList {
                 ("nsfw", "true".to_string()),
                 ("limit", format!("{limit}")),
                 ("offset", format!("{offset}")),
-            ])
-            .send()
-            .await
-            .map_err(|e| {
-                if e.status() == Some(StatusCode::UNAUTHORIZED) {
-                    Error::Unauthorized
-                } else {
-                    Error::Other(anyhow!("{e}"))
-                }
-            })?
+            ]);
+        let res: GetMangaListResponse = send(request)
+            .await?
             .json()
             .await
             .map_err(|e| anyhow!("{e}"))?;
@@ -273,22 +267,13 @@ impl MyAnimeList {
         tracker_manga_id: String,
         fields: String,
     ) -> Result<Manga, Error> {
-        let res: Manga = self
+        let request = self
             .api_client
-            .get(format!(
-                "https://api.myanimelist.net/v2/manga/{tracker_manga_id}"
-            ))
+            .get(format!("{}/manga/{tracker_manga_id}", self.api_url))
             .bearer_auth(token)
-            .query(&[("fields", &fields)])
-            .send()
-            .await
-            .map_err(|e| {
-                if e.status() == Some(StatusCode::UNAUTHORIZED) {
-                    Error::Unauthorized
-                } else {
-                    Error::Other(anyhow!("{e}"))
-                }
-            })?
+            .query(&[("fields", &fields)]);
+        let res: Manga = send(request)
+            .await?
             .json()
             .await
             .map_err(|e| anyhow!("{e}"))?;
@@ -302,22 +287,28 @@ impl MyAnimeList {
         tracker_manga_id: String,
         params: &T,
     ) -> Result<(), Error> {
-        self.api_client
+        let request = self
+            .api_client
             .patch(format!(
-                "https://api.myanimelist.net/v2/manga/{tracker_manga_id}/my_list_status"
+                "{}/manga/{tracker_manga_id}/my_list_status",
+                self.api_url
             ))
             .bearer_auth(token)
-            .form(params)
-            .send()
-            .await
-            .map_err(|e| {
-                if e.status() == Some(StatusCode::UNAUTHORIZED) {
-                    Error::Unauthorized
-                } else {
-                    Error::Other(anyhow!("{e}"))
-                }
-            })?;
+            .form(params);
+        send(request).await?;
 
         Ok(())
+    }
+}
+
+/// Sends a request to the API and checks that MyAnimeList accepted it.
+async fn send(request: RequestBuilder) -> Result<Response, Error> {
+    let response = request.send().await.map_err(|e| anyhow!("{e}"))?;
+    match response.status() {
+        StatusCode::UNAUTHORIZED => Err(Error::Unauthorized),
+        status if !status.is_success() => {
+            Err(anyhow!("MyAnimeList refused the request: {status}").into())
+        }
+        _ => Ok(response),
     }
 }
