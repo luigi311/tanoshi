@@ -15,7 +15,7 @@ use axum::{
     routing::post,
 };
 use serde_json::{Value, json};
-use tanoshi_notifier::{Notifier, gotify::Gotify};
+use tanoshi_notifier::{Message, Notifier, gotify::Gotify};
 use tokio::{net::TcpStream, sync::mpsc, time::sleep};
 
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -263,6 +263,7 @@ async fn gotify_only_sends_the_token_to_its_own_host() {
     let target = Router::new().fallback(move |headers: HeaderMap, body: String| async move {
         let token = headers["X-Gotify-Key"].to_str().unwrap().to_string();
         sender.send((token, body)).unwrap();
+        Json(json!({ "id": 1 }))
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -274,7 +275,11 @@ async fn gotify_only_sends_the_token_to_its_own_host() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let gotify = Gotify::new(format!("http://{}", listener.local_addr().unwrap()));
         tokio::spawn(async move { axum::serve(listener, redirect).await.unwrap() });
-        let sent = gotify.send_notification("token", "Text").await;
+        let message = Message {
+            body: "Text",
+            ..Default::default()
+        };
+        let sent = gotify.send("token", &message).await;
         assert_eq!(sent.is_ok(), allowed, "{host}: {sent:?}");
     }
     let expected = (
@@ -291,21 +296,19 @@ async fn gotify_gets_the_token_outside_the_address() {
     let handler = move |uri: Uri, headers: HeaderMap, Json(body): Json<Value>| async move {
         let token = headers["X-Gotify-Key"].to_str().unwrap().to_string();
         sender.send((uri.to_string(), token, body)).unwrap();
+        Json(json!({ "id": 1 }))
     };
     let router = Router::new().route("/message", post(handler));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let gotify = Gotify::new(format!("http://{}", listener.local_addr().unwrap()));
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
-    gotify.send_notification("token", "Text").await.unwrap();
-    gotify
-        .send_notification_with_title("token", "Title", "Text")
-        .await
-        .unwrap();
-    gotify
-        .send_notification_with_title_and_url("token", "Title", "Text", "http://link", "Read")
-        .await
-        .unwrap();
+    let (title, link) = (Some("Title"), Some(("http://link", "Read")));
+    for (title, link) in [(None, None), (title, None), (title, link)] {
+        let body = "Text";
+        let message = Message { title, body, link };
+        gotify.send("token", &message).await.unwrap();
+    }
 
     let click = json!({ "client::notification": { "click": { "url": "http://link" } } });
     for body in [

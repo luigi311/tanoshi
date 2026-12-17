@@ -217,15 +217,10 @@ impl ChapterRepository for ChapterRepositoryImpl {
         })
     }
 
-    async fn get_new_chapters(
-        &self,
-        manga_id: Option<i64>,
-    ) -> Result<Vec<Chapter>, ChapterRepositoryError> {
+    async fn get_new_chapters(&self) -> Result<Vec<Chapter>, ChapterRepositoryError> {
         let rows = select_chapters(
-            "WHERE id IN (SELECT chapter_id FROM new_chapter) AND manga_id = COALESCE(?, manga_id)
-            ORDER BY manga_id, number DESC",
+            "WHERE id IN (SELECT chapter_id FROM new_chapter) ORDER BY manga_id, number DESC",
         )
-        .bind(manga_id)
         .fetch_all(self.pool.read())
         .await?;
 

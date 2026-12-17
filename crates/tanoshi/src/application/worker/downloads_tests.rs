@@ -19,7 +19,7 @@ use crate::infrastructure::{
         chapter::ChapterRepositoryImpl, download::DownloadRepositoryImpl,
         manga::MangaRepositoryImpl,
     },
-    notification,
+    notification::Notification,
 };
 
 type Worker = DownloadWorker<ChapterRepositoryImpl, DownloadRepositoryImpl, MangaRepositoryImpl>;
@@ -246,7 +246,7 @@ impl Fixture {
             MangaRepositoryImpl::new(self.pool.clone()),
             self.repo.clone(),
             ext,
-            notification::Builder::new(UserRepositoryImpl::new(self.pool.clone())).finish(),
+            Notification::new(UserRepositoryImpl::new(self.pool.clone()), None),
             rx,
         );
         (worker, tx)

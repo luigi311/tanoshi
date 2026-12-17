@@ -6,8 +6,11 @@ use std::{
 };
 
 use anyhow::Result;
+use axum::{Json, Router, extract::State, routing::post};
 use bytes::Bytes;
+use serde_json::{Value, json};
 use tanoshi_lib::prelude::{ChapterInfo, Extension, Input, Lang, MangaInfo, SourceInfo};
+use tanoshi_notifier::{Message, Notifier, gotify::Gotify};
 use tanoshi_vm::prelude::Source;
 
 use crate::application::worker::downloads::Command as DownloadCommand;
@@ -17,7 +20,7 @@ use crate::infrastructure::{
     domain::repositories::{
         chapter::ChapterRepositoryImpl, library::LibraryRepositoryImpl, manga::MangaRepositoryImpl,
     },
-    notification,
+    notification::Channel,
 };
 
 const DAY: i64 = 86_400;
@@ -138,7 +141,7 @@ impl Fixture {
             MangaRepositoryImpl::new(pool.clone()),
             ChapterRepositoryImpl::new(pool.clone()),
             extensions,
-            notification::Builder::new(UserRepositoryImpl::new(pool.clone())).finish(),
+            Notification::new(UserRepositoryImpl::new(pool.clone()), None),
             String::new(),
             broadcast_tx,
             Some(DownloadService::new(
@@ -168,22 +171,23 @@ impl Fixture {
             .worker
             .check_library(None, "test", RequestPriority::High);
         result.await.unwrap();
-        self.announced()
+        self.announced().await
     }
 
     /// Refreshes the manga as its own page does.
     async fn refresh(&mut self, listed: impl IntoIterator<Item = Listed>) -> Vec<i64> {
         self.list(listed);
         self.worker.check_manga(1).await.unwrap();
-        self.announced()
+        self.announced().await
     }
 
     fn list(&self, listed: impl IntoIterator<Item = Listed>) {
         *self.listed.lock().unwrap() = listed.into_iter().collect();
     }
 
-    /// The chapter numbers that were announced since the last call.
-    fn announced(&mut self) -> Vec<i64> {
+    /// Announces the new chapters and returns their numbers.
+    async fn announced(&mut self) -> Vec<i64> {
+        self.worker.announce_new_chapters().await.unwrap();
         let mut announced = vec![];
         while let Ok(update) = self.updates.try_recv() {
             announced.push(update.chapter.number as i64);
@@ -320,7 +324,7 @@ async fn library_scans_find_the_first_release_once() {
                 .worker
                 .check_library(user_id, "test", RequestPriority::High);
             result.await.unwrap();
-            assert_eq!(fixture.announced(), expected, "user: {user_id:?}");
+            assert_eq!(fixture.announced().await, expected, "user: {user_id:?}");
         }
         fixture.pool.close().await;
     }
@@ -380,7 +384,7 @@ async fn a_manga_that_could_not_be_checked_is_an_error() {
         result.await.unwrap_err().to_string()
     };
     assert_eq!(scan(&fixture).await, "1 of 2 manga couldn't be checked");
-    assert_eq!(fixture.announced(), [2]);
+    assert_eq!(fixture.announced().await, [2]);
 
     let error = fixture.worker.check_manga(2).await.unwrap_err();
     assert!(error.to_string().contains("no chapter list"), "{error}");
@@ -414,12 +418,10 @@ async fn saved_chapters_stay_new_until_they_are_announced() {
         .execute(fixture.pool.write())
         .await
         .unwrap();
-    assert!(fixture.announced().is_empty());
 
     // As after a restart.
     for expected in [(4..=40).collect(), vec![]] {
-        fixture.worker.announce_new_chapters(None).await.unwrap();
-        assert_eq!(fixture.announced(), expected);
+        assert_eq!(fixture.announced().await, expected);
         assert_eq!(
             fixture.requested_downloads().await,
             (5..=40).collect::<Vec<_>>()
@@ -430,14 +432,153 @@ async fn saved_chapters_stay_new_until_they_are_announced() {
         Ok(DownloadCommand::Download)
     ));
 
-    // A library scan finds what was saved without it.
-    fixture.save((1..=41).map(chapter)).await;
-    assert_eq!(fixture.update_list((1..=41).map(chapter)).await, [41]);
+    // The worker also finds what was saved without it.
+    let announced = async {
+        fixture.save((1..=41).map(chapter)).await;
+        let chapters = &fixture.worker.chapter_repo;
+        while !chapters.get_new_chapters().await.unwrap().is_empty() {
+            time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::select! {
+        _ = fixture.worker.announce() => unreachable!(),
+        result = time::timeout(Duration::from_secs(10), announced) => result.unwrap(),
+    }
+    assert_eq!(fixture.announced().await, [41]);
     assert!(fixture.requested_downloads().await.contains(&41));
 
     // Not all servers download new chapters.
-    fixture.worker.auto_download = None;
+    let auto_download = fixture.worker.auto_download.take();
     assert_eq!(fixture.update_list((1..=42).map(chapter)).await, [42]);
     assert!(!fixture.requested_downloads().await.contains(&42));
+
+    // The manga left the last library before the announcement.
+    fixture.worker.auto_download = auto_download;
+    fixture.save((1..=43).map(chapter)).await;
+    sqlx::query("DELETE FROM user_library")
+        .execute(fixture.pool.write())
+        .await
+        .unwrap();
+    fixture.announced().await;
+    assert!(!fixture.requested_downloads().await.contains(&43));
+    fixture.pool.close().await;
+}
+
+/// Never answers.
+struct Stuck;
+
+#[async_trait::async_trait]
+impl Notifier for Stuck {
+    async fn send(&self, _: &str, _: &Message<'_>) -> Result<()> {
+        std::future::pending().await
+    }
+}
+
+/// Keeps the user, title and text of each message.
+struct Recorder(tokio::sync::mpsc::UnboundedSender<[String; 3]>);
+
+#[async_trait::async_trait]
+impl Notifier for Recorder {
+    async fn send(&self, key: &str, message: &Message<'_>) -> Result<()> {
+        let title = message.title.unwrap_or_default();
+        self.0
+            .send([key, title, message.body].map(String::from))
+            .unwrap();
+        Ok(())
+    }
+}
+
+/// A Gotify that gives the same answer to every message.
+async fn gotify(status: u16, answer: Value) -> Gotify {
+    let status = axum::http::StatusCode::from_u16(status).unwrap();
+    let router = Router::new()
+        .route(
+            "/message",
+            post(async |State(answer): State<(_, Json<Value>)>| answer),
+        )
+        .with_state((status, Json(answer)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    Gotify::new(url)
+}
+
+#[tokio::test]
+async fn a_channel_that_fails_does_not_hold_up_the_others_or_the_scan() {
+    let mut fixture = Fixture::new().await;
+    fixture.update(&[1]).await;
+    sqlx::raw_sql(
+        "UPDATE user SET is_admin = true, pushover_user_key = 'key', telegram_chat_id = 10,
+            gotify_token = 'token';
+         INSERT INTO user (id, username, password, telegram_chat_id)
+         VALUES (2, 'other', 'unused', 20);
+         INSERT INTO user_library (user_id, manga_id) VALUES (2, 1);",
+    )
+    .execute(fixture.pool.write())
+    .await
+    .unwrap();
+    let (sender, mut sent) = tokio::sync::mpsc::unbounded_channel();
+    let notifier = &mut fixture.worker.notifier;
+    notifier.add_channel(Channel::Pushover, Stuck);
+    notifier.add_channel(Channel::Gotify, gotify(500, json!({})).await);
+    notifier.add_channel(Channel::Telegram, Recorder(sender));
+
+    // The scan goes on before anyone is told.
+    for number in 2..=3 {
+        fixture.list((1..=number).map(chapter));
+        fixture.worker.check_manga(1).await.unwrap();
+    }
+    assert!(sent.try_recv().is_err());
+
+    let mut messages = vec![];
+    tokio::select! {
+        _ = async {
+            while messages.len() < 4 {
+                messages.push(sent.recv().await.unwrap());
+            }
+        } => {}
+        _ = fixture.worker.announce() => unreachable!(),
+    }
+    messages.sort();
+    let expected = [("10", 2), ("10", 3), ("20", 2), ("20", 3)].map(|(user, number)| {
+        let chapter = format!("Chapter {number}");
+        [user.to_string(), "Manga".into(), chapter]
+    });
+    assert_eq!(messages, expected);
+
+    // Only the admin gets these.
+    let notifier = &fixture.worker.notifier;
+    notifier.send_to_admins("Update").await.unwrap();
+    assert_eq!(sent.recv().await.unwrap(), ["10", "", "Update"]);
+    assert!(sent.try_recv().is_err());
+    fixture.pool.close().await;
+}
+
+#[tokio::test]
+async fn a_test_message_reports_why_it_failed() {
+    let fixture = Fixture::new().await;
+    for (status, answer, expected) in [
+        (200, json!({ "id": 1 }), None),
+        (
+            401,
+            json!({}),
+            Some("Gotify refused the message: 401 Unauthorized"),
+        ),
+        (200, json!("Sign in"), Some("this isn't a Gotify server")),
+    ] {
+        let mut notifier = fixture.worker.notifier.clone();
+        notifier.add_channel(Channel::Gotify, gotify(status, answer).await);
+        notifier.add_channel(Channel::Pushover, Stuck);
+
+        let error = async |channel| {
+            let result = notifier.send(channel, "key", &Message::default()).await;
+            result.err().map(|error| error.to_string())
+        };
+        assert_eq!(error(Channel::Gotify).await.as_deref(), expected);
+        let late = error(Channel::Pushover).await.unwrap();
+        assert!(late.contains("Pushover didn't answer within"), "{late}");
+        let missing = error(Channel::Telegram).await.unwrap();
+        assert_eq!(missing, "Telegram isn't set up on this server");
+    }
     fixture.pool.close().await;
 }

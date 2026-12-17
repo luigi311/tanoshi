@@ -34,7 +34,8 @@ use crate::{
             manga::MangaRepositoryImpl, source::SourceRepositoryImpl,
             tracker::TrackerRepositoryImpl, user::UserRepositoryImpl,
         },
-        local, notification,
+        local,
+        notification::{Channel, Notification},
     },
     presentation::{graphql::loader::DatabaseLoader, ServerBuilder},
 };
@@ -195,29 +196,23 @@ async fn bootstrap_inner(config: Config) -> Result<App> {
         }
     }
 
-    let mut notifier_builder = notification::Builder::new(user_repo.clone());
+    let mut notifier = Notification::new(user_repo.clone(), config.base_url.clone());
 
     let mut telegram_bot: Option<BoxFuture<'static, ()>> = None;
     if let Some(telegram_config) = config.telegram.clone() {
         let bot = Telegram::new(telegram_config.token);
         telegram_bot = Some(tanoshi_notifier::telegram::run(bot.clone()).boxed());
-        notifier_builder = notifier_builder.telegram(bot);
+        notifier.add_channel(Channel::Telegram, bot);
     }
 
     if let Some(pushover_cfg) = config.pushover.as_ref() {
-        notifier_builder =
-            notifier_builder.pushover(Pushover::new(pushover_cfg.application_key.clone()));
+        let pushover = Pushover::new(pushover_cfg.application_key.clone());
+        notifier.add_channel(Channel::Pushover, pushover);
     }
 
     if let Some(gotify_cfg) = config.gotify.as_ref() {
-        notifier_builder = notifier_builder.gotify(Gotify::new(gotify_cfg.base_url.clone()));
+        notifier.add_channel(Channel::Gotify, Gotify::new(gotify_cfg.base_url.clone()));
     }
-
-    if let Some(base_url) = config.base_url.as_ref() {
-        notifier_builder = notifier_builder.base_url(base_url.clone());
-    }
-
-    let notifier = notifier_builder.finish();
 
     // validate tracker configuration before spawning workers so a config
     // error cannot leave detached workers running against the pool

@@ -28,11 +28,8 @@ pub trait ChapterRepository: Send + Sync {
         chapters: &[Chapter],
     ) -> Result<ChapterChanges, ChapterRepositoryError>;
 
-    /// The chapters that still have to be announced, of one manga or of all.
-    async fn get_new_chapters(
-        &self,
-        manga_id: Option<i64>,
-    ) -> Result<Vec<Chapter>, ChapterRepositoryError>;
+    /// The chapters that still have to be announced.
+    async fn get_new_chapters(&self) -> Result<Vec<Chapter>, ChapterRepositoryError>;
 
     async fn delete_new_chapter(&self, chapter_id: i64) -> Result<(), ChapterRepositoryError>;
 

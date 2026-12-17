@@ -1,12 +1,15 @@
-use anyhow::Result;
 use async_trait::async_trait;
 use teloxide::{
-    ApiError, RequestError, adaptors::DefaultParseMode, backoff::exponential_backoff_strategy,
-    error_handlers::LoggingErrorHandler, prelude::*, update_listeners::polling_default,
-    utils::command::BotCommands,
+    ApiError, RequestError,
+    adaptors::DefaultParseMode,
+    backoff::exponential_backoff_strategy,
+    error_handlers::LoggingErrorHandler,
+    prelude::*,
+    update_listeners::polling_default,
+    utils::{command::BotCommands, html},
 };
 
-use crate::Notifier;
+use crate::{Message as Notice, Notifier};
 
 #[derive(Clone)]
 pub struct Telegram(DefaultParseMode<Bot>);
@@ -16,52 +19,19 @@ impl Telegram {
         let bot = teloxide::Bot::new(token).parse_mode(teloxide::types::ParseMode::Html);
         Self(bot)
     }
-
-    pub async fn send_message(&self, chat_id: i64, text: &str) -> Result<()> {
-        self.0.send_message(ChatId(chat_id), text).await?;
-
-        Ok(())
-    }
 }
 
 #[async_trait]
 impl Notifier for Telegram {
-    async fn send_notification(&self, user_key: &str, message: &str) -> Result<(), anyhow::Error> {
-        let chat_id = user_key.parse()?;
-
-        self.send_message(chat_id, message).await?;
-
-        Ok(())
-    }
-
-    async fn send_notification_with_title(
-        &self,
-        user_key: &str,
-        title: &str,
-        message: &str,
-    ) -> Result<(), anyhow::Error> {
-        let message = format!("<b>{title}</b>\n{message}");
-
-        let chat_id = user_key.parse()?;
-
-        self.send_message(chat_id, &message).await?;
-
-        Ok(())
-    }
-
-    async fn send_notification_with_title_and_url(
-        &self,
-        user_key: &str,
-        title: &str,
-        message: &str,
-        url: &str,
-        url_title: &str,
-    ) -> Result<(), anyhow::Error> {
-        let message = format!("<b>{title}</b>\n{message}\n<a href=\"{url}\">{url_title}</a>");
-
-        let chat_id = user_key.parse()?;
-
-        self.send_message(chat_id, &message).await?;
+    async fn send(&self, chat_id: &str, message: &Notice<'_>) -> Result<(), anyhow::Error> {
+        let mut text = html::escape(message.body);
+        if let Some(title) = message.title {
+            text = format!("<b>{}</b>\n{text}", html::escape(title));
+        }
+        if let Some((url, name)) = message.link {
+            text = format!("{text}\n{}", html::link(url, name));
+        }
+        self.0.send_message(ChatId(chat_id.parse()?), text).await?;
 
         Ok(())
     }
@@ -154,9 +124,9 @@ mod tests {
 
     const TIMEOUT: Duration = Duration::from_secs(20);
 
-    /// Runs a bot against a Telegram that answers with `respond`, which gets the
-    /// method and the request.
-    async fn start<F>(respond: F) -> tokio::task::JoinHandle<()>
+    /// A bot for a Telegram that answers with `respond`, which gets the method
+    /// and the request.
+    async fn connect<F>(respond: F) -> Telegram
     where
         F: Fn(&str, Value) -> Value + Send + Sync + 'static,
     {
@@ -175,7 +145,38 @@ mod tests {
         let url = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let bot = Bot::new("1:token").set_api_url(url.parse().unwrap());
-        tokio::spawn(run(Telegram(bot.parse_mode(ParseMode::Html))))
+        Telegram(bot.parse_mode(ParseMode::Html))
+    }
+
+    async fn start<F>(respond: F) -> tokio::task::JoinHandle<()>
+    where
+        F: Fn(&str, Value) -> Value + Send + Sync + 'static,
+    {
+        tokio::spawn(run(connect(respond).await))
+    }
+
+    #[tokio::test]
+    async fn titles_are_sent_as_text() {
+        let (sender, mut requests) = mpsc::unbounded_channel();
+        let bot = connect(move |_, request| {
+            sender.send(request).unwrap();
+            json!({ "ok": false, "error_code": 400, "description": "Refused" })
+        })
+        .await;
+
+        let message = Notice {
+            title: Some("<Manga> & more"),
+            body: "Chapter <1>",
+            link: Some(("http://link", "Read")),
+        };
+        let error = bot.send("42", &message).await.unwrap_err();
+        assert!(error.to_string().contains("Refused"), "{error}");
+        let request = requests.recv().await.unwrap();
+        assert_eq!(request["chat_id"], 42);
+        assert_eq!(
+            request["text"],
+            "<b>&lt;Manga&gt; &amp; more</b>\nChapter &lt;1&gt;\n<a href=\"http://link\">Read</a>"
+        );
     }
 
     #[tokio::test]

@@ -32,6 +32,7 @@ use crate::{
     },
 };
 use tokio::{
+    sync::Notify,
     task::JoinHandle,
     time::{self, Instant},
 };
@@ -43,6 +44,12 @@ mod tests;
 const SOURCE_UPDATE_FAILURE_THRESHOLD: usize = 3;
 /// How many new chapters a web client can be behind before it misses some.
 const UPDATE_BUFFER: usize = 1_000;
+/// How often to look for chapters that were saved without the worker.
+const ANNOUNCE_INTERVAL: Duration = if cfg!(test) {
+    Duration::from_millis(20)
+} else {
+    Duration::from_secs(60)
+};
 const UPDATE_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const UPDATE_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -161,6 +168,8 @@ where
     /// Set if new chapters are downloaded.
     auto_download: Option<DownloadService<DownloadRepositoryImpl>>,
     command_rx: ChapterUpdateCommandReceiver,
+    /// Wakes `announce`.
+    new_chapters: Notify,
 }
 
 impl<C, M, L> UpdatesWorker<C, M, L>
@@ -215,6 +224,7 @@ where
                 broadcast_tx,
                 auto_download,
                 command_rx,
+                new_chapters: Notify::new(),
             },
             command_tx,
         )
@@ -290,11 +300,6 @@ where
             run_summary.failed,
             run_summary.skipped
         );
-
-        // A manga can also be refreshed without this worker.
-        if let Err(error) = self.announce_new_chapters(None).await {
-            first_error.get_or_insert(error);
-        }
 
         let total = run_summary.checked + run_summary.skipped;
         match first_error {
@@ -415,16 +420,28 @@ where
             debug!("{} has no new chapters", manga.title);
         } else {
             info!("{} has {} new chapters", manga.title, changes.added);
+            self.new_chapters.notify_one();
         }
-        self.announce_new_chapters(Some(manga.id)).await?;
 
         Ok(MangaUpdateOutcome::Success)
     }
 
-    /// Tells the users and the download worker about the new chapters of one
-    /// manga, or of all. A chapter stays new until this is done.
-    async fn announce_new_chapters(&self, manga_id: Option<i64>) -> Result<(), anyhow::Error> {
-        let chapters = self.chapter_repo.get_new_chapters(manga_id).await?;
+    /// Announces new chapters next to the scan, which doesn't have to wait for
+    /// the users to be told.
+    async fn announce(&self) {
+        // The server may have stopped before this was done, so start with it.
+        loop {
+            if let Err(e) = self.announce_new_chapters().await {
+                error!("failed to announce new chapters: {e}");
+            }
+            let _ = time::timeout(ANNOUNCE_INTERVAL, self.new_chapters.notified()).await;
+        }
+    }
+
+    /// Tells the users and the download worker about the new chapters. A
+    /// chapter stays new until this is done.
+    async fn announce_new_chapters(&self) -> Result<(), anyhow::Error> {
+        let chapters = self.chapter_repo.get_new_chapters().await?;
         if chapters.is_empty() {
             return Ok(());
         }
@@ -435,30 +452,11 @@ where
         }
 
         for chapter in chapters {
-            let chapter_id = chapter.id;
             let manga = self.manga_repo.get_manga_by_id(chapter.manga_id).await?;
             let users = self.library_repo.get_users_by_manga_id(manga.id).await?;
-            for user in &users {
-                if let Err(error) = self
-                    .notifier
-                    .send_chapter_notification(
-                        user.id,
-                        &manga.title,
-                        &chapter.title,
-                        chapter.id,
-                    )
-                    .await
-                {
-                    error!(
-                        "failed to notify user {} about chapter '{}' of '{}': {error}",
-                        user.id, chapter.title, manga.title
-                    );
-                }
-            }
-
             if let Err(e) = self.broadcast_tx.send(ChapterUpdate {
-                manga,
-                chapter,
+                manga: manga.clone(),
+                chapter: chapter.clone(),
                 users: users.iter().map(|user| user.id).collect(),
             }) {
                 // the send error hands the unsent update back
@@ -467,7 +465,10 @@ where
                     e.0.chapter.title, e.0.manga.title
                 );
             }
-            self.chapter_repo.delete_new_chapter(chapter_id).await?;
+            self.notifier
+                .send_chapter_notification(&users, &manga.title, &chapter.title, chapter.id)
+                .await;
+            self.chapter_repo.delete_new_chapter(chapter.id).await?;
         }
 
         Ok(())
@@ -496,7 +497,7 @@ where
                 .is_some_and(|v| v > Version::from_str(source.version).unwrap_or_default())
             {
                 let message = format!("{} extension update available", source.name);
-                if let Err(e) = self.notifier.send_all_to_admins(None, &message).await {
+                if let Err(e) = self.notifier.send_to_admins(&message).await {
                     error!("failed to send extension update to admin, {e}");
                 }
             }
@@ -529,7 +530,7 @@ where
         {
             info!("new server update found!");
             let message = format!("Tanoshi {} Released\n{}", release.tag_name, release.body);
-            if let Err(e) = self.notifier.send_all_to_admins(None, &message).await {
+            if let Err(e) = self.notifier.send_to_admins(&message).await {
                 error!("failed to send server update notification to admin, {e}");
             }
         } else {
@@ -540,15 +541,31 @@ where
     }
 
     async fn run(self) {
+        tokio::join!(self.scan(), self.announce(), self.check_releases());
+    }
+
+    /// Tells the admins once a day what can be updated.
+    async fn check_releases(&self) {
+        let mut interval = time::interval(time::Duration::from_secs(86400));
+        loop {
+            interval.tick().await;
+
+            debug!("check server update");
+            if let Err(e) = self.check_server_update().await {
+                error!("failed check server update: {e}");
+            }
+
+            debug!("check extension update");
+            if let Err(e) = self.check_extension_update().await {
+                error!("failed check extension update: {e}");
+            }
+        }
+    }
+
+    async fn scan(&self) {
         let period = if self.period == 0 { 3600 } else { self.period };
         let mut chapter_update_interval = time::interval(time::Duration::from_secs(period));
-        let mut server_update_interval = time::interval(time::Duration::from_secs(86400));
         let mut clear_cache_interval = time::interval(time::Duration::from_secs(3 * 86400));
-
-        // The server may have stopped before this was done.
-        if let Err(e) = self.announce_new_chapters(None).await {
-            error!("failed to announce new chapters: {e}");
-        }
 
         loop {
             tokio::select! {
@@ -590,21 +607,6 @@ where
                     }
 
                     info!("periodic updates done in {:?}", Instant::now() - start);
-                }
-                _ = server_update_interval.tick() => {
-                    debug!("check server update");
-
-                    let check_server_result = self.check_server_update().await;
-                    if let Err(e) = check_server_result {
-                        error!("failed check server update: {e}");
-                    }
-
-                    debug!("check extension update");
-
-                    let check_extension_result = self.check_extension_update().await;
-                    if let Err(e) = check_extension_result {
-                        error!("failed check extension update: {e}");
-                    }
                 }
                 _ = clear_cache_interval.tick() => {
                     let clear_result = self.image_cache.remove_expired().await;
