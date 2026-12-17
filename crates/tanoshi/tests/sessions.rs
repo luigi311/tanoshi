@@ -250,9 +250,10 @@ async fn sessions_end_even_if_the_client_stops_waiting() {
     let change = r#"mutation {
         changePassword(input: { oldPassword: "password", newPassword: "new password" })
     }"#;
-    for (password, query) in [
-        ("password", change),
-        ("new password", "mutation { deleteUser(userId: 2) }"),
+    // Hashing the passwords takes a while on a busy machine.
+    for (password, query, seconds) in [
+        ("password", change, 5),
+        ("new password", "mutation { deleteUser(userId: 2) }", 1),
     ] {
         let reader = server.login("reader", password).await.unwrap();
         let mut connection = server.connect(&reader).await;
@@ -262,7 +263,8 @@ async fn sessions_end_even_if_the_client_stops_waiting() {
         // Holds up the write until the client has gone.
         let writer = server.pool.write().acquire().await.unwrap();
         let call = server.call(caller, query);
-        timeout(Duration::from_secs(1), call).await.unwrap_err();
+        let call = timeout(Duration::from_secs(seconds), call);
+        call.await.unwrap_err();
         tokio::time::sleep(Duration::from_millis(200)).await;
         drop(writer);
         connection.assert_ended().await;
@@ -346,4 +348,33 @@ async fn a_failed_check_is_not_a_sign_out() {
         .await
         .unwrap_err();
     assert_eq!(error, "cannot check the session");
+}
+
+#[test]
+fn passwords_do_not_hold_up_other_requests() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let server = Server::new().await;
+        let users = UserService::new(UserRepositoryImpl::new(server.pool.clone()));
+        // While this is busy, only work that holds up the others can be done.
+        let (release, busy) = std::sync::mpsc::channel::<()>();
+        let busy = tokio::task::spawn_blocking(move || busy.recv());
+
+        let wait = Duration::from_millis(300);
+        let sign_in = timeout(wait, users.verify_password("reader", "password")).await;
+        assert!(sign_in.is_err());
+        let change = timeout(wait, users.change_password(2, "password", "new password")).await;
+        assert!(change.is_err());
+        let create = timeout(wait, users.create_user("other", "password", false, true)).await;
+        assert!(create.is_err());
+
+        release.send(()).unwrap();
+        busy.await.unwrap().unwrap();
+        users.verify_password("reader", "password").await.unwrap();
+        server.pool.close().await;
+    });
 }
