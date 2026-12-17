@@ -1,5 +1,6 @@
 use std::cmp::Ordering;
 use std::fmt::Write as _;
+use std::rc::Rc;
 
 use chrono::NaiveDateTime;
 use dioxus::core::{Runtime, Task, current_scope_id};
@@ -141,15 +142,24 @@ macro_rules! detail {
     };
 }
 
-async fn fetch_detail(lookup: &MangaKey, refresh: bool) -> Option<MangaDetail> {
+/// Returns what the server already has if a refresh fails.
+async fn fetch_detail(lookup: &MangaKey, is_refresh: bool) -> Option<MangaDetail> {
     let result = match lookup {
         MangaKey::Id(id) => {
-            if refresh && let Err(e) = query::refresh_chapters(Some(*id), true).await {
-                snackbar::show(format!("failed to refresh chapter: {e}"));
+            let refresh = async {
+                query::refresh_chapters(Some(*id), true).await?;
+                query::fetch_manga_detail(*id, true).await
+            };
+            let refreshed = if is_refresh {
+                report(refresh.await, "failed to refresh")
+            } else {
+                None
+            };
+            match refreshed {
+                Some(result) => Ok(result),
+                None => query::fetch_manga_detail(*id, false).await,
             }
-            query::fetch_manga_detail(*id, refresh)
-                .await
-                .map(|result| detail!(*id, result.source.id, result))
+            .map(|result| detail!(*id, result.source.id, result))
         }
         MangaKey::SourcePath(source_id, path) => {
             query::fetch_manga_by_source_path(*source_id, path.clone())
@@ -358,6 +368,7 @@ fn MangaPage(lookup: MangaKey) -> Element {
     let lookup = use_hook(|| CopyValue::new(lookup.clone()));
     let mut refresh_next = use_hook(|| CopyValue::new(false));
     let mut resolved_id = use_hook(|| CopyValue::new(None::<i64>));
+    let mut last_detail = use_hook(|| CopyValue::new(None::<Rc<MangaDetail>>));
     let mut detail = use_resource(move || {
         let refresh = refresh_next.replace(false);
         let lookup = match *resolved_id.peek() {
@@ -365,14 +376,16 @@ fn MangaPage(lookup: MangaKey) -> Element {
             None => lookup.cloned(),
         };
         async move {
-            let result = fetch_detail(&lookup, refresh).await;
+            let result = fetch_detail(&lookup, refresh).await.map(Rc::new);
             if let Some(result) = &result {
+                last_detail.set(Some(result.clone()));
                 resolved_id.set(Some(result.id));
                 chapter_settings.set(ChapterSettings::load(result.id));
                 let next = *detail_gen.peek() + 1;
                 detail_gen.set(next);
             }
-            result
+            // A failed request doesn't take away what the page already shows.
+            result.or_else(|| last_detail.cloned())
         }
     });
     let manga_id = use_memo(move || match (&*detail.read(), lookup.cloned()) {
@@ -463,10 +476,9 @@ fn MangaPage(lookup: MangaKey) -> Element {
     let mut hide_write_spinner = use_signal(|| false);
     let mut edit = use_action(move |action: EditAction| {
         hide_write_spinner.set(false);
-        let (submitted_mask, mut ids, skipped) = {
+        let (submitted_mask, ids) = {
             let mask = selected.peek().clone();
             let mut ids = Vec::new();
-            let mut skipped = 0;
             if let Some(Some(d)) = &*detail.peek() {
                 for (_, chapter) in d
                     .chapters
@@ -474,33 +486,17 @@ fn MangaPage(lookup: MangaKey) -> Element {
                     .enumerate()
                     .filter(|&(i, _)| mask.get(i).copied().unwrap_or(false))
                 {
-                    // The source no longer has these, so there is nothing to fetch.
-                    if matches!(action, EditAction::Download) && chapter.removed {
-                        skipped += 1;
-                    } else {
-                        ids.push(chapter.id);
-                    }
+                    ids.push(chapter.id);
                 }
             }
-            (mask, ids, skipped)
+            (mask, ids)
         };
         async move {
             let write = async move {
                 match action {
                     EditAction::MarkAsRead => query::mark_chapter_as_read(&ids).await,
                     EditAction::MarkAsUnread => query::mark_chapter_as_unread(&ids).await,
-                    EditAction::Download => {
-                        ids.sort_by(|a, b| b.cmp(a));
-                        if !ids.is_empty() {
-                            query::download_chapters(&ids).await?;
-                        }
-                        if skipped > 0 {
-                            snackbar::show(format!(
-                                "{skipped} no longer available from the source and can't be downloaded"
-                            ));
-                        }
-                        Ok(())
-                    }
+                    EditAction::Download => query::download_chapters(&ids).await,
                     EditAction::RemoveDownload => query::remove_downloaded_chapters(&ids).await,
                 }
             };

@@ -8,6 +8,8 @@ use crate::domain::entities::image::Image;
 pub enum ImageRepositoryError {
     #[error("error request image: {0}")]
     RequestError(#[from] reqwest::Error),
+    #[error("image is too large")]
+    TooLarge,
     #[error("other error: {0}")]
     Other(String),
 }

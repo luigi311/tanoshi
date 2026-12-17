@@ -6,7 +6,7 @@ use std::{
     time::Duration,
 };
 
-use futures::StreamExt;
+use futures::{StreamExt, TryStreamExt};
 use rayon::prelude::*;
 use serde::Deserialize;
 
@@ -18,16 +18,21 @@ use crate::{
         entities::{chapter::Chapter, manga::Manga},
         repositories::{
             chapter::{ChapterRepository, ChapterRepositoryError},
-            library::{LibraryRepository, LibraryRepositoryError},
+            library::LibraryRepository,
             manga::MangaRepository,
         },
+        services::download::DownloadService,
     },
     infrastructure::{
-        domain::repositories::{image_cache::ImageCacheRepositoryImpl, user::UserRepositoryImpl},
+        domain::repositories::{
+            download::DownloadRepositoryImpl, image_cache::ImageCacheRepositoryImpl,
+            user::UserRepositoryImpl,
+        },
         notification::Notification,
     },
 };
 use tokio::{
+    sync::Notify,
     task::JoinHandle,
     time::{self, Instant},
 };
@@ -37,14 +42,21 @@ use tokio::{
 mod tests;
 
 const SOURCE_UPDATE_FAILURE_THRESHOLD: usize = 3;
+/// How many new chapters a web client can be behind before it misses some.
+const UPDATE_BUFFER: usize = 1_000;
+/// How often to look for chapters that were saved without the worker.
+const ANNOUNCE_INTERVAL: Duration = if cfg!(test) {
+    Duration::from_millis(20)
+} else {
+    Duration::from_secs(60)
+};
 const UPDATE_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const UPDATE_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
-#[derive(Clone, Copy)]
 enum MangaUpdateOutcome {
     Success,
-    ItemFailure,
-    SourceFailure,
+    ItemFailure(anyhow::Error),
+    SourceFailure(anyhow::Error),
 }
 
 #[derive(Debug, Default)]
@@ -57,7 +69,7 @@ struct SourceUpdateSummary {
 
 struct SourceUpdateResult {
     summary: SourceUpdateSummary,
-    error: Option<anyhow::Error>,
+    first_error: Option<anyhow::Error>,
 }
 
 fn is_operational_source_failure(error: &anyhow::Error) -> bool {
@@ -91,7 +103,7 @@ fn handle_chapter_repository_error(
             manga.id
         ))
     } else {
-        Ok(MangaUpdateOutcome::ItemFailure)
+        Ok(MangaUpdateOutcome::ItemFailure(error.into()))
     }
 }
 
@@ -136,27 +148,6 @@ pub struct SourceInfo {
     pub nsfw: bool,
 }
 
-/// Forward manga from a library stream into the update-check queue, stopping
-/// early if the receiving side is dropped.
-async fn forward_manga_stream(
-    tx: tokio::sync::mpsc::Sender<Manga>,
-    mut manga_stream: impl futures::Stream<Item = Result<Manga, LibraryRepositoryError>> + Unpin,
-) {
-    while let Some(manga_result) = manga_stream.next().await {
-        match manga_result {
-            Ok(manga) => {
-                if let Err(e) = tx.send(manga).await {
-                    error!("error forwarding manga to update channel: {e:?}");
-                    break;
-                }
-            }
-            Err(e) => {
-                error!("error reading manga from library stream: {e:?}");
-            }
-        }
-    }
-}
-
 struct UpdatesWorker<C, M, L>
 where
     C: ChapterRepository + 'static,
@@ -174,7 +165,11 @@ where
     extension_repository: String,
     image_cache: ImageCacheRepositoryImpl,
     broadcast_tx: ChapterUpdateSender,
+    /// Set if new chapters are downloaded.
+    auto_download: Option<DownloadService<DownloadRepositoryImpl>>,
     command_rx: ChapterUpdateCommandReceiver,
+    /// Wakes `announce`.
+    new_chapters: Notify,
 }
 
 impl<C, M, L> UpdatesWorker<C, M, L>
@@ -194,6 +189,7 @@ where
         notifier: Notification<UserRepositoryImpl>,
         extension_repository: String,
         broadcast_tx: ChapterUpdateSender,
+        auto_download: Option<DownloadService<DownloadRepositoryImpl>>,
         cache_path: P,
     ) -> (Self, ChapterUpdateCommandSender) {
         #[cfg(not(debug_assertions))]
@@ -226,57 +222,45 @@ where
                 extension_repository,
                 image_cache: ImageCacheRepositoryImpl::new(cache_path),
                 broadcast_tx,
+                auto_download,
                 command_rx,
+                new_chapters: Notify::new(),
             },
             command_tx,
         )
     }
 
-    fn start_chapter_update_queue_all(&self, tx: tokio::sync::mpsc::Sender<Manga>) {
-        let library_repo = self.library_repo.clone();
-
-        tokio::spawn(async move {
-            forward_manga_stream(tx, library_repo.get_manga_from_all_users_library_stream()).await;
-        });
-    }
-
-    async fn start_chapter_update_queue_by_manga_id(
+    /// Checks the library of one user, or of all.
+    async fn check_library(
         &self,
-        tx: &tokio::sync::mpsc::Sender<Manga>,
-        manga_id: i64,
+        user_id: Option<i64>,
+        run_kind: &str,
+        priority: RequestPriority,
     ) -> Result<(), anyhow::Error> {
-        let manga = self
-            .manga_repo
-            .get_manga_by_id(manga_id)
+        let mangas = match user_id {
+            Some(user_id) => self.library_repo.get_manga_from_user_library_stream(user_id),
+            None => self.library_repo.get_manga_from_all_users_library_stream(),
+        };
+        self.check_chapter_update(mangas.try_collect().await?, run_kind, priority)
             .await
-            .map_err(|error| anyhow::anyhow!("failed to get manga {manga_id} for update: {error}"))?;
-        tx.send(manga)
-            .await
-            .map_err(|error| anyhow::anyhow!("failed to queue manga {manga_id} for update: {error}"))?;
-        Ok(())
     }
 
-    fn start_chapter_update_queue_by_user_id(
-        &self,
-        tx: tokio::sync::mpsc::Sender<Manga>,
-        user_id: i64,
-    ) {
-        let library_repo = self.library_repo.clone();
-
-        tokio::spawn(async move {
-            forward_manga_stream(tx, library_repo.get_manga_from_user_library_stream(user_id))
-                .await;
-        });
+    async fn check_manga(&self, manga_id: i64) -> Result<(), anyhow::Error> {
+        let manga = self.manga_repo.get_manga_by_id(manga_id).await?;
+        let run_kind = format!("manual-manga:{manga_id}");
+        self.check_chapter_update(vec![manga], &run_kind, RequestPriority::High)
+            .await
     }
 
+    /// An error if any manga couldn't be checked, after checking the others.
     async fn check_chapter_update(
         &self,
-        mut rx: tokio::sync::mpsc::Receiver<Manga>,
+        mangas: Vec<Manga>,
         run_kind: &str,
         priority: RequestPriority,
     ) -> Result<(), anyhow::Error> {
         let mut mangas_by_source: HashMap<i64, Vec<Manga>> = HashMap::new();
-        while let Some(manga) = rx.recv().await {
+        for manga in mangas {
             mangas_by_source
                 .entry(manga.source_id)
                 .or_default()
@@ -294,12 +278,7 @@ where
 
         while let Some((source_id, result)) = source_updates.next().await {
             source_summaries.push((source_id, result.summary));
-            if let Some(error) = result.error {
-                error!("update scan stopped for source {source_id}: {error}");
-                if first_error.is_none() {
-                    first_error = Some(error);
-                }
-            }
+            first_error = first_error.or(result.first_error);
         }
 
         source_summaries.sort_unstable_by_key(|(source_id, _)| *source_id);
@@ -322,11 +301,15 @@ where
             run_summary.skipped
         );
 
-        if let Some(error) = first_error {
-            return Err(error);
+        let total = run_summary.checked + run_summary.skipped;
+        match first_error {
+            None => Ok(()),
+            Some(error) if total <= 1 => Err(error),
+            Some(error) => {
+                let failed = run_summary.failed + run_summary.skipped;
+                Err(error.context(format!("{failed} of {total} manga couldn't be checked")))
+            }
         }
-
-        Ok(())
     }
 
     async fn check_source_updates(
@@ -337,6 +320,7 @@ where
     ) -> SourceUpdateResult {
         let manga_count = mangas.len();
         let mut consecutive_failures = 0;
+        let mut first_error = None;
         let mut summary = SourceUpdateSummary::default();
 
         for (index, manga) in mangas.into_iter().enumerate() {
@@ -344,12 +328,11 @@ where
             let outcome = match self.check_manga_update(manga, priority).await {
                 Ok(outcome) => outcome,
                 Err(error) => {
+                    error!("update scan stopped for source {source_id}: {error}");
                     summary.failed += 1;
                     summary.skipped = manga_count.saturating_sub(index + 1);
-                    return SourceUpdateResult {
-                        summary,
-                        error: Some(error),
-                    };
+                    first_error.get_or_insert(error);
+                    break;
                 }
             };
             match outcome {
@@ -357,12 +340,14 @@ where
                     summary.succeeded += 1;
                     consecutive_failures = 0;
                 }
-                MangaUpdateOutcome::ItemFailure => {
+                MangaUpdateOutcome::ItemFailure(error) => {
                     summary.failed += 1;
+                    first_error.get_or_insert(error);
                     consecutive_failures = 0;
                 }
-                MangaUpdateOutcome::SourceFailure => {
+                MangaUpdateOutcome::SourceFailure(error) => {
                     summary.failed += 1;
+                    first_error.get_or_insert(error);
                     consecutive_failures += 1;
                     if consecutive_failures >= SOURCE_UPDATE_FAILURE_THRESHOLD {
                         let skipped = manga_count.saturating_sub(index + 1);
@@ -378,7 +363,7 @@ where
 
         SourceUpdateResult {
             summary,
-            error: None,
+            first_error,
         }
     }
 
@@ -406,95 +391,87 @@ where
                 .collect(),
             Err(e) => {
                 error!("error fetch new chapters for {}, source {}, reason: {e}", manga.title, manga.source_id);
-                return Ok(if is_operational_source_failure(&e) {
-                    MangaUpdateOutcome::SourceFailure
+                let is_source_failure = is_operational_source_failure(&e);
+                let error = anyhow::anyhow!("failed to get the chapters from the source: {e}");
+                return Ok(if is_source_failure {
+                    MangaUpdateOutcome::SourceFailure(error)
                 } else {
-                    MangaUpdateOutcome::ItemFailure
+                    MangaUpdateOutcome::ItemFailure(error)
                 });
             }
         };
 
-        match self
+        let changes = match self
             .chapter_repo
             .sync_chapters(manga.source_id, manga.id, &chapters)
             .await
         {
-            Ok(0) => {}
-            Ok(removed) => info!(
-                "{removed} chapters of {} are no longer listed by source {}",
-                manga.title, manga.source_id
-            ),
+            Ok(changes) => changes,
             Err(error) => return handle_chapter_repository_error(&manga, "sync_chapters", error),
+        };
+        if changes.removed > 0 {
+            info!(
+                "{} chapters of {} are no longer listed by source {}",
+                changes.removed, manga.title, manga.source_id
+            );
         }
 
-        let last_uploaded_chapter = manga.last_uploaded_at.unwrap_or_default();
-
-        let chapters = match self
-            .chapter_repo
-            .get_chapters_by_manga_id(manga.id)
-            .await
-        {
-            Ok(chapters) => chapters,
-            Err(error) => {
-                return handle_chapter_repository_error(
-                    &manga,
-                    "get_chapters_by_manga_id",
-                    error,
-                );
-            }
-        };
-        let chapters: Vec<Chapter> = chapters
-            .into_par_iter()
-            .filter(|chapter| {
-                chapter.removed_at.is_none() && chapter.uploaded > last_uploaded_chapter
-            })
-            .collect();
-
-        if chapters.is_empty() {
+        if changes.added == 0 {
             debug!("{} has no new chapters", manga.title);
         } else {
-            info!("{} has {} new chapters", manga.title, chapters.len());
+            info!("{} has {} new chapters", manga.title, changes.added);
+            self.new_chapters.notify_one();
         }
 
-        let users = self
-            .library_repo
-            .get_users_by_manga_id(manga.id)
-            .await
-            .unwrap_or_default();
+        Ok(MangaUpdateOutcome::Success)
+    }
+
+    /// Announces new chapters next to the scan, which doesn't have to wait for
+    /// the users to be told.
+    async fn announce(&self) {
+        // The server may have stopped before this was done, so start with it.
+        loop {
+            if let Err(e) = self.announce_new_chapters().await {
+                error!("failed to announce new chapters: {e}");
+            }
+            let _ = time::timeout(ANNOUNCE_INTERVAL, self.new_chapters.notified()).await;
+        }
+    }
+
+    /// Tells the users and the download worker about the new chapters. A
+    /// chapter stays new until this is done.
+    async fn announce_new_chapters(&self) -> Result<(), anyhow::Error> {
+        let chapters = self.chapter_repo.get_new_chapters().await?;
+        if chapters.is_empty() {
+            return Ok(());
+        }
+        if let Some(downloads) = &self.auto_download {
+            // Others may have been saved since. They belong to the next round.
+            let ids: Vec<_> = chapters.iter().map(|chapter| chapter.id).collect();
+            downloads.download_new_chapters(&ids).await?;
+        }
 
         for chapter in chapters {
-            for user in &users {
-                if let Err(error) = self
-                    .notifier
-                    .send_chapter_notification(
-                        user.id,
-                        &manga.title,
-                        &chapter.title,
-                        chapter.id,
-                    )
-                    .await
-                {
-                    error!(
-                        "failed to notify user {} about chapter '{}' of '{}': {error}",
-                        user.id, chapter.title, manga.title
-                    );
-                }
-            }
-
+            let manga = self.manga_repo.get_manga_by_id(chapter.manga_id).await?;
+            let users = self.library_repo.get_users_by_manga_id(manga.id).await?;
             if let Err(e) = self.broadcast_tx.send(ChapterUpdate {
                 manga: manga.clone(),
-                chapter,
+                chapter: chapter.clone(),
                 users: users.iter().map(|user| user.id).collect(),
             }) {
                 // the send error hands the unsent update back
                 error!(
                     "error broadcasting new chapter '{}' for manga '{}': {e}",
-                    e.0.chapter.title, manga.title
+                    e.0.chapter.title, e.0.manga.title
                 );
             }
+            self.notifier
+                .send_chapter_notification(&users, &manga.title, &chapter.title, chapter.id)
+                .await;
+            self.chapter_repo.delete_new_chapter(chapter.id).await?;
         }
 
-        Ok(MangaUpdateOutcome::Success)
+        Ok(())
     }
 
     async fn check_extension_update(&self) -> Result<(), anyhow::Error> {
@@ -520,7 +497,7 @@ where
                 .is_some_and(|v| v > Version::from_str(source.version).unwrap_or_default())
             {
                 let message = format!("{} extension update available", source.name);
-                if let Err(e) = self.notifier.send_all_to_admins(None, &message).await {
+                if let Err(e) = self.notifier.send_to_admins(&message).await {
                     error!("failed to send extension update to admin, {e}");
                 }
             }
@@ -553,7 +530,7 @@ where
         {
             info!("new server update found!");
             let message = format!("Tanoshi {} Released\n{}", release.tag_name, release.body);
-            if let Err(e) = self.notifier.send_all_to_admins(None, &message).await {
+            if let Err(e) = self.notifier.send_to_admins(&message).await {
                 error!("failed to send server update notification to admin, {e}");
             }
         } else {
@@ -564,44 +541,52 @@ where
     }
 
     async fn run(self) {
+        tokio::join!(self.scan(), self.announce(), self.check_releases());
+    }
+
+    /// Tells the admins once a day what can be updated.
+    async fn check_releases(&self) {
+        let mut interval = time::interval(time::Duration::from_secs(86400));
+        loop {
+            interval.tick().await;
+
+            debug!("check server update");
+            if let Err(e) = self.check_server_update().await {
+                error!("failed check server update: {e}");
+            }
+
+            debug!("check extension update");
+            if let Err(e) = self.check_extension_update().await {
+                error!("failed check extension update: {e}");
+            }
+        }
+    }
+
+    async fn scan(&self) {
         let period = if self.period == 0 { 3600 } else { self.period };
         let mut chapter_update_interval = time::interval(time::Duration::from_secs(period));
-        let mut server_update_interval = time::interval(time::Duration::from_secs(86400));
         let mut clear_cache_interval = time::interval(time::Duration::from_secs(3 * 86400));
 
         loop {
             tokio::select! {
                 Ok(cmd) = self.command_rx.recv_async() => {
                     info!("received command: {cmd}");
-                    let (manga_tx, manga_rx) = tokio::sync::mpsc::channel(1);
                     match cmd {
                         ChapterUpdateCommand::All(tx) => {
-                            self.start_chapter_update_queue_all(manga_tx);
-                            let res = self.check_chapter_update(manga_rx, "manual-all", RequestPriority::High).await;
+                            let res = self.check_library(None, "manual-all", RequestPriority::High).await;
                             if tx.send(res).is_err() {
                                 debug!("chapter update result receiver dropped (All)");
                             }
                         },
                         ChapterUpdateCommand::Manga(manga_id, tx) => {
-                            let queue_result = self
-                                .start_chapter_update_queue_by_manga_id(&manga_tx, manga_id)
-                                .await;
-                            drop(manga_tx);
-                            let res = match queue_result {
-                                Ok(()) => {
-                                    let run_kind = format!("manual-manga:{manga_id}");
-                                    self.check_chapter_update(manga_rx, &run_kind, RequestPriority::High).await
-                                }
-                                Err(error) => Err(error),
-                            };
+                            let res = self.check_manga(manga_id).await;
                             if tx.send(res).is_err() {
                                 debug!("chapter update result receiver dropped (Manga {manga_id})");
                             }
                         },
                         ChapterUpdateCommand::Library(user_id, tx) => {
-                            self.start_chapter_update_queue_by_user_id(manga_tx, user_id);
                             let run_kind = format!("manual-library:{user_id}");
-                            let res = self.check_chapter_update(manga_rx, &run_kind, RequestPriority::High).await;
+                            let res = self.check_library(Some(user_id), &run_kind, RequestPriority::High).await;
                             if tx.send(res).is_err() {
                                 debug!("chapter update result receiver dropped (Library user {user_id})");
                             }
@@ -615,31 +600,13 @@ where
 
                     info!("start periodic updates");
 
-                    let (manga_tx, manga_rx) = tokio::sync::mpsc::channel(1);
-                    self.start_chapter_update_queue_all(manga_tx);
-
                     let check_chapter_result =
-                        self.check_chapter_update(manga_rx, "periodic", RequestPriority::Low).await;
+                        self.check_library(None, "periodic", RequestPriority::Low).await;
                     if let Err(e) = check_chapter_result {
-                        error!("failed check chapter update: {e}");
+                        error!("failed check chapter update: {e:#}");
                     }
 
                     info!("periodic updates done in {:?}", Instant::now() - start);
-                }
-                _ = server_update_interval.tick() => {
-                    debug!("check server update");
-
-                    let check_server_result = self.check_server_update().await;
-                    if let Err(e) = check_server_result {
-                        error!("failed check server update: {e}");
-                    }
-
-                    debug!("check extension update");
-
-                    let check_extension_result = self.check_extension_update().await;
-                    if let Err(e) = check_extension_result {
-                        error!("failed check extension update: {e}");
-                    }
                 }
                 _ = clear_cache_interval.tick() => {
                     let clear_result = self.image_cache.remove_expired().await;
@@ -662,6 +629,7 @@ pub fn start<C, M, L, P>(
     extensions: ExtensionManager,
     notifier: Notification<UserRepositoryImpl>,
     extension_repository: String,
+    auto_download: Option<DownloadService<DownloadRepositoryImpl>>,
     cache_path: P,
 ) -> (
     ChapterUpdateReceiver,
@@ -674,7 +642,7 @@ where
     L: LibraryRepository + 'static,
     P: AsRef<Path>,
 {
-    let (broadcast_tx, broadcast_rx) = tokio::sync::broadcast::channel(10);
+    let (broadcast_tx, broadcast_rx) = tokio::sync::broadcast::channel(UPDATE_BUFFER);
     let (worker, command_tx) = UpdatesWorker::new(
         period,
         max_concurrent_sources,
@@ -685,6 +653,7 @@ where
         notifier,
         extension_repository,
         broadcast_tx,
+        auto_download,
         cache_path,
     );
 

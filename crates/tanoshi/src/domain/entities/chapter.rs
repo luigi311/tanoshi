@@ -18,6 +18,16 @@ pub struct Chapter {
     pub prev: Option<i64>,
 }
 
+/// What a source's chapter list changed.
+#[derive(Debug, Default)]
+pub struct ChapterChanges {
+    /// How many are new. Leaves out ones that replace a chapter the source no
+    /// longer lists, with the same number and title, as only their address
+    /// changed. Also leaves out the back catalogue of a manga without chapters.
+    pub added: usize,
+    pub removed: usize,
+}
+
 #[allow(deprecated)]
 impl From<tanoshi_lib::models::ChapterInfo> for Chapter {
     fn from(ch: tanoshi_lib::models::ChapterInfo) -> Self {

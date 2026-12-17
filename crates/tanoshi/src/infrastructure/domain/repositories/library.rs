@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use futures::{StreamExt, stream::BoxStream};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
-use sqlx::{AssertSqlSafe, QueryBuilder, Row};
+use sqlx::{QueryBuilder, Row, types::Json};
 use std::collections::{HashMap, HashSet};
 
 use crate::{
@@ -204,16 +204,8 @@ impl LibraryRepository for LibraryRepositoryImpl {
         &self,
     ) -> BoxStream<'_, Result<Manga, LibraryRepositoryError>> {
         sqlx::query(
-            r#"
-        SELECT DISTINCT
-            manga.*,
-            MAX(chapter.uploaded) as last_uploaded
-        FROM manga
-            JOIN user_library
-                ON manga.id = user_library.manga_id
-            JOIN chapter
-                ON manga.id = chapter.manga_id
-        GROUP by manga.id"#,
+            "SELECT * FROM manga
+            WHERE id IN (SELECT manga_id FROM user_library)",
         )
         .fetch(self.pool.read())
         .map(|row| {
@@ -228,45 +220,6 @@ impl LibraryRepository for LibraryRepositoryImpl {
                 path: row.get(7),
                 cover_url: row.get(8),
                 date_added: row.get(9),
-                last_uploaded_at: row.get(10),
-            })
-            .map_err(LibraryRepositoryError::DbError)
-        })
-        .boxed()
-    }
-
-    fn get_manga_from_all_users_library_by_manga_id_stream(
-        &self,
-        id: i64,
-    ) -> BoxStream<'_, Result<Manga, LibraryRepositoryError>> {
-        sqlx::query(
-            r#"
-        SELECT DISTINCT
-            manga.*,
-            MAX(chapter.uploaded) as last_uploaded
-        FROM manga
-            JOIN user_library
-                ON manga.id = user_library.manga_id
-            JOIN chapter
-                ON manga.id = chapter.manga_id
-        WHERE manga.id = ?
-        GROUP by manga.id"#,
-        )
-        .bind(id)
-        .fetch(self.pool.read())
-        .map(|row| {
-            row.map(|row| Manga {
-                id: row.get(0),
-                source_id: row.get(1),
-                title: row.get(2),
-                author: serde_json::from_str(row.get::<String, _>(3).as_str()).unwrap_or_default(),
-                genre: serde_json::from_str(row.get::<String, _>(4).as_str()).unwrap_or_default(),
-                status: row.get(5),
-                description: row.get(6),
-                path: row.get(7),
-                cover_url: row.get(8),
-                date_added: row.get(9),
-                last_uploaded_at: row.get(10),
             })
             .map_err(LibraryRepositoryError::DbError)
         })
@@ -278,17 +231,8 @@ impl LibraryRepository for LibraryRepositoryImpl {
         user_id: i64,
     ) -> BoxStream<'_, Result<Manga, LibraryRepositoryError>> {
         sqlx::query(
-            r#"
-        SELECT DISTINCT
-            manga.*,
-            MAX(chapter.uploaded) as last_uploaded
-        FROM manga
-            JOIN user_library
-                ON manga.id = user_library.manga_id
-            JOIN chapter
-                ON manga.id = chapter.manga_id
-        WHERE user_library.user_id = ?
-        GROUP by manga.id"#,
+            "SELECT * FROM manga
+            WHERE id IN (SELECT manga_id FROM user_library WHERE user_id = ?)",
         )
         .bind(user_id)
         .fetch(self.pool.read())
@@ -304,7 +248,6 @@ impl LibraryRepository for LibraryRepositoryImpl {
                 path: row.get(7),
                 cover_url: row.get(8),
                 date_added: row.get(9),
-                last_uploaded_at: row.get(10),
             })
             .map_err(LibraryRepositoryError::DbError)
         })
@@ -320,20 +263,16 @@ impl LibraryRepository for LibraryRepositoryImpl {
             return Ok(HashSet::new());
         }
 
-        let query_str = format!(
-            "SELECT manga_id FROM user_library WHERE user_id = ? AND manga_id IN ({})",
-            vec!["?"; manga_ids.len()].join(",")
-        );
-        let mut query = sqlx::query_scalar::<_, i64>(AssertSqlSafe(query_str)).bind(user_id);
-        for manga_id in manga_ids {
-            query = query.bind(manga_id);
-        }
+        let favorites: Vec<i64> = sqlx::query_scalar(
+            "SELECT manga_id FROM user_library
+             WHERE user_id = ? AND manga_id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(user_id)
+        .bind(Json(manga_ids))
+        .fetch_all(self.pool.read())
+        .await?;
 
-        Ok(query
-            .fetch_all(self.pool.read())
-            .await?
-            .into_iter()
-            .collect())
+        Ok(favorites.into_iter().collect())
     }
 
     async fn get_favorite_manga_paths(
@@ -346,30 +285,25 @@ impl LibraryRepository for LibraryRepositoryImpl {
             return Ok(HashSet::new());
         }
 
-        let query_str = format!(
+        let favorites: Vec<String> = sqlx::query_scalar(
             r#"
         SELECT manga.path
         FROM manga
         WHERE manga.source_id = ?
-            AND manga.path IN ({})
+            AND manga.path IN (SELECT value FROM json_each(?))
             AND EXISTS (
                 SELECT 1 FROM user_library
                 WHERE user_library.user_id = ?
                     AND user_library.manga_id = manga.id
             )"#,
-            vec!["?"; paths.len()].join(",")
-        );
-        let mut query = sqlx::query_scalar::<_, String>(AssertSqlSafe(query_str)).bind(source_id);
-        for path in paths {
-            query = query.bind(path);
-        }
+        )
+        .bind(source_id)
+        .bind(Json(paths))
+        .bind(user_id)
+        .fetch_all(self.pool.read())
+        .await?;
 
-        Ok(query
-            .bind(user_id)
-            .fetch_all(self.pool.read())
-            .await?
-            .into_iter()
-            .collect())
+        Ok(favorites.into_iter().collect())
     }
 
     async fn get_manga_from_library_by_category_id(
@@ -407,7 +341,6 @@ impl LibraryRepository for LibraryRepositoryImpl {
             path: row.get(7),
             cover_url: row.get(8),
             date_added: row.get(9),
-            last_uploaded_at: None,
         })
         .collect();
 
@@ -581,7 +514,7 @@ impl LibraryRepository for LibraryRepositoryImpl {
                 read_at = MAX(user_history.read_at, excluded.read_at),
                 is_complete = MAX(user_history.is_complete, excluded.is_complete)"#,
         )
-        .bind(sqlx::types::Json(pairs))
+        .bind(Json(pairs))
         .bind(user_id)
         .execute(&mut *tx)
         .await?

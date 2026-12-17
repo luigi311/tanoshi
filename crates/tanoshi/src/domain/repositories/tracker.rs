@@ -8,7 +8,7 @@ use crate::domain::entities::tracker::{PendingProgress, Token, TrackedManga, Tra
 pub enum TrackerRepositoryError {
     #[error("tracker not available")]
     NoTracker,
-    #[error("tracker unauthorized")]
+    #[error("sign in to this tracker again")]
     Unauthorized,
     #[error("database return error: {0}")]
     DbError(#[from] sqlx::Error),

@@ -177,7 +177,7 @@ impl Tracker for AniList {
           }
         ";
 
-        let res = self
+        let res = match self
             .post_graphql(
                 token,
                 &json!({
@@ -187,7 +187,11 @@ impl Tracker for AniList {
                     }
                 }),
             )
-            .await?;
+            .await
+        {
+            Err(Error::NotFound) => return Ok(vec![]),
+            res => res?,
+        };
 
         debug!("res: {res:?}");
 
@@ -455,6 +459,9 @@ impl AniList {
             || message == "Invalid token"
         {
             return Err(Error::Unauthorized);
+        }
+        if error.is_some_and(|error| error["status"] == 404) {
+            return Err(Error::NotFound);
         }
         if !status.is_success() || error.is_some() {
             return Err(anyhow!("AniList refused the request: {status} {message}").into());

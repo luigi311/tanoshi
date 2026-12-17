@@ -20,10 +20,12 @@ tanoshi = { path = "../tanoshi", default-features = false, features = [
 ] }
 tanoshi-vm = { path = "../tanoshi-vm", default-features = false }
 tanoshi-tracker = { path = "../tanoshi-tracker" }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
-portpicker = "0.1"
+tokio = { version = "1", features = ["signal", "sync"] }
+anyhow = "1.0"
+futures = "0.3"
 log = "0.4"
 env_logger = { version = "0.11", default-features = false }
+tauri-plugin-dialog = "2"
 tauri-plugin-notification = "2"
 tauri-plugin-shell = "2"
 

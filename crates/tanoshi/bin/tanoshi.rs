@@ -2,8 +2,10 @@
 extern crate log;
 extern crate argon2;
 
+use anyhow::Context;
 use clap::Parser;
-use std::{ffi::OsString, path::PathBuf};
+use futures::FutureExt;
+use std::{ffi::OsString, net::TcpListener, path::PathBuf};
 
 use tanoshi::{application::bootstrap, infrastructure::config::Config};
 
@@ -73,34 +75,17 @@ async fn run_server() -> Result<(), anyhow::Error> {
 
     debug!("config: {}", config.summary());
 
+    // First, so that nothing runs if another server is using the port.
     let port = config.port;
+    let listener = TcpListener::bind(("0.0.0.0", port))
+        .with_context(|| format!("failed to listen on port {port}"))?;
+
     let app = bootstrap::bootstrap(config).await?;
-
-    // On its own, as the server works without it.
-    let _telegram_bot = app.telegram_bot.map(tokio::spawn);
-    let server_fut = app.server_builder.serve(([0, 0, 0, 0], port));
-
-    info!("server listening on port {port}");
-
-    tokio::select! {
-        _ = server_fut => {
-            info!("server shutdown");
-        }
-        _ = app.update_worker_handle => {
-            warn!("update worker quit unexpectedly");
-        }
-        _ = app.download_worker_handle => {
-            warn!("download worker quit unexpectedly");
-        }
-        signal = shutdown_signal() => {
-            info!("{signal} signal received, shutting down");
-        }
-    }
-
-    info!("closing database...");
-    app.pool.close().await;
-
-    Ok(())
+    let shutdown = async {
+        let signal = shutdown_signal().await;
+        info!("{signal} signal received, shutting down");
+    };
+    app.run(listener, shutdown.boxed()).await
 }
 
 /// Waits for Ctrl+C or, on Unix, the SIGTERM sent by Docker and systemd.

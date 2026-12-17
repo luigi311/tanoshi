@@ -134,6 +134,7 @@ local_path:
 | `path` | String | Required path to its manga directory. |
 
 Local sources support image folders and `.cbz`, `.cbr`, and `.cb7` comic archives.
+A page in an archive can have up to 64 MiB; image folders have no limit.
 Use `local_path: []` to register no local sources. Keep existing list entries in
 the same order after adding local manga to your library: local source IDs are
 assigned from their positions in this list.

@@ -13,7 +13,8 @@ pub struct DownloadQueueUpdate {
 }
 
 /// The download queue as plain data, ordered by priority, then date added, then
-/// chapter id. Rows are found by chapter id through an index, so applying a
+/// chapter id. Chapters without pages follow in the order their source is asked
+/// for them. Rows are found by chapter id through an index, so applying a
 /// snapshot of the whole queue stays linear and a progress update is O(1).
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct DownloadQueueState {
@@ -23,8 +24,11 @@ pub struct DownloadQueueState {
     version: Option<i64>,
 }
 
-fn order(entry: &DownloadQueue) -> (i64, i64, i64) {
-    (entry.priority, entry.date_added, entry.chapter_id)
+fn order(entry: &DownloadQueue) -> (bool, i64, i64, i64) {
+    let waiting = entry.total == 0;
+    // Sources list the newest chapter first, so the oldest has the last ID.
+    let id = if waiting { -entry.chapter_id } else { entry.chapter_id };
+    (waiting, entry.priority, entry.date_added, id)
 }
 
 impl DownloadQueueState {
@@ -197,5 +201,14 @@ mod tests {
             vec![]
         )));
         assert_eq!(ids(&state), [3, 2, 1]);
+    }
+
+    #[test]
+    fn chapters_without_pages_follow_oldest_first() {
+        let waiting = |id| DownloadQueue { total: 0, date_added: 50, ..entry(id, 0) };
+        let mut state = DownloadQueueState::default();
+        let rows = vec![waiting(1), waiting(2), waiting(3), entry(4, 10)];
+        assert!(state.apply(update(true, 0, 0, rows, vec![])));
+        assert_eq!(ids(&state), [4, 3, 2, 1]);
     }
 }

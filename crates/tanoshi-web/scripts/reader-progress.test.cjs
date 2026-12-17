@@ -17,12 +17,15 @@ const [token, otherToken] = [tokenOf(1), tokenOf(2)];
 // What the server saved for each chapter, the saves in the order they came in,
 // and how it answers one: after a promise, or with an error.
 let saved, saves, answer, orders, activate, waitForChapter;
+// Whether the server fails to answer an operation.
+let refuse;
 let pageCount, pageHeight;
 let session = 1_800_000_000_000_000;
 
 const readProgress = (id) => saved[id] && { at: "2026-01-02T00:00:00", ...saved[id] };
 
 async function resolve(operation, variables) {
+  if (refuse?.(operation, variables)) return null;
   switch (operation) {
     case "FetchServerStatus": return { serverStatus: { activated: true, loggedin: true, isAdmin: true, version: "test" } };
     case "ReaderSession": return activate(++session);
@@ -42,6 +45,7 @@ async function resolve(operation, variables) {
       chapters: [{ id: 1, title: "Opening", number: 1, scanlator: "", uploaded: "2026-01-01T00:00:00",
         readProgress: readProgress(1), downloadedPath: null, isRemoved: false, downloadStatus: null }],
     } };
+    case "RefreshChapters": return { refreshChapters: true };
     case "UpdatePageReadAt": {
       const { chapterId, page, isComplete } = variables;
       saves.push([chapterId, page + 1, isComplete]);
@@ -137,6 +141,7 @@ beforeEach(() => {
     return { readerSession };
   };
   waitForChapter = null;
+  refuse = null;
   pageCount = 10;
   pageHeight = 800;
 });
@@ -475,4 +480,32 @@ test("turning back before the debounce keeps completion", { timeout: 20000 }, as
   await reader.turnTo(6);
   await eventually(() => saved[1]?.lastPage === 5);
   assert.equal(saved[1].isComplete, true);
+});
+
+test("a failed refresh keeps the chapters of a manga", { timeout: 20000 }, async (t) => {
+  const reader = await Reader.open(t, "single");
+  await call("Page.navigate", { url: `${origin}/manga/1` }, reader.sessionId);
+  const list = `!!document.querySelector("#chapters li span") && document.body.innerText.includes("Source")`;
+  await reader.until(list);
+
+  const [chapters, fromSource, fromServer] = ["RefreshChapters", "FetchMangaDetail true", "FetchMangaDetail false"];
+  for (const [refused, expected, error] of [
+    [[], [chapters, fromSource], /^$/],
+    [[chapters], [chapters, fromServer], /^failed to refresh: .*RefreshChapters failed$/],
+    [[fromSource], [chapters, fromSource, fromServer], /^failed to refresh: .*FetchMangaDetail failed$/],
+    [[chapters, fromServer], [chapters, fromServer], /FetchMangaDetail failed$/],
+  ]) {
+    const operations = [];
+    refuse = (operation, { refresh }) => {
+      const name = refresh === undefined ? operation : `${operation} ${refresh}`;
+      operations.push(name);
+      return refused.includes(name);
+    };
+    await reader.evaluate(`document.querySelector("#refresh-btn").click()`);
+    await eventually(() => operations.length >= expected.length, `${expected} instead of ${operations}`);
+    await delay(200);
+    assert.deepEqual(operations, expected);
+    assert.ok(await reader.evaluate(list), `the page is empty without ${refused}`);
+    assert.match(await reader.evaluate(`document.querySelector(".snackbar span")?.textContent ?? ""`), error);
+  }
 });

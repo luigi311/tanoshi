@@ -233,15 +233,16 @@ export function search_set_covers(cont,packed,count){
 }
 
 let qT;
+const pages=(dl,tot)=>tot>0?dl+"/"+tot:"Waiting";
 export function queue_new_store(){return new Map()}
 export function queue_set_progress(map,id,dl,tot){
   const r=map.get(id);if(!r)return false;
-  if(r.dl!==dl||r.tot!==tot){r.cn.data=dl+"/"+tot;r.bs.width=tot>0?(dl/tot*100)+"%":"0%";r.dl=dl;r.tot=tot}
+  if(r.dl!==dl||r.tot!==tot){r.cn.data=pages(dl,tot);r.bs.width=tot>0?(dl/tot*100)+"%":"0%";r.dl=dl;r.tot=tot}
   return true;
 }
 export function queue_move(ul,map,id,pos,dl,tot){
   const r=map.get(id);if(!r)return false;
-  if(r.dl!==dl||r.tot!==tot){r.cn.data=dl+"/"+tot;r.bs.width=tot>0?(dl/tot*100)+"%":"0%";r.dl=dl;r.tot=tot}
+  if(r.dl!==dl||r.tot!==tot){r.cn.data=pages(dl,tot);r.bs.width=tot>0?(dl/tot*100)+"%":"0%";r.dl=dl;r.tot=tot}
   if(ul.children[pos]!==r.li){r.li.remove();ul.insertBefore(r.li,ul.children[pos]||null)}
   return true;
 }
@@ -266,14 +267,17 @@ export function queue_sync(ul,map,ids,packed,dls,tots,orderIds,fullSync){
     if(!r){
       const li=qT.cloneNode(true),bd=li.lastChild,r1=bd.children[0],r2=bd.children[1],bar=bd.children[2].firstChild;
       li.dataset.cid=String(id);
-      const cn=r2.children[1].firstChild;cn.data=dl+"/"+tot;bar.style.width=pct;
+      const cn=r2.children[1].firstChild;cn.data=pages(dl,tot);bar.style.width=pct;
       r={li,cn,bs:bar.style,dl,tot,ls:[r1.children[0],r1.children[1],r2.children[0]],lt:[]};map.set(id,r);
-    }else if(r.dl!==dl||r.tot!==tot){r.cn.data=dl+"/"+tot;r.bs.width=pct;r.dl=dl;r.tot=tot}
+    }else if(r.dl!==dl||r.tot!==tot){r.cn.data=pages(dl,tot);r.bs.width=pct;r.dl=dl;r.tot=tot}
     for(let k=0;k<3;k++)if(r.lt[k]!==p[j+k])r.ls[k].textContent=r.lt[k]=p[j+k];
-    if(p[j+3]==="1"&&!r.retry){
-      r.retry=E("button");r.retry.id="retry-btn";r.retry.textContent="Failed · Retry";
-      r.li.lastChild.appendChild(r.retry);
-    }else if(p[j+3]!=="1"&&r.retry){r.retry.remove();r.retry=null}
+    const err=p[j+3];
+    if(err&&!r.err){
+      const b=E("button");b.id="retry-btn";b.textContent="Failed · Retry";
+      r.err=E("div",0,"display:flex;flex-direction:column;align-items:center;overflow-wrap:anywhere;");
+      r.err.append(E("span",0,"font-size:smaller;"),b);r.li.lastChild.appendChild(r.err);
+    }else if(!err&&r.err){r.err.remove();r.err=null}
+    if(err)r.err.firstChild.textContent=err;
   }
   if(!fullSync)return;
   const n=orderIds.length;

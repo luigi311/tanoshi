@@ -1,6 +1,7 @@
 use chrono::NaiveDateTime;
 
-pub const MAX_VALIDATION_FAILURES: i64 = 3;
+/// How often a page, or the list of a chapter's pages, may fail.
+pub const MAX_ATTEMPTS: u32 = 12;
 
 #[derive(Debug, Clone)]
 pub struct DownloadQueue {
@@ -14,19 +15,36 @@ pub struct DownloadQueue {
     pub rank: i64,
     pub url: String,
     pub priority: i64,
+    /// How often this page failed.
+    pub failures: u32,
     pub date_added: NaiveDateTime,
 }
 
+/// A chapter that isn't in the queue yet, or that failed there. Its source has
+/// to list the pages first.
+#[derive(Debug, Clone)]
+pub struct DownloadRequest {
+    pub chapter_id: i64,
+    /// How often it failed in a row.
+    pub attempts: u32,
+    /// In seconds since 1970.
+    pub retry_at: i64,
+}
+
+/// A chapter in the queue, or one that is requested. The latter has no pages
+/// yet, so its total is 0, and is due at `date_added`.
 #[derive(Debug, Clone)]
 pub struct DownloadQueueEntry {
     pub source_id: i64,
+    /// Empty for a requested chapter.
     pub source_name: String,
     pub manga_id: i64,
     pub manga_title: String,
     pub chapter_id: i64,
     pub chapter_title: String,
     pub downloaded: i64,
-    pub failed: bool,
+    /// Why the last attempt failed, until the next one.
+    pub error: Option<String>,
     pub total: i64,
     pub priority: i64,
     pub date_added: NaiveDateTime,

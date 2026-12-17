@@ -47,7 +47,7 @@ pub struct DownloadQueue {
     pub chapter_id: i64,
     pub chapter_title: String,
     pub downloaded: i64,
-    pub failed: bool,
+    pub error: Option<String>,
     pub total: i64,
     pub priority: i64,
     pub date_added: i64,

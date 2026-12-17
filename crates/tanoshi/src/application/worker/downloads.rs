@@ -2,21 +2,21 @@ use crate::{
     domain::{
         entities::{
             chapter::Chapter,
-            download::{DownloadQueue, DownloadQueueEntry},
+            download::{DownloadQueue, DownloadQueueEntry, MAX_ATTEMPTS},
             manga::Manga,
         },
         repositories::{
-            chapter::ChapterRepository, download::DownloadRepository, library::LibraryRepository,
-            manga::MangaRepository,
+            chapter::ChapterRepository, download::DownloadRepository, manga::MangaRepository,
         },
     },
     infrastructure::{
+        archive::MAX_PAGE_SIZE,
         domain::repositories::user::UserRepositoryImpl,
         local::{self, LocalMangaInfo},
         notification::Notification,
     },
 };
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use bytes::Bytes;
 use chrono::Utc;
 use reqwest::Url;
@@ -36,8 +36,6 @@ use tokio::{
     task::{JoinHandle, spawn_blocking},
     time::{Duration, Instant, sleep, sleep_until},
 };
-
-use super::updates::ChapterUpdateReceiver;
 
 #[cfg(test)]
 #[path = "downloads_tests.rs"]
@@ -77,7 +75,6 @@ fn page_prefix(rank: i64) -> String {
     format!("{rank:04}_")
 }
 
-const MAX_PAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DECODED_BYTES: usize = 256 * 1024 * 1024;
 
 /// Decode one frame at a time and bound the total work even for tiny frames.
@@ -97,7 +94,7 @@ fn validate_frames(frames: image::Frames<'_>, mut budget: image::Limits) -> Resu
 fn image_extension(data: &[u8]) -> Result<&'static str> {
     use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 
-    anyhow::ensure!(data.len() <= MAX_PAGE_BYTES, "page exceeds 64 MiB");
+    anyhow::ensure!(data.len() as u64 <= MAX_PAGE_SIZE, "page exceeds 64 MiB");
     if data.trim_ascii_start().starts_with(b"<") {
         let xml = std::str::from_utf8(data)?;
         // Accept SVG DOCTYPE declarations without loading external resources
@@ -212,15 +209,11 @@ fn image_extension(data: &[u8]) -> Result<&'static str> {
     Ok(format.extensions_str()[0])
 }
 
-#[derive(Debug, thiserror::Error)]
-#[error("{0} is not an image: {1}")]
-struct InvalidPage(Url, anyhow::Error);
-
 /// A page's name in the archive. Browsers cache pages by name, so it identifies
 /// the image: downloading a chapter again reuses the pages that are the same
 /// and shows the ones that changed. Fails if the data isn't an image.
 fn page_name(rank: i64, url: &Url, data: &[u8]) -> Result<String> {
-    let extension = image_extension(data).map_err(|e| InvalidPage(url.clone(), e))?;
+    let extension = image_extension(data).with_context(|| format!("{url} is not an image"))?;
     let hash = Sha256::digest(data);
     let hash = u64::from_be_bytes(hash[..8].try_into().expect("a SHA-256 hash has 32 bytes"));
     Ok(format!("{}{hash:016x}.{extension}", page_prefix(rank)))
@@ -228,8 +221,6 @@ fn page_name(rank: i64, url: &Url, data: &[u8]) -> Result<String> {
 
 #[derive(Debug)]
 pub enum Command {
-    InsertIntoQueue(i64),
-    InsertIntoQueueBySourcePath(i64, String),
     CleanupCancelledChapter(DownloadQueueEntry),
     Download,
 }
@@ -239,33 +230,30 @@ pub fn pause_file(download_dir: impl AsRef<Path>) -> PathBuf {
     download_dir.as_ref().join(".pause")
 }
 
-pub struct DownloadWorker<C, D, M, L>
+pub struct DownloadWorker<C, D, M>
 where
     C: ChapterRepository + 'static,
     D: DownloadRepository + 'static,
     M: MangaRepository + 'static,
-    L: LibraryRepository + 'static,
 {
     download_dir: PathBuf,
     chapter_repo: C,
     manga_repo: M,
     download_repo: D,
-    library_repo: L,
     ext: ExtensionManager,
     _notifier: Notification<UserRepositoryImpl>,
     rx: DownloadReceiver,
     pending_commands: VecDeque<Command>,
-    chapter_update_receiver: ChapterUpdateReceiver,
-    auto_download_chapter: bool,
     validated_chapter: Option<i64>,
+    /// When to look for a requested chapter.
+    next_request: Option<Instant>,
 }
 
-impl<C, D, M, L> DownloadWorker<C, D, M, L>
+impl<C, D, M> DownloadWorker<C, D, M>
 where
     C: ChapterRepository + 'static,
     D: DownloadRepository + 'static,
     M: MangaRepository + 'static,
-    L: LibraryRepository + 'static,
 {
     #[allow(clippy::too_many_arguments)]
     pub fn new<P: AsRef<Path>>(
@@ -273,26 +261,21 @@ where
         chapter_repo: C,
         manga_repo: M,
         download_repo: D,
-        library_repo: L,
         ext: ExtensionManager,
         notifier: Notification<UserRepositoryImpl>,
         download_receiver: DownloadReceiver,
-        chapter_update_receiver: ChapterUpdateReceiver,
-        auto_download_chapter: bool,
     ) -> Self {
         Self {
             download_dir: PathBuf::new().join(dir),
             chapter_repo,
             manga_repo,
             download_repo,
-            library_repo,
             ext: ext.with_priority(RequestPriority::Low),
             _notifier: notifier,
             rx: download_receiver,
             pending_commands: VecDeque::new(),
-            chapter_update_receiver,
-            auto_download_chapter,
             validated_chapter: None,
+            next_request: Some(Instant::now()),
         }
     }
 
@@ -302,11 +285,16 @@ where
             anyhow::bail!("local source can't be downloaded");
         }
 
+        let queued = self.download_repo.get_queued_pages(chapter.id).await?;
         if chapter.removed_at.is_some() {
-            anyhow::bail!(
+            anyhow::ensure!(
+                !queued.is_empty(),
                 "chapter {} is no longer available from its source",
                 chapter.id
             );
+            // Its pages can't be listed again, but may still be there.
+            self.download_repo.resume_download(chapter.id).await?;
+            return Ok(());
         }
 
         // Get the new pages before touching an earlier attempt. A finished
@@ -318,6 +306,11 @@ where
             .await?;
         if pages.is_empty() {
             anyhow::bail!("source returned no pages for chapter {}", chapter.id);
+        }
+        if queued == pages {
+            // It failed and goes on where it stopped.
+            self.download_repo.resume_download(chapter.id).await?;
+            return Ok(());
         }
 
         let source = self.ext.get_source_info(manga.source_id)?;
@@ -341,11 +334,6 @@ where
             async_fs::remove_file(temp_archive).await?;
         }
 
-        // Also clear any stale queue entries for this chapter
-        self.download_repo
-            .delete_single_chapter_download_queue(chapter.id)
-            .await?;
-
         let priority = self
             .download_repo
             .get_download_queue_last_priority()
@@ -367,12 +355,49 @@ where
                 url: page.clone(),
                 priority,
                 date_added,
+                failures: 0,
             });
         }
 
-        self.download_repo.insert_download_queue(&queue).await?;
+        self.download_repo
+            .insert_download_queue(chapter.id, &queue)
+            .await?;
 
         Ok(())
+    }
+
+    /// Moves one requested chapter to the queue. Returns when to look for the
+    /// next one.
+    async fn queue_requested_chapter(&mut self) -> Result<Option<Instant>> {
+        // New requests can be arranged in the queue while it is paused.
+        let max_attempts = if self.paused().await { 1 } else { MAX_ATTEMPTS };
+        let Some(request) = self
+            .download_repo
+            .get_next_download_request(max_attempts)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let now = Utc::now().timestamp();
+        if let Ok(wait @ 1..) = u64::try_from(request.retry_at - now) {
+            return Ok(Some(Instant::now() + Duration::from_secs(wait)));
+        }
+
+        let id = request.chapter_id;
+        let queued = self.download_repo.get_queued_chapter(id).await?;
+        if queued.is_some_and(|chapter| chapter.downloaded == chapter.total) {
+            // Only finishing its archive failed, which needs no source.
+            self.download_repo.resume_download(id).await?;
+            return Ok(Some(Instant::now()));
+        }
+        let chapter = self.chapter_repo.get_chapter_by_id(id).await?;
+        if let Err(error) = self.insert_to_queue(&chapter).await {
+            let error = format!("{error:#}");
+            self.download_repo
+                .retry_download_request(&request, retry_at(id, request.attempts, &error), &error)
+                .await?;
+        }
+        Ok(Some(Instant::now()))
     }
 
     async fn paused(&self) -> bool {
@@ -384,11 +409,11 @@ where
     async fn cleanup_cancelled_chapter(&mut self, chapter: &DownloadQueueEntry) -> Result<()> {
         // A requeue may have arrived before this cleanup command. Its archive
         // belongs to the new download and must be preserved.
-        if !self
+        if self
             .download_repo
-            .get_download_queue(&[chapter.chapter_id])
+            .get_queued_chapter(chapter.chapter_id)
             .await?
-            .is_empty()
+            .is_some()
         {
             return Ok(());
         }
@@ -424,8 +449,7 @@ where
                             let page = archive.by_index(index)?;
                             let name = page.name()?.into_owned();
                             let mut data = Vec::new();
-                            if let Err(error) =
-                                page.take(MAX_PAGE_BYTES as u64 + 1).read_to_end(&mut data)
+                            if let Err(error) = page.take(MAX_PAGE_SIZE + 1).read_to_end(&mut data)
                             {
                                 if matches!(
                                     error.kind(),
@@ -590,21 +614,10 @@ where
             let request = async {
                 let mut attempts = 0;
                 loop {
-                    match ext.get_image_bytes(queue.source_id, url.to_string()).await {
-                        Ok(bytes) => return Ok(bytes),
-                        Err(error) => {
-                            error!(
-                                "failed to download {} (attempt {}/{MAX_RETRIES}), reason: {error}",
-                                queue.url,
-                                attempts + 1
-                            );
-                        }
-                    }
+                    let result = ext.get_image_bytes(queue.source_id, url.to_string()).await;
                     attempts += 1;
-                    if attempts >= MAX_RETRIES {
-                        return Err(anyhow!(
-                            "failed to download {url} after {MAX_RETRIES} attempts"
-                        ));
+                    if result.is_ok() || attempts == MAX_RETRIES {
+                        return result.with_context(|| format!("failed to download {url}"));
                     }
                     sleep(RETRY_DELAY).await;
                 }
@@ -620,9 +633,9 @@ where
                                 if chapter.chapter_id == queue.chapter_id {
                                     // A requeue makes the old cleanup stale. Check
                                     // before dropping the current image request.
-                                    match self.download_repo.get_download_queue(&[chapter.chapter_id]).await {
-                                        Ok(queued) if queued.is_empty() => break chapter,
-                                        Ok(_) => continue,
+                                    match self.download_repo.get_queued_chapter(chapter.chapter_id).await {
+                                        Ok(None) => break chapter,
+                                        Ok(Some(_)) => continue,
                                         Err(error) => {
                                             error!("failed to check cancellation for chapter {}: {error}", chapter.chapter_id);
                                             continue;
@@ -655,21 +668,34 @@ where
         Ok(None)
     }
 
-    // Returns whether there was work, including recovery or finalization.
+    /// Downloads the next page. Returns whether there was work, including
+    /// recovery or finalization. If it fails, its chapter is tried again later.
     async fn download(&mut self) -> Result<bool> {
+        let Some(page) = self.download_repo.get_single_download_queue().await? else {
+            return Ok(false);
+        };
+        if let Err(error) = self.download_page(&page).await {
+            let error = format!("{error:#}");
+            let retry_at = retry_at(page.chapter_id, page.failures, &error);
+            self.download_repo
+                .retry_download(page.id, retry_at, &error)
+                .await?;
+            self.next_request = Some(Instant::now());
+        }
+        Ok(true)
+    }
+
+    async fn download_page(&mut self, queue: &DownloadQueue) -> Result<()> {
         // Reuse validation only across successful downloads. A failed write
         // may leave damaged entries, so every error forces a fresh check.
         let validated_chapter = self.validated_chapter.take();
-        let Some(queue) = self.download_repo.get_single_download_queue().await? else {
-            return Ok(false);
-        };
-        let progress = self
+        let Some(progress) = self
             .download_repo
-            .get_download_queue(&[queue.chapter_id])
-            .await?;
-        let Some(progress) = progress.first() else {
+            .get_queued_chapter(queue.chapter_id)
+            .await?
+        else {
             // The chapter may have been removed while we were reading it.
-            return Ok(true);
+            return Ok(());
         };
         let complete = progress.downloaded == progress.total;
         let manga_path = self
@@ -695,8 +721,7 @@ where
                     Some(ZipError::InvalidArchive(_))
                 ) =>
             {
-                self.restart_chapter(&queue, &tmp).await?;
-                return Ok(true);
+                return self.restart_chapter(queue, &tmp).await;
             }
             Err(error) => return Err(error),
         };
@@ -709,13 +734,11 @@ where
             .collect();
         if readable_pages.len() < progress.downloaded as usize {
             drop(archive);
-            self.restart_chapter(&queue, &tmp).await?;
-            return Ok(true);
+            return self.restart_chapter(queue, &tmp).await;
         }
         if complete {
             drop(archive);
-            self.finish_chapter(&queue, &tmp, &archive_path).await?;
-            return Ok(true);
+            return self.finish_chapter(queue, &tmp, &archive_path).await;
         }
 
         let url = Url::parse(&queue.url)?;
@@ -726,30 +749,14 @@ where
         let append = archive.is_some();
         drop(archive);
         if !already_written {
-            let Some(data) = self.fetch_image(&queue, &url).await? else {
-                return Ok(true);
+            let Some(data) = self.fetch_image(queue, &url).await? else {
+                return Ok(());
             };
 
             // Finish and flush in one blocking task, awaiting it before progress
             // updates or cleanup commands can run. A hard exit during this write
             // is handled by archive recovery on the next run.
-            if let Err(error) =
-                Self::write_page(&manga_path, &tmp, queue.rank, &url, data, append).await
-            {
-                if error.is::<InvalidPage>()
-                    && self
-                        .download_repo
-                        .record_validation_failure(queue.id)
-                        .await?
-                {
-                    error!(
-                        "chapter {} failed image validation repeatedly: {error}",
-                        queue.chapter_id
-                    );
-                    return Ok(true);
-                }
-                return Err(error);
-            }
+            Self::write_page(&manga_path, &tmp, queue.rank, &url, data, append).await?;
         }
 
         self.download_repo
@@ -760,11 +767,11 @@ where
             .get_single_chapter_download_status(queue.chapter_id)
             .await?
         {
-            self.finish_chapter(&queue, &tmp, &archive_path).await?;
+            self.finish_chapter(queue, &tmp, &archive_path).await?;
         } else {
             self.validated_chapter = Some(queue.chapter_id);
         }
-        Ok(true)
+        Ok(())
     }
 
     pub async fn run(mut self) {
@@ -772,12 +779,7 @@ where
         loop {
             // Drain commands received during the fetch before starting more work.
             tokio::select! {
-                _ = async {
-                    match next_download {
-                        Some(deadline) => sleep_until(deadline).await,
-                        None => std::future::pending().await,
-                    }
-                }, if self.pending_commands.is_empty() => {
+                _ = wait_until(next_download), if self.pending_commands.is_empty() => {
                     next_download = if self.paused().await {
                         None
                     } else {
@@ -791,44 +793,15 @@ where
                         }
                     };
                 }
-                Ok(chapter) = self.chapter_update_receiver.recv(), if self.pending_commands.is_empty() => {
-                    if self.auto_download_chapter {
-                        let manga = self.manga_repo.get_manga_by_id(chapter.chapter.manga_id).await;
-                        let manga_title = manga.map(|m| m.title).unwrap_or_default();
-                        // Check if chapter is already downloaded
-                        match self.download_repo.get_chapter_downloaded_path(chapter.chapter.id).await {
-                            Ok(Some(_)) => {
-                                debug!("chapter {} for manga {} already downloaded, skipping", chapter.chapter.title, manga_title);
-                                continue;
-                            }
-                            Ok(None) => {}
-                            Err(e) => {
-                                error!("failed to get downloaded path for chapter {}, reason: {:?}", chapter.chapter.id, e);
-                            }
+                _ = wait_until(self.next_request), if self.pending_commands.is_empty() => {
+                    self.next_request = match self.queue_requested_chapter().await {
+                        Ok(next) => next,
+                        Err(error) => {
+                            error!("failed to queue requested chapters: {error}");
+                            Some(Instant::now() + QUEUE_RETRY_DELAY)
                         }
-                        match self.library_repo.get_users_by_manga_id(chapter.chapter.manga_id).await {
-                            Ok(users) => {
-                                if users.is_empty() {
-                                    debug!("manga {} not in library, skipping auto download for chapter {}", manga_title, chapter.chapter.title);
-                                    continue;
-                                }
-                            }
-                            Err(e) => {
-                                error!("failed to get library users for manga {}, reason: {:?}", manga_title, e);
-                            }
-                        }
-
-                        let insert_result = self
-                            .insert_to_queue(&chapter.chapter)
-                            .await;
-                        match insert_result {
-                            Err(e) => {
-                                error!("failed to insert queue, reason {e}");
-                            } Ok(()) => {
-                                next_download.get_or_insert_with(Instant::now);
-                            }
-                        }
-                    }
+                    };
+                    next_download.get_or_insert_with(Instant::now);
                 }
                 Some(cmd) = async {
                     match self.pending_commands.pop_front() {
@@ -837,50 +810,6 @@ where
                     }
                 } => {
                     match cmd {
-                        Command::InsertIntoQueue(chapter_id) => {
-                            let chapter_result = self
-                                .chapter_repo
-                                .get_chapter_by_id(chapter_id)
-                                .await;
-                            match chapter_result {
-                                Ok(chapter) => {
-                                    let insert_result = self.insert_to_queue(&chapter).await;
-                                    match insert_result {
-                                        Err(e) => {
-                                            error!("failed to insert queue, reason {e}");
-                                        }
-                                        Ok(()) => {
-                                            next_download.get_or_insert_with(Instant::now);
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    error!("chapter {chapter_id} not found, {e}");
-                                }
-                            }
-                        }
-                        Command::InsertIntoQueueBySourcePath(source_id, path) => {
-                            let chapter_result = self
-                                .chapter_repo
-                                .get_chapter_by_source_id_path(source_id, &path)
-                                .await;
-                            match chapter_result {
-                                Ok(chapter) => {
-                                    let insert_result = self.insert_to_queue(&chapter).await;
-                                    match insert_result {
-                                        Err(e) => {
-                                            error!("failed to insert queue, reason {e}");
-                                        }
-                                        Ok(()) => {
-                                            next_download.get_or_insert_with(Instant::now);
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    error!("chapter {source_id} {path} not found: {e}");
-                                }
-                            }
-                        }
                         Command::CleanupCancelledChapter(chapter) => {
                             // Commands run between page downloads, so an image
                             // request cannot recreate the archive after cleanup.
@@ -890,6 +819,7 @@ where
                         }
                         Command::Download => {
                             next_download = Some(Instant::now());
+                            self.next_request = Some(Instant::now());
                         }
                     }
                 }
@@ -898,28 +828,45 @@ where
     }
 }
 
+/// When to try a chapter again that failed, in seconds since 1970. Every wait is
+/// twice as long as the one before, so a source that is down overnight doesn't
+/// use up all attempts.
+fn retry_at(chapter_id: i64, earlier_attempts: u32, error: &str) -> i64 {
+    let delay = QUEUE_RETRY_DELAY.as_secs() << earlier_attempts;
+    let attempt = earlier_attempts + 1;
+    if attempt < MAX_ATTEMPTS {
+        warn!("failed to download chapter {chapter_id}: {error}; retrying in {delay} seconds");
+    } else {
+        error!("failed to download chapter {chapter_id} {attempt} times, giving up: {error}");
+    }
+    Utc::now().timestamp() + delay as i64
+}
+
+async fn wait_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
 pub fn channel() -> (DownloadSender, DownloadReceiver) {
     tokio::sync::mpsc::unbounded_channel::<Command>()
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn start<C, D, M, L, P>(
+pub fn start<C, D, M, P>(
     dir: P,
     chapter_repo: C,
     manga_repo: M,
     download_repo: D,
-    library_repo: L,
     ext: ExtensionManager,
     notifier: Notification<UserRepositoryImpl>,
     download_receiver: DownloadReceiver,
-    chapter_update_receiver: ChapterUpdateReceiver,
-    auto_download_chapter: bool,
 ) -> JoinHandle<()>
 where
     C: ChapterRepository + 'static,
     D: DownloadRepository + 'static,
     M: MangaRepository + 'static,
-    L: LibraryRepository + 'static,
     P: AsRef<Path>,
 {
     let download_worker = DownloadWorker::new(
@@ -927,12 +874,9 @@ where
         chapter_repo,
         manga_repo,
         download_repo,
-        library_repo,
         ext,
         notifier,
         download_receiver,
-        chapter_update_receiver,
-        auto_download_chapter,
     );
 
     tokio::spawn(download_worker.run())

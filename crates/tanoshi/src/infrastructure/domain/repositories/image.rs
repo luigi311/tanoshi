@@ -6,7 +6,7 @@ use crate::domain::{
     entities::image::Image,
     repositories::image::{ImageRepository, ImageRepositoryError},
 };
-use crate::infrastructure::local;
+use crate::infrastructure::{archive::TooLarge, local};
 
 #[derive(Clone)]
 pub struct ImageRepositoryImpl {
@@ -42,7 +42,7 @@ impl ImageRepository for ImageRepositoryImpl {
             .extension
             .get_image_bytes(source_id, url.to_string())
             .await
-            .map_err(|e| ImageRepositoryError::Other(format!("{e}")))?;
+            .map_err(read_error)?;
 
         // url.get avoids panicking when byte 80 is not a char boundary
         debug!(
@@ -62,13 +62,20 @@ impl ImageRepository for ImageRepositoryImpl {
         let data = tokio::task::spawn_blocking(move || local::read_from_archive(&path))
             .await
             .map_err(|e| ImageRepositoryError::Other(format!("{e}")))?
-            .map_err(|e| ImageRepositoryError::Other(format!("{e}")))?;
+            .map_err(read_error)?;
 
         Ok(Image {
             content_type,
             data: data.into(),
         })
     }
+}
+
+fn read_error(error: anyhow::Error) -> ImageRepositoryError {
+    if error.is::<TooLarge>() {
+        return ImageRepositoryError::TooLarge;
+    }
+    ImageRepositoryError::Other(format!("{error}"))
 }
 
 /// Files can have any name, so leave out types that a browser would open as a

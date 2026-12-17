@@ -2,7 +2,7 @@ use std::{fs, path::PathBuf};
 
 use chrono::{NaiveDateTime, Utc};
 
-use super::ChapterRepositoryImpl;
+use super::{ChapterRepositoryImpl, chapter_from_row, select_chapters};
 use crate::{
     domain::{
         entities::{chapter::Chapter, page::Page},
@@ -13,6 +13,15 @@ use crate::{
         domain::repositories::download::DownloadRepositoryImpl,
     },
 };
+
+async fn chapter_by_path(pool: &Pool, path: &str) -> Chapter {
+    let row = select_chapters("WHERE path = ?")
+        .bind(path.to_owned())
+        .fetch_one(pool.read())
+        .await
+        .unwrap();
+    chapter_from_row(&row)
+}
 
 struct Fixture {
     dir: PathBuf,
@@ -69,10 +78,7 @@ impl Fixture {
         .await
         .unwrap();
         for chapter in &mut chapters {
-            *chapter = repo
-                .get_chapter_by_source_id_path(chapter.source_id, &chapter.path)
-                .await
-                .unwrap();
+            *chapter = chapter_by_path(&pool, &chapter.path).await;
         }
 
         sqlx::query("CREATE TABLE chapter_updates (chapter_id INTEGER NOT NULL)")
@@ -253,11 +259,7 @@ async fn new_chapters_get_date_added_without_updating_existing_chapters() {
     let before = Utc::now().naive_utc();
     fixture.repo.sync_chapters(1, 1, &chapters).await.unwrap();
     let after = Utc::now().naive_utc();
-    let stored = fixture
-        .repo
-        .get_chapter_by_source_id_path(1, "/chapter/3")
-        .await
-        .unwrap();
+    let stored = chapter_by_path(&fixture.pool, "/chapter/3").await;
     assert!(stored.date_added >= before && stored.date_added <= after);
     assert_eq!(stored.title, "New chapter");
     assert_eq!(stored.number, 3.0);
@@ -393,7 +395,15 @@ async fn chapters_that_return_keep_their_id_progress_and_download() {
     let fixture = Fixture::new().await;
     let mut three = vec![fixture.chapters[0].clone()];
     three.extend(fixture.new_chapters(2));
-    assert_eq!(fixture.repo.sync_chapters(1, 1, &three).await.unwrap(), 0);
+    assert_eq!(
+        fixture
+            .repo
+            .sync_chapters(1, 1, &three)
+            .await
+            .unwrap()
+            .removed,
+        0
+    );
     let original = fixture.chapters[0].clone();
     fixture
         .execute(
@@ -404,7 +414,12 @@ async fn chapters_that_return_keep_their_id_progress_and_download() {
         .await;
 
     assert_eq!(
-        fixture.repo.sync_chapters(1, 1, &three[1..]).await.unwrap(),
+        fixture
+            .repo
+            .sync_chapters(1, 1, &three[1..])
+            .await
+            .unwrap()
+            .removed,
         1
     );
     let removed = fixture.repo.get_chapter_by_id(original.id).await.unwrap();
@@ -413,18 +428,27 @@ async fn chapters_that_return_keep_their_id_progress_and_download() {
 
     // Repeating the same list neither counts nor re-dates the removal.
     assert_eq!(
-        fixture.repo.sync_chapters(1, 1, &three[1..]).await.unwrap(),
+        fixture
+            .repo
+            .sync_chapters(1, 1, &three[1..])
+            .await
+            .unwrap()
+            .removed,
         0
     );
     let repeated = fixture.repo.get_chapter_by_id(original.id).await.unwrap();
     assert_eq!(repeated.removed_at, removed.removed_at);
 
-    assert_eq!(fixture.repo.sync_chapters(1, 1, &three).await.unwrap(), 0);
-    let returned = fixture
-        .repo
-        .get_chapter_by_source_id_path(1, &original.path)
-        .await
-        .unwrap();
+    assert_eq!(
+        fixture
+            .repo
+            .sync_chapters(1, 1, &three)
+            .await
+            .unwrap()
+            .removed,
+        0
+    );
+    let returned = chapter_by_path(&fixture.pool, &original.path).await;
     assert_eq!(returned.id, original.id);
     assert_eq!(returned.removed_at, None);
     assert_eq!(returned.date_added, original.date_added);
@@ -438,9 +462,56 @@ async fn chapters_that_return_keep_their_id_progress_and_download() {
 }
 
 #[tokio::test]
+async fn only_chapters_that_were_not_known_are_added() {
+    let fixture = Fixture::new().await;
+    // Saved before all of its chapters were released.
+    fixture
+        .execute(
+            "INSERT INTO manga (id, source_id, title, path, cover_url, date_added)
+             VALUES (3, 1, 'Manga 3', '/manga/3', '/cover/3', '2000-01-01 00:00:00')",
+        )
+        .await;
+    let sync = async |manga_id, mut list: Vec<Chapter>| {
+        for chapter in &mut list {
+            chapter.manga_id = manga_id;
+        }
+        let changes = fixture.repo.sync_chapters(1, manga_id, &list).await;
+        changes.unwrap().added
+    };
+
+    // More than fit in one statement, the last of them twice.
+    let mut list = fixture.new_chapters(1_001);
+    list.push(list[1_000].clone());
+    assert_eq!(sync(3, list.clone()).await, 1_001);
+
+    // Changed, and from another manga.
+    list[0].title = "Renamed".into();
+    list.push(fixture.chapters[0].clone());
+    assert_eq!(sync(3, list.clone()).await, 0);
+
+    // A new address, also when the old one was gone for a while.
+    let mut moved = list.remove(0);
+    assert_eq!(sync(3, list.clone()).await, 0);
+    moved.path = "/moved".into();
+    list.push(moved);
+    assert_eq!(sync(3, list.clone()).await, 0);
+
+    // Another group's release, while the first is still listed.
+    let mut other = list[0].clone();
+    other.path = "/other-group".into();
+    other.scanlator = "Other group".into();
+    list.push(other);
+    assert_eq!(sync(3, list).await, 1);
+    fixture.pool.close().await;
+}
+
+#[tokio::test]
 async fn an_empty_list_changes_nothing() {
     let fixture = Fixture::new().await;
-    assert_eq!(fixture.repo.sync_chapters(1, 1, &[]).await.unwrap(), 0);
+    assert_eq!(
+        fixture.repo.sync_chapters(1, 1, &[]).await.unwrap().removed,
+        0
+    );
     assert!(fixture.updated_ids().await.is_empty());
     assert!(fixture.removed_paths().await.is_empty());
     fixture.pool.close().await;
@@ -489,7 +560,12 @@ async fn removal_respects_the_complete_path_set_and_scope() {
         )
         .await;
     assert_eq!(
-        fixture.repo.sync_chapters(1, 1, &chapters).await.unwrap(),
+        fixture
+            .repo
+            .sync_chapters(1, 1, &chapters)
+            .await
+            .unwrap()
+            .removed,
         1
     );
     // Manga 2's chapter and source 2's chapter are out of scope.
@@ -500,7 +576,8 @@ async fn removal_respects_the_complete_path_set_and_scope() {
             .repo
             .sync_chapters(1, 1, &fixture.chapters[..1])
             .await
-            .unwrap(),
+            .unwrap()
+            .removed,
         2_501
     );
     assert_eq!(fixture.removed_paths().await.len(), 2_501);
@@ -534,7 +611,12 @@ async fn a_failed_removal_rolls_back_the_whole_refresh() {
 
     fixture.execute("DROP TRIGGER reject_removal").await;
     assert_eq!(
-        fixture.repo.sync_chapters(1, 1, &list).await.unwrap(),
+        fixture
+            .repo
+            .sync_chapters(1, 1, &list)
+            .await
+            .unwrap()
+            .removed,
         2_001
     );
     fixture.pool.close().await;

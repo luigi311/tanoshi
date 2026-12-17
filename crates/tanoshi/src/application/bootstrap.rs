@@ -1,14 +1,14 @@
 //! Shared composition root for the server binary and the desktop app.
 //!
 //! Wires repositories, services and background workers from a [`Config`] and
-//! returns a ready-to-serve [`ServerBuilder`]; the caller picks the listen
-//! address and drives the returned worker handles.
+//! returns an [`App`] that is ready to [`run`](App::run) on a listener.
 
-use anyhow::Result;
+use anyhow::{Context, Error, Result, anyhow};
+use axum_server::Handle;
 use futures::future::BoxFuture;
 use futures::FutureExt;
-use std::time::Duration;
-use tokio::task::JoinHandle;
+use std::{net::TcpListener, time::Duration};
+use tokio::task::{JoinError, JoinHandle};
 
 use tanoshi_notifier::{gotify::Gotify, pushover::Pushover, telegram::Telegram};
 use tanoshi_tracker::{AniList, MyAnimeList};
@@ -34,10 +34,15 @@ use crate::{
             manga::MangaRepositoryImpl, source::SourceRepositoryImpl,
             tracker::TrackerRepositoryImpl, user::UserRepositoryImpl,
         },
-        local, notification,
+        local,
+        notification::{Channel, Notification},
     },
     presentation::{graphql::loader::DatabaseLoader, ServerBuilder},
 };
+
+/// How long requests may take to finish when the server stops. Docker waits 10
+/// seconds before it kills the process.
+const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// A fully wired application: background workers running and every service
 /// registered on the [`ServerBuilder`].
@@ -49,8 +54,74 @@ pub struct App {
     /// One for each tracker. The server works without them.
     pub tracker_worker_handles: Vec<JoinHandle<()>>,
     /// Long-running Telegram bot loop; present when telegram is configured.
-    /// Callers must poll or spawn it for Telegram notifications to work.
     pub telegram_bot: Option<BoxFuture<'static, ()>>,
+}
+
+impl App {
+    /// Serves on `listener` until `shutdown` completes, then stops everything.
+    /// Fails if the server or a worker that it needs stops before that.
+    ///
+    /// Boxed and out-of-line for the same reason as [`bootstrap`].
+    #[inline(never)]
+    pub fn run(
+        self,
+        listener: TcpListener,
+        shutdown: BoxFuture<'static, ()>,
+    ) -> BoxFuture<'static, Result<()>> {
+        self.run_inner(listener, shutdown).boxed()
+    }
+
+    async fn run_inner(
+        self,
+        listener: TcpListener,
+        shutdown: BoxFuture<'static, ()>,
+    ) -> Result<()> {
+        let address = listener.local_addr()?;
+        let handle = Handle::new();
+        let mut server = tokio::spawn(self.server_builder.serve(listener, handle.clone()));
+        let mut update_worker = self.update_worker_handle;
+        let mut download_worker = self.download_worker_handle;
+        // On its own, as the server works without it.
+        let telegram_bot = self.telegram_bot.map(tokio::spawn);
+        info!("server listening on {address}");
+
+        let result = tokio::select! {
+            result = &mut server => Err(stopped("server", result)),
+            result = &mut update_worker => Err(stopped("update worker", result.map(Ok))),
+            result = &mut download_worker => Err(stopped("download worker", result.map(Ok))),
+            () = shutdown => Ok(()),
+        };
+
+        if !server.is_finished() {
+            handle.graceful_shutdown(Some(SHUTDOWN_TIMEOUT));
+            let _ = server.await;
+        }
+        // Stop the remaining tasks before closing the pool they hold clones of.
+        for task in [update_worker, download_worker]
+            .into_iter()
+            .chain(self.tracker_worker_handles)
+            .chain(telegram_bot)
+        {
+            // The result of a finished one may already be taken.
+            if !task.is_finished() {
+                task.abort();
+                let _ = task.await;
+            }
+        }
+        info!("closing database...");
+        self.pool.close().await;
+
+        result
+    }
+}
+
+fn stopped(task: &str, result: Result<Result<()>, JoinError>) -> Error {
+    let reason = match result {
+        Ok(Ok(())) => anyhow!("it ended by itself"),
+        Ok(Err(error)) => error,
+        Err(error) => error.into(),
+    };
+    reason.context(format!("the {task} stopped unexpectedly"))
 }
 
 /// Wire up the application from `config`.
@@ -65,8 +136,9 @@ pub fn bootstrap(config: Config) -> BoxFuture<'static, Result<App>> {
 
 async fn bootstrap_inner(config: Config) -> Result<App> {
     info!("connecting to database at {}", config.database_path);
-    let pool =
-        database::establish_connection(&config.database_path, config.create_database).await?;
+    let pool = database::establish_connection(&config.database_path, config.create_database)
+        .await
+        .with_context(|| format!("failed to open the database at {}", config.database_path))?;
     info!("database connected");
 
     let user_repo = UserRepositoryImpl::new(pool.clone());
@@ -124,29 +196,23 @@ async fn bootstrap_inner(config: Config) -> Result<App> {
         }
     }
 
-    let mut notifier_builder = notification::Builder::new(user_repo.clone());
+    let mut notifier = Notification::new(user_repo.clone(), config.base_url.clone());
 
     let mut telegram_bot: Option<BoxFuture<'static, ()>> = None;
     if let Some(telegram_config) = config.telegram.clone() {
         let bot = Telegram::new(telegram_config.token);
         telegram_bot = Some(tanoshi_notifier::telegram::run(bot.clone()).boxed());
-        notifier_builder = notifier_builder.telegram(bot);
+        notifier.add_channel(Channel::Telegram, bot);
     }
 
     if let Some(pushover_cfg) = config.pushover.as_ref() {
-        notifier_builder =
-            notifier_builder.pushover(Pushover::new(pushover_cfg.application_key.clone()));
+        let pushover = Pushover::new(pushover_cfg.application_key.clone());
+        notifier.add_channel(Channel::Pushover, pushover);
     }
 
     if let Some(gotify_cfg) = config.gotify.as_ref() {
-        notifier_builder = notifier_builder.gotify(Gotify::new(gotify_cfg.base_url.clone()));
+        notifier.add_channel(Channel::Gotify, Gotify::new(gotify_cfg.base_url.clone()));
     }
-
-    if let Some(base_url) = config.base_url.as_ref() {
-        notifier_builder = notifier_builder.base_url(base_url.clone());
-    }
-
-    let notifier = notifier_builder.finish();
 
     // validate tracker configuration before spawning workers so a config
     // error cannot leave detached workers running against the pool
@@ -184,6 +250,9 @@ async fn bootstrap_inner(config: Config) -> Result<App> {
         None
     };
 
+    let (download_sender, download_receiver) = worker::downloads::channel();
+
+    let download_repo = DownloadRepositoryImpl::new(pool.clone());
     let (chapter_update_receiver, chapter_update_command_tx, update_worker_handle) =
         worker::updates::start(
             config.update_interval,
@@ -194,12 +263,12 @@ async fn bootstrap_inner(config: Config) -> Result<App> {
             extension_manager.clone(),
             notifier.clone(),
             config.extension_repository.clone(),
+            config
+                .auto_download_chapters
+                .then(|| DownloadService::new(download_repo.clone(), download_sender.clone())),
             &config.cache_path,
         );
 
-    let (download_sender, download_receiver) = worker::downloads::channel();
-
-    let download_repo = DownloadRepositoryImpl::new(pool.clone());
     let download_svc = DownloadService::new(download_repo.clone(), download_sender.clone());
 
     let download_worker_handle = worker::downloads::start(
@@ -207,12 +276,9 @@ async fn bootstrap_inner(config: Config) -> Result<App> {
         chapter_repo.clone(),
         manga_repo.clone(),
         download_repo.clone(),
-        library_repo.clone(),
         extension_manager.clone(),
         notifier.clone(),
         download_receiver,
-        chapter_update_receiver.resubscribe(),
-        config.auto_download_chapters,
     );
 
     let tracker_repo = TrackerRepositoryImpl::new(pool.clone(), mal_client.clone(), al_client);

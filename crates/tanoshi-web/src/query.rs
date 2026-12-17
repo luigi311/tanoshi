@@ -989,11 +989,20 @@ pub async fn mark_chapter_as_unread(chapter_ids: &[i64]) -> Result<(), Box<dyn E
     .await
 }
 
+/// Fails if some of them can't be downloaded. The others are.
 pub async fn download_chapters(chapter_ids: &[i64]) -> Result<(), Box<dyn Error>> {
-    send::<DownloadChapters>(download_chapters::Variables {
+    let accepted = post_graphql::<DownloadChapters>(download_chapters::Variables {
         ids: chapter_ids.to_vec(),
     })
-    .await
+    .await?
+    .download_chapters;
+    match chapter_ids.len() - accepted.len() {
+        0 => Ok(()),
+        refused => Err(format!(
+            "{refused} not available from the source and can't be downloaded"
+        )
+        .into()),
+    }
 }
 
 pub async fn remove_downloaded_chapters(chapter_ids: &[i64]) -> Result<(), Box<dyn Error>> {
@@ -1045,7 +1054,7 @@ pub async fn subscribe_download_queue(
                         chapter_id: entry.chapter_id,
                         chapter_title: entry.chapter_title,
                         downloaded: entry.downloaded,
-                        failed: entry.failed,
+                        error: entry.error,
                         total: entry.total,
                         priority: entry.priority,
                         date_added: entry.date_added,

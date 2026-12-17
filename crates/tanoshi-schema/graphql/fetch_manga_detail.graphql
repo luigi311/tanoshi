@@ -25,7 +25,7 @@ query FetchMangaDetail($id: Int!, $refresh: Boolean!) {
         isComplete
       }
     }
-    chapters(refresh: $refresh) {
+    chapters {
       id
       title
       number

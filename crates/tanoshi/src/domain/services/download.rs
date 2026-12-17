@@ -109,22 +109,30 @@ where
         Ok(queue)
     }
 
-    pub async fn download_chapters(&self, chapter_ids: Vec<i64>) -> Result<(), DownloadError> {
-        for chapter_id in chapter_ids {
-            self.download_sender
-                .send(DownloadCommand::InsertIntoQueue(chapter_id))
-                .map_err(|_| {
-                    DownloadError::OtherError(anyhow::anyhow!("failed to send download queue"))
-                })?;
-        }
+    /// Returns the chapters that will be downloaded. The others are unknown or
+    /// not available from their source.
+    pub async fn download_chapters(
+        &self,
+        chapter_ids: Vec<i64>,
+    ) -> Result<Vec<i64>, DownloadError> {
+        let accepted = self.repo.request_chapters(&chapter_ids).await?;
+        self.wake_worker();
 
-        self.download_sender
-            .send(DownloadCommand::Download)
-            .map_err(|_| {
-                DownloadError::OtherError(anyhow::anyhow!("failed to send download command"))
-            })?;
+        Ok(accepted)
+    }
+
+    pub async fn download_new_chapters(&self, chapter_ids: &[i64]) -> Result<(), DownloadError> {
+        self.repo.request_new_chapters(chapter_ids).await?;
+        self.wake_worker();
 
         Ok(())
+    }
+
+    /// Requests are saved, so a stopped worker finds them when it starts.
+    fn wake_worker(&self) {
+        if let Err(error) = self.download_sender.send(DownloadCommand::Download) {
+            warn!("failed to wake the download worker: {error}");
+        }
     }
 
     pub async fn move_chapter_in_queue(
@@ -143,12 +151,12 @@ where
     ) -> Result<(), DownloadError> {
         for chapter_id in chapter_ids {
             // Preserve the archive's names before removing its queue rows.
-            let chapter = self.repo.get_download_queue(&[chapter_id]).await?;
+            let chapter = self.repo.get_queued_chapter(chapter_id).await?;
             self.repo
                 .delete_download_queue_by_chapter_id(chapter_id)
                 .await?;
             // Cleanup is best-effort; a stopped worker must not interrupt removal.
-            if let Some(chapter) = chapter.into_iter().next()
+            if let Some(chapter) = chapter
                 && let Err(error) = self
                     .download_sender
                     .send(DownloadCommand::CleanupCancelledChapter(chapter))

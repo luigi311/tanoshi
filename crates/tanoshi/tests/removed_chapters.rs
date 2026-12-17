@@ -1,4 +1,5 @@
-//! What the web app receives for chapters a source no longer lists.
+//! What the web app receives for the chapters of a manga, and for those a source
+//! no longer lists.
 
 use std::{
     fs,
@@ -14,7 +15,10 @@ use async_graphql::{Request, Response, Variables};
 use bytes::Bytes;
 use serde_json::{Value, json};
 use tanoshi::{
-    application::worker::downloads,
+    application::worker::{
+        downloads,
+        updates::{ChapterUpdateCommand, ChapterUpdateCommandReceiver},
+    },
     domain::{
         repositories::library::LibraryRepository,
         services::{
@@ -42,6 +46,7 @@ use tanoshi_vm::prelude::{ExtensionManager, Source};
 
 const DETAIL: &str = include_str!("../../tanoshi-schema/graphql/fetch_manga_detail.graphql");
 const HISTORY: &str = include_str!("../../tanoshi-schema/graphql/fetch_histories.graphql");
+const REFRESH: &str = include_str!("../../tanoshi-schema/graphql/refresh_chapters.graphql");
 const MIGRATE: &str = include_str!("../../tanoshi-schema/graphql/migrate_manga.graphql");
 const UPDATES: &str = include_str!("../../tanoshi-schema/graphql/fetch_recent_updates.graphql");
 
@@ -95,10 +100,20 @@ impl Extension for TestExtension {
     ) -> Result<Vec<MangaInfo>> {
         unreachable!()
     }
-    fn get_manga_detail(&self, _: String) -> Result<MangaInfo> {
-        unreachable!()
+    fn get_manga_detail(&self, path: String) -> Result<MangaInfo> {
+        Ok(MangaInfo {
+            source_id: 1,
+            title: "New title".into(),
+            author: vec![],
+            genre: vec![],
+            status: None,
+            description: None,
+            path,
+            cover_url: "https://example.test/cover.jpg".into(),
+        })
     }
     fn get_chapters(&self, path: String) -> Result<Vec<ChapterInfo>> {
+        anyhow::ensure!(path != "/manga", "the source is down");
         if path == "/empty" {
             return Ok(vec![]);
         }
@@ -126,6 +141,8 @@ struct Fixture {
     pool: Pool,
     schema: TanoshiSchema,
     page_requests: Arc<AtomicUsize>,
+    /// Stands in for the worker, which is busy unless a test receives from it.
+    updates: ChapterUpdateCommandReceiver,
 }
 
 impl Drop for Fixture {
@@ -158,6 +175,7 @@ impl Fixture {
         let tracker = TrackerRepositoryImpl::new(pool.clone(), None, None);
         let download = DownloadRepositoryImpl::new(pool.clone());
         let (download_sender, _) = downloads::channel();
+        let (update_sender, updates) = flume::bounded(0);
         let mut config = Config::default();
         config.secret = "removed-test-key".into();
         let schema = SchemaBuilder::new()
@@ -177,12 +195,14 @@ impl Fixture {
                 history, library, manga, tracker, download,
             ))
             .data(ext)
+            .data(update_sender)
             .build();
         Self {
             dir,
             pool,
             schema,
             page_requests,
+            updates,
         }
     }
 
@@ -460,5 +480,59 @@ async fn cached_chapters_do_not_mask_an_empty_migration_destination() {
         .await;
     assert!(response.errors[0].message.contains("no chapters"));
     assert_eq!(fixture.detail(1).await["isFavorite"], true);
+    fixture.pool.close().await;
+}
+
+#[tokio::test]
+async fn a_refreshed_page_shows_the_chapters_that_were_saved() {
+    let fixture = Fixture::new().await;
+    let worker = async {
+        let command = fixture.updates.recv_async().await.unwrap();
+        let ChapterUpdateCommand::Manga(1, done) = command else {
+            panic!("{command}");
+        };
+        done.send(Ok(())).unwrap();
+    };
+    let refresh = async {
+        // The worker must wait for the command first.
+        tokio::task::yield_now().await;
+        let variables = json!({"mangaId": 1, "wait": true});
+        fixture.query(1, REFRESH, variables).await;
+    };
+    tokio::join!(worker, refresh);
+
+    // The source would fail if it had to list the chapters again.
+    let variables = json!({"id": 1, "refresh": true});
+    let detail = fixture.query(1, DETAIL, variables).await["manga"].take();
+    assert_eq!(detail["title"], "New title");
+    assert_eq!(chapters(&detail), chapters(&fixture.detail(1).await));
+    fixture.pool.close().await;
+}
+
+#[tokio::test]
+async fn a_manga_can_be_refreshed_while_the_worker_is_busy() {
+    let fixture = Fixture::new().await;
+    sqlx::query("DELETE FROM chapter WHERE id = 21")
+        .execute(fixture.pool.write())
+        .await
+        .unwrap();
+    let refresh = async |manga_id: Option<i64>| {
+        let variables = json!({"mangaId": manga_id, "wait": true});
+        let mut response = fixture.execute(1, REFRESH, variables).await;
+        response.errors.pop().map(|error| error.message)
+    };
+
+    assert_eq!(refresh(Some(2)).await, None);
+    let path: String =
+        sqlx::query_scalar("SELECT path FROM chapter WHERE manga_id = 2 AND removed_at IS NULL")
+            .fetch_one(fixture.pool.read())
+            .await
+            .unwrap();
+    assert_eq!(path, "/21");
+
+    let error = refresh(Some(1)).await.unwrap();
+    assert!(error.contains("the source is down"), "{error}");
+    let error = refresh(None).await.unwrap();
+    assert!(error.contains("try again later"), "{error}");
     fixture.pool.close().await;
 }

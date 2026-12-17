@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use chrono::{NaiveDateTime, Utc};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
-use sqlx::{AssertSqlSafe, QueryBuilder, Row, Sqlite};
+use sqlx::{QueryBuilder, Row, Sqlite, types::Json};
 
 use crate::{
     domain::{
@@ -125,26 +125,16 @@ impl HistoryRepository for HistoryRepositoryImpl {
             return Ok(HashMap::new());
         }
 
-        let query_str = format!(
-            "SELECT manga_id, read_at FROM user_manga_history \
-             WHERE user_id = ? AND manga_id IN ({})",
-            vec!["?"; manga_ids.len()].join(",")
-        );
+        let last_read_at: Vec<(i64, NaiveDateTime)> = sqlx::query_as(
+            "SELECT manga_id, read_at FROM user_manga_history
+             WHERE user_id = ? AND manga_id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(user_id)
+        .bind(Json(manga_ids))
+        .fetch_all(self.pool.read())
+        .await?;
 
-        let mut query =
-            sqlx::query_as::<_, (i64, NaiveDateTime)>(AssertSqlSafe(query_str)).bind(user_id);
-
-        for manga_id in manga_ids {
-            query = query.bind(manga_id);
-        }
-
-        let last_read_at = query
-            .fetch_all(self.pool.read())
-            .await?
-            .into_iter()
-            .collect();
-
-        Ok(last_read_at)
+        Ok(last_read_at.into_iter().collect())
     }
 
     async fn get_history_chapters_by_chapter_ids(
@@ -152,7 +142,7 @@ impl HistoryRepository for HistoryRepositoryImpl {
         user_id: i64,
         chapter_ids: &[i64],
     ) -> Result<Vec<HistoryChapter>, HistoryRepositoryError> {
-        let query_str = format!(
+        let chapters = sqlx::query(
             r#"
         SELECT
             manga.id,
@@ -172,33 +162,26 @@ impl HistoryRepository for HistoryRepositoryImpl {
             JOIN manga ON manga.id = chapter.manga_id
         WHERE
             user_history.user_id = ?
-            AND user_history.chapter_id IN ({})"#,
-            vec!["?"; chapter_ids.len()].join(",")
-        );
-
-        let mut query = sqlx::query(AssertSqlSafe(query_str)).bind(user_id);
-
-        for chapter_id in chapter_ids {
-            query = query.bind(chapter_id);
-        }
-
-        let chapters = query
-            .fetch_all(self.pool.read())
-            .await?
-            .into_par_iter()
-            .map(|row| HistoryChapter {
-                manga_id: row.get(0),
-                chapter_id: row.get(1),
-                manga_title: row.get(2),
-                cover_url: row.get(3),
-                chapter_title: row.get(4),
-                read_at: row.get(5),
-                last_page_read: row.get(6),
-                is_complete: row.get(7),
-                source_id: row.get(8),
-                is_unavailable: row.get(9),
-            })
-            .collect();
+            AND user_history.chapter_id IN (SELECT value FROM json_each(?))"#,
+        )
+        .bind(user_id)
+        .bind(Json(chapter_ids))
+        .fetch_all(self.pool.read())
+        .await?
+        .into_par_iter()
+        .map(|row| HistoryChapter {
+            manga_id: row.get(0),
+            chapter_id: row.get(1),
+            manga_title: row.get(2),
+            cover_url: row.get(3),
+            chapter_title: row.get(4),
+            read_at: row.get(5),
+            last_page_read: row.get(6),
+            is_complete: row.get(7),
+            source_id: row.get(8),
+            is_unavailable: row.get(9),
+        })
+        .collect();
 
         Ok(chapters)
     }
@@ -291,30 +274,22 @@ impl HistoryRepository for HistoryRepositoryImpl {
         user_id: i64,
         chapter_ids: &[i64],
     ) -> Result<(), HistoryRepositoryError> {
-        if chapter_ids.is_empty() {
-            return Ok(());
-        }
-
-        let query_str = format!(
+        // SQLite needs the WHERE to tell this ON from that of a join.
+        sqlx::query(
             r#"
             INSERT INTO user_history(user_id, chapter_id, last_page, read_at, is_complete)
-            VALUES {}
+            SELECT ?, value, 0, ?, true FROM json_each(?) WHERE true
             ON CONFLICT(user_id, chapter_id)
             DO UPDATE SET
                 last_page = excluded.last_page,
                 read_at = excluded.read_at,
                 is_complete = excluded.is_complete"#,
-            vec!["(?, ?, 0, ?, true)"; chapter_ids.len()].join(",")
-        );
-
-        let mut query = sqlx::query(AssertSqlSafe(query_str));
-
-        let now = Utc::now().naive_utc();
-        for chapter_id in chapter_ids {
-            query = query.bind(user_id).bind(chapter_id).bind(now);
-        }
-
-        query.execute(self.pool.write()).await?;
+        )
+        .bind(user_id)
+        .bind(Utc::now().naive_utc())
+        .bind(Json(chapter_ids))
+        .execute(self.pool.write())
+        .await?;
 
         Ok(())
     }
@@ -324,25 +299,14 @@ impl HistoryRepository for HistoryRepositoryImpl {
         user_id: i64,
         chapter_ids: &[i64],
     ) -> Result<(), HistoryRepositoryError> {
-        if chapter_ids.is_empty() {
-            return Ok(());
-        }
-
-        let mut values = vec![];
-        values.resize(chapter_ids.len(), "?");
-
-        let query_str = format!(
-            r#"DELETE FROM user_history WHERE user_id = ? AND chapter_id IN ({})"#,
-            values.join(",")
-        );
-
-        let mut query = sqlx::query(AssertSqlSafe(query_str)).bind(user_id);
-
-        for chapter_id in chapter_ids {
-            query = query.bind(chapter_id);
-        }
-
-        query.execute(self.pool.write()).await?;
+        sqlx::query(
+            "DELETE FROM user_history
+             WHERE user_id = ? AND chapter_id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(user_id)
+        .bind(Json(chapter_ids))
+        .execute(self.pool.write())
+        .await?;
 
         Ok(())
     }
@@ -352,10 +316,7 @@ impl HistoryRepository for HistoryRepositoryImpl {
         user_id: i64,
         manga_ids: &[i64],
     ) -> Result<HashMap<i64, i64>, HistoryRepositoryError> {
-        let mut values = vec![];
-        values.resize(manga_ids.len(), "?");
-
-        let query_str = format!(
+        let data = sqlx::query(
             r#"
             SELECT
                 manga_id,
@@ -368,25 +329,19 @@ impl HistoryRepository for HistoryRepositoryImpl {
                     LEFT JOIN user_history
                         ON user_history.user_id = ?
                         AND user_history.chapter_id = c.id 
-                WHERE c.manga_id IN ({})
+                WHERE c.manga_id IN (SELECT value FROM json_each(?))
                     AND (c.removed_at IS NULL OR c.downloaded_path IS NOT NULL)
             )
             WHERE is_complete = false
             GROUP BY manga_id"#,
-            values.join(",")
-        );
-
-        let mut query = sqlx::query(AssertSqlSafe(query_str)).bind(user_id);
-        for manga_id in manga_ids {
-            query = query.bind(manga_id);
-        }
-
-        let data = query
-            .fetch_all(self.pool.read())
-            .await?
-            .iter()
-            .map(|row| (row.get(0), row.get(1)))
-            .collect();
+        )
+        .bind(user_id)
+        .bind(Json(manga_ids))
+        .fetch_all(self.pool.read())
+        .await?
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
 
         Ok(data)
     }

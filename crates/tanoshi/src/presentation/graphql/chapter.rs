@@ -24,6 +24,7 @@ use crate::{
 use async_graphql::{dataloader::DataLoader, Context, Object, Result};
 use chrono::{NaiveDateTime, Utc};
 use rayon::iter::{IntoParallelRefMutIterator, ParallelIterator};
+use tanoshi_vm::extension::ExtensionManager;
 
 pub enum DownloadStatus {
     Downloading,
@@ -226,9 +227,9 @@ impl Chapter {
         let queue = ctx
             .data::<DataLoader<DatabaseLoader>>()?
             .load_one(ChapterDownloadQueueId(self.id))
-            .await?
-            .map(Into::into);
+            .await?;
+        let extensions = ctx.data::<ExtensionManager>()?;
 
-        Ok(queue)
+        Ok(queue.map(|entry| DownloadQueueEntry::new(entry, extensions)))
     }
 }

@@ -13,7 +13,6 @@ pub struct Manga {
     pub path: String,
     pub cover_url: String,
     pub date_added: NaiveDateTime,
-    pub last_uploaded_at: Option<NaiveDateTime>,
 }
 
 impl From<tanoshi_lib::models::MangaInfo> for Manga {
@@ -29,7 +28,6 @@ impl From<tanoshi_lib::models::MangaInfo> for Manga {
             path: m.path,
             cover_url: m.cover_url,
             date_added: NaiveDateTime::default(),
-            last_uploaded_at: None,
         }
     }
 }

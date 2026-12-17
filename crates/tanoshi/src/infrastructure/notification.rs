@@ -1,66 +1,40 @@
-use crate::domain::repositories::user::UserRepository;
-use tanoshi_notifier::{gotify::Gotify, pushover::Pushover, telegram::Telegram, Notifier};
+use std::{fmt::Display, sync::Arc, time::Duration};
 
-pub struct Builder<R>
-where
-    R: UserRepository,
-{
-    user_repo: R,
-    pushover: Option<Pushover>,
-    telegram: Option<Telegram>,
-    gotify: Option<Gotify>,
-    base_url: Option<String>,
+use anyhow::anyhow;
+use futures::{StreamExt, future, stream};
+use tanoshi_notifier::{Message, Notifier};
+
+use crate::domain::{entities::user::User, repositories::user::UserRepository};
+
+/// How long a channel can take to accept a message.
+const TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_millis(200)
+} else {
+    Duration::from_secs(10)
+};
+/// How many users of a channel are sent the same message at a time.
+const MAX_SENDS: usize = 8;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Channel {
+    Pushover,
+    Telegram,
+    Gotify,
 }
 
-impl<R> Builder<R>
-where
-    R: UserRepository,
-{
-    pub fn new(user_repo: R) -> Self {
-        Self {
-            user_repo,
-            pushover: None,
-            telegram: None,
-            gotify: None,
-            base_url: None,
-        }
+impl Display for Channel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
     }
+}
 
-    pub fn telegram(self, telegram: Telegram) -> Self {
-        Self {
-            telegram: Some(telegram),
-            ..self
-        }
-    }
-
-    pub fn pushover(self, pushover: Pushover) -> Self {
-        Self {
-            pushover: Some(pushover),
-            ..self
-        }
-    }
-
-    pub fn gotify(self, gotify: Gotify) -> Self {
-        Self {
-            gotify: Some(gotify),
-            ..self
-        }
-    }
-
-    pub fn base_url(self, base_url: String) -> Self {
-        Self {
-            base_url: Some(base_url),
-            ..self
-        }
-    }
-
-    pub fn finish(self) -> Notification<R> {
-        Notification {
-            user_repo: self.user_repo,
-            telegram: self.telegram,
-            pushover: self.pushover,
-            gotify: self.gotify,
-            base_url: self.base_url,
+impl Channel {
+    /// Where the user gets messages, if they use this channel.
+    fn key(self, user: &User) -> Option<String> {
+        match self {
+            Channel::Pushover => user.pushover_user_key.clone(),
+            Channel::Telegram => user.telegram_chat_id.map(|id| id.to_string()),
+            Channel::Gotify => user.gotify_token.clone(),
         }
     }
 }
@@ -71,177 +45,99 @@ where
     R: UserRepository,
 {
     user_repo: R,
-    pushover: Option<Pushover>,
-    telegram: Option<Telegram>,
     base_url: Option<String>,
-    gotify: Option<Gotify>,
+    channels: Vec<(Channel, Arc<dyn Notifier>)>,
 }
 
 impl<R> Notification<R>
 where
     R: UserRepository,
 {
-    pub async fn send_all_to_user(
-        &self,
-        user_id: i64,
-        title: Option<String>,
-        body: &str,
-    ) -> Result<(), anyhow::Error> {
-        let user = self.user_repo.get_user_by_id(user_id).await?;
-        if let Some(user_key) = user.pushover_user_key {
-            let _ = self
-                .send_message_to_pushover(&user_key, title.clone(), body)
-                .await;
+    /// Messages link to the base URL, if there is one.
+    pub fn new(user_repo: R, base_url: Option<String>) -> Self {
+        Self {
+            user_repo,
+            base_url,
+            channels: vec![],
         }
-        if let Some(chat_id) = user.telegram_chat_id {
-            let mut message = String::new();
-            if let Some(title) = title {
-                message = format!("<b>{title}</b>\n");
-            }
-            message = format!("{message}{body}");
-            let _ = self.send_message_to_telegram(chat_id, &message).await;
-        }
-
-        Ok(())
     }
 
-    pub async fn send_all_to_admins(
+    pub fn add_channel(&mut self, channel: Channel, notifier: impl Notifier + 'static) {
+        self.channels.push((channel, Arc::new(notifier)));
+    }
+
+    /// An error if the channel didn't accept the message in time.
+    pub async fn send(
         &self,
-        title: Option<String>,
-        body: &str,
+        channel: Channel,
+        key: &str,
+        message: &Message<'_>,
     ) -> Result<(), anyhow::Error> {
+        let (_, notifier) = self
+            .channels
+            .iter()
+            .find(|(name, _)| *name == channel)
+            .ok_or_else(|| anyhow!("{channel} isn't set up on this server"))?;
+
+        tokio::time::timeout(TIMEOUT, notifier.send(key, message))
+            .await
+            .map_err(|_| anyhow!("{channel} didn't answer within {TIMEOUT:?}"))?
+    }
+
+    /// One channel that fails or is slow doesn't hold up the others.
+    async fn send_to_users(&self, users: &[User], message: &Message<'_>) {
+        let channels = self.channels.iter().map(|&(channel, _)| {
+            let keys = users
+                .iter()
+                .filter_map(|user| Some((user.id, channel.key(user)?)))
+                .collect();
+            self.send_to_channel(channel, keys, message)
+        });
+        future::join_all(channels).await;
+    }
+
+    async fn send_to_channel(
+        &self,
+        channel: Channel,
+        keys: Vec<(i64, String)>,
+        message: &Message<'_>,
+    ) {
+        stream::iter(keys)
+            .for_each_concurrent(MAX_SENDS, |(user_id, key)| async move {
+                if let Err(error) = self.send(channel, &key, message).await {
+                    error!("failed to notify user {user_id} with {channel}: {error}");
+                }
+            })
+            .await;
+    }
+
+    pub async fn send_to_admins(&self, body: &str) -> Result<(), anyhow::Error> {
         let admins = self.user_repo.get_admins().await?;
-        for user in admins {
-            let _ = self.send_all_to_user(user.id, title.clone(), body).await;
-        }
+        let message = Message {
+            body,
+            ..Default::default()
+        };
+        self.send_to_users(&admins, &message).await;
 
         Ok(())
     }
 
     pub async fn send_chapter_notification(
         &self,
-        user_id: i64,
+        users: &[User],
         manga_title: &str,
         chapter_title: &str,
         chapter_id: i64,
-    ) -> Result<(), anyhow::Error> {
-        let user = self.user_repo.get_user_by_id(user_id).await?;
-
-        let url = self
+    ) {
+        let link = self
             .base_url
             .as_ref()
             .map(|base_url| format!("{base_url}/chapter/{chapter_id}"));
-
-        if let Some((user_key, pushover)) = user.pushover_user_key.zip(self.pushover.as_ref()) {
-            if let Some(url) = &url {
-                pushover
-                    .send_notification_with_title_and_url(
-                        &user_key,
-                        manga_title,
-                        chapter_title,
-                        url,
-                        "Read",
-                    )
-                    .await?;
-            } else {
-                pushover
-                    .send_notification_with_title(&user_key, manga_title, chapter_title)
-                    .await?;
-            }
-        }
-
-        if let Some((chat_id, telegram)) = user.telegram_chat_id.zip(self.telegram.as_ref()) {
-            let chat_id = &format!("{chat_id}");
-            if let Some(url) = &url {
-                telegram
-                    .send_notification_with_title_and_url(
-                        chat_id,
-                        manga_title,
-                        chapter_title,
-                        url,
-                        "Read",
-                    )
-                    .await?;
-            } else {
-                telegram
-                    .send_notification_with_title(chat_id, manga_title, chapter_title)
-                    .await?;
-            }
-        }
-
-        if let Some((token, gotify)) = user.gotify_token.zip(self.gotify.as_ref()) {
-            if let Some(url) = &url {
-                gotify
-                    .send_notification_with_title_and_url(
-                        &token,
-                        manga_title,
-                        chapter_title,
-                        url,
-                        "Read",
-                    )
-                    .await?;
-            } else {
-                gotify
-                    .send_notification_with_title(&token, manga_title, chapter_title)
-                    .await?;
-            }
-        }
-
-        Ok(())
-    }
-
-    pub async fn send_message_to_telegram(
-        &self,
-        chat_id: i64,
-        message: &str,
-    ) -> Result<(), anyhow::Error> {
-        self.telegram
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("telegram bot not set"))?
-            .send_message(chat_id, message)
-            .await?;
-        Ok(())
-    }
-
-    pub async fn send_message_to_pushover(
-        &self,
-        user_key: &str,
-        title: Option<String>,
-        body: &str,
-    ) -> Result<(), anyhow::Error> {
-        let pushover = self
-            .pushover
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("pushover not set"))?;
-        if let Some(title) = title {
-            pushover
-                .send_notification_with_title(user_key, &title, body)
-                .await?;
-        } else {
-            pushover.send_notification(user_key, body).await?;
-        }
-
-        Ok(())
-    }
-
-    pub async fn send_message_to_gotify(
-        &self,
-        token: &str,
-        title: Option<String>,
-        body: &str,
-    ) -> Result<(), anyhow::Error> {
-        let gotify = self
-            .gotify
-            .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("gotify not set"))?;
-        if let Some(title) = title {
-            gotify
-                .send_notification_with_title(token, &title, body)
-                .await?;
-        } else {
-            gotify.send_notification(token, body).await?;
-        }
-
-        Ok(())
+        let message = Message {
+            title: Some(manga_title),
+            body: chapter_title,
+            link: link.as_deref().map(|url| (url, "Read")),
+        };
+        self.send_to_users(users, &message).await;
     }
 }

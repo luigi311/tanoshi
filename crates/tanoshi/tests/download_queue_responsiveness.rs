@@ -40,14 +40,13 @@ use std::{
 };
 
 use async_graphql::{Request, Response, Variables};
-use chrono::Utc;
 use futures::{Stream, StreamExt, future::join_all};
 use serde::Serialize;
 use serde_json::{Value, json};
 use tanoshi::{
     application::worker::downloads,
     domain::{
-        entities::download::DownloadQueue,
+        entities::download::DownloadRequest,
         repositories::download::DownloadRepository,
         services::{
             download::DownloadService, image::ImageService, library::LibraryService,
@@ -219,31 +218,20 @@ impl Fixture {
             .execute(self.pool.write())
             .await
             .unwrap();
-        let date_added = Utc::now().naive_utc();
-        // Limit bound parameters even when the page count is increased.
-        let mut batch = Vec::with_capacity(1_000);
-        for chapter_id in 1..=chapters {
-            for rank in 0..pages {
-                batch.push(DownloadQueue {
-                    id: 0,
-                    source_id: SOURCE_ID,
-                    source_name: "Queue regression source".into(),
-                    manga_id: 1,
-                    manga_title: MANGA_TITLE.into(),
-                    chapter_id,
-                    chapter_title: format!("Chapter {chapter_id}"),
-                    rank,
-                    url: format!("https://example.test/{chapter_id}/{rank}.jpg"),
-                    priority: chapter_id,
-                    date_added,
-                });
-                if batch.len() == 1_000 {
-                    self.repo.insert_download_queue(&batch).await.unwrap();
-                    batch.clear();
-                }
-            }
-        }
-        self.repo.insert_download_queue(&batch).await.unwrap();
+        sqlx::query(
+            "INSERT INTO download_queue (source_id, source_name, manga_id, manga_title,
+                chapter_id, chapter_title, rank, url, priority, date_added)
+             SELECT ?, 'Queue regression source', 1, ?, c.value, 'Chapter ' || c.value, p.value,
+                'https://example.test/' || c.value || '/' || p.value || '.jpg', c.value, unixepoch()
+             FROM json_each(?) c CROSS JOIN json_each(?) p",
+        )
+        .bind(SOURCE_ID)
+        .bind(MANGA_TITLE)
+        .bind(json!((1..=chapters).collect::<Vec<_>>()).to_string())
+        .bind(json!((0..pages).collect::<Vec<_>>()).to_string())
+        .execute(self.pool.write())
+        .await
+        .unwrap();
     }
 
     async fn close(self) {
@@ -663,6 +651,59 @@ async fn queue_version_resets_only_when_the_last_viewer_leaves() {
     assert_eq!(snapshot["updates"].as_array().unwrap().len(), 1);
     assert_eq!(snapshot["updates"][0]["chapterId"], 3);
     drop(fresh);
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn queue_subscription_includes_requested_chapters() {
+    let fixture = Fixture::new(3).await;
+    fixture.seed_queue(1, 1).await;
+    sqlx::query(
+        "INSERT INTO download_request (chapter_id) VALUES (2);
+         UPDATE chapter SET source_id = 1 WHERE id = 3",
+    )
+    .execute(fixture.pool.write())
+    .await
+    .unwrap();
+    let mut stream = Box::pin(fixture.schema.execute_stream(SUBSCRIBE_QUERY));
+    let snapshot = next_queue_update(&mut stream).await;
+    let rows = snapshot["updates"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1]["sourceName"], "Queue regression source");
+    assert_eq!(rows[1]["mangaTitle"], MANGA_TITLE);
+    assert_eq!(rows[1]["chapterTitle"], "2 - Chapter 2");
+
+    // Only source 1 can provide anything.
+    let download = Request::new("mutation { downloadChapters(ids: [1, 3, 999]) }");
+    let accepted = execute_data(&fixture.schema, download).await;
+    assert_eq!(accepted["downloadChapters"], json!([3]));
+    let states = |batches: &[Value]| -> Vec<_> {
+        let rows = batches
+            .iter()
+            .flat_map(|batch| batch["updates"].as_array().unwrap());
+        rows.map(|row| json!([row["chapterId"], row["total"], row["error"]]))
+            .collect()
+    };
+    let batches = queue_updates_through(&mut stream, 1).await;
+    assert_eq!(states(&batches), [json!([3, 0, null])]);
+
+    let request = DownloadRequest {
+        chapter_id: 3,
+        attempts: 0,
+        retry_at: 0,
+    };
+    let failed = fixture.repo.retry_download_request(&request, 0, "offline");
+    failed.await.unwrap();
+    let batches = queue_updates_through(&mut stream, 2).await;
+    assert_eq!(states(&batches), [json!([3, 0, "offline"])]);
+
+    execute_data(
+        &fixture.schema,
+        Request::new(REMOVE_QUERY).variables(Variables::from_json(json!({"ids": [3]}))),
+    )
+    .await;
+    let batches = queue_updates_through(&mut stream, 3).await;
+    assert_eq!(batches.last().unwrap()["removedIds"], json!([3]));
     fixture.close().await;
 }
 

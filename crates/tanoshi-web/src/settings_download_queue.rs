@@ -170,7 +170,7 @@ fn same_labels(state: &DownloadQueueState, new: &DownloadQueue) -> bool {
         old.manga_title == new.manga_title
             && old.source_name == new.source_name
             && old.chapter_title == new.chapter_title
-            && old.failed == new.failed
+            && old.error == new.error
     })
 }
 
@@ -263,7 +263,7 @@ fn sync_dom(state: &DownloadQueueState, changed: &[i64], dom: &mut QueueDom) {
         packed.push('\0');
         fast_dom::push_packed(&mut packed, &entry.chapter_title);
         packed.push('\0');
-        packed.push(if entry.failed { '1' } else { '0' });
+        fast_dom::push_packed(&mut packed, entry.error.as_deref().unwrap_or_default());
         downloaded.push(entry.downloaded as i32);
         total.push(entry.total as i32);
     }

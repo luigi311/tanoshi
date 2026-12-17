@@ -3,6 +3,7 @@ use std::{fs, path::PathBuf, time::Instant};
 use sqlx::Execute;
 
 use super::*;
+use sqlx::AssertSqlSafe;
 
 struct Fixture {
     dir: PathBuf,

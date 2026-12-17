@@ -7,7 +7,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use chrono::Utc;
-use sqlx::{AssertSqlSafe, Row};
+use sqlx::{Row, types::Json};
 
 #[derive(Clone)]
 pub struct MangaRepositoryImpl {
@@ -39,20 +39,12 @@ impl MangaRepository for MangaRepositoryImpl {
             path: row.get(7),
             cover_url: row.get(8),
             date_added: row.get(9),
-            last_uploaded_at: None,
         })
     }
 
     async fn get_manga_by_ids(&self, ids: &[i64]) -> Result<Vec<Manga>, MangaRepositoryError> {
-        let query_str = format!(
-            r#"SELECT * FROM manga WHERE id IN ({})"#,
-            vec!["?"; ids.len()].join(",")
-        );
-        let mut query = sqlx::query(AssertSqlSafe(query_str));
-        for id in ids {
-            query = query.bind(id);
-        }
-        let manga = query
+        let manga = sqlx::query("SELECT * FROM manga WHERE id IN (SELECT value FROM json_each(?))")
+            .bind(Json(ids))
             .fetch_all(self.pool.read())
             .await?
             .iter()
@@ -67,7 +59,6 @@ impl MangaRepository for MangaRepositoryImpl {
                 path: row.get(7),
                 cover_url: row.get(8),
                 date_added: row.get(9),
-                last_uploaded_at: None,
             })
             .collect();
 
@@ -96,7 +87,6 @@ impl MangaRepository for MangaRepositoryImpl {
             path: row.get(7),
             cover_url: row.get(8),
             date_added: row.get(9),
-            last_uploaded_at: None,
         }))
     }
 
