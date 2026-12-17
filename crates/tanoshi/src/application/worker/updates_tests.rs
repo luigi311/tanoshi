@@ -29,7 +29,7 @@ fn chapter(number: i64) -> Listed {
     (number, format!("/chapter/{number}"), uploaded)
 }
 
-/// Lists whichever chapters the test sets.
+/// Lists whichever chapters the test sets, and fails for a manga at `/broken`.
 struct TestExtension(Arc<Mutex<Vec<Listed>>>);
 
 impl Extension for TestExtension {
@@ -61,7 +61,8 @@ impl Extension for TestExtension {
     fn get_manga_detail(&self, _: String) -> Result<MangaInfo> {
         unreachable!()
     }
-    fn get_chapters(&self, _: String) -> Result<Vec<ChapterInfo>> {
+    fn get_chapters(&self, path: String) -> Result<Vec<ChapterInfo>> {
+        anyhow::ensure!(path != "/broken", "no chapter list");
         Ok(self
             .0
             .lock()
@@ -153,32 +154,27 @@ impl Fixture {
     }
 
     async fn update_list(&mut self, listed: impl IntoIterator<Item = Listed>) -> Vec<i64> {
-        let (tx, rx) = tokio::sync::mpsc::channel(1);
-        self.worker.start_chapter_update_queue_all(tx);
-        self.check(listed, rx).await
+        self.list(listed);
+        let result = self
+            .worker
+            .check_library(None, "test", RequestPriority::High);
+        result.await.unwrap();
+        self.announced()
     }
 
     /// Refreshes the manga as its own page does.
     async fn refresh(&mut self, listed: impl IntoIterator<Item = Listed>) -> Vec<i64> {
-        let (tx, rx) = tokio::sync::mpsc::channel(1);
-        self.worker
-            .start_chapter_update_queue_by_manga_id(&tx, 1)
-            .await
-            .unwrap();
-        drop(tx);
-        self.check(listed, rx).await
+        self.list(listed);
+        self.worker.check_manga(1).await.unwrap();
+        self.announced()
     }
 
-    async fn check(
-        &mut self,
-        listed: impl IntoIterator<Item = Listed>,
-        rx: tokio::sync::mpsc::Receiver<Manga>,
-    ) -> Vec<i64> {
+    fn list(&self, listed: impl IntoIterator<Item = Listed>) {
         *self.listed.lock().unwrap() = listed.into_iter().collect();
-        self.worker
-            .check_chapter_update(rx, "test", RequestPriority::High)
-            .await
-            .unwrap();
+    }
+
+    /// The chapter numbers that were announced since the last call.
+    fn announced(&mut self) -> Vec<i64> {
         let mut announced = vec![];
         while let Ok(update) = self.updates.try_recv() {
             announced.push(update.chapter.number as i64);
@@ -269,7 +265,7 @@ async fn every_new_chapter_is_announced_once() {
 
 #[tokio::test]
 async fn library_scans_find_the_first_release_once() {
-    for is_manual in [true, false] {
+    for user_id in [None, Some(1)] {
         let mut fixture = Fixture::new().await;
         // Another user has it as well, and another manga isn't in a library.
         sqlx::raw_sql(
@@ -288,14 +284,12 @@ async fn library_scans_find_the_first_release_once() {
             (vec![release.clone()], vec![1]),
             (vec![release], vec![]),
         ] {
-            let (tx, rx) = tokio::sync::mpsc::channel(1);
-            if is_manual {
-                fixture.worker.start_chapter_update_queue_by_user_id(tx, 1);
-            } else {
-                fixture.worker.start_chapter_update_queue_all(tx);
-            }
-            let announced = fixture.check(listed, rx).await;
-            assert_eq!(announced, expected, "manual: {is_manual}");
+            fixture.list(listed);
+            let result = fixture
+                .worker
+                .check_library(user_id, "test", RequestPriority::High);
+            result.await.unwrap();
+            assert_eq!(fixture.announced(), expected, "user: {user_id:?}");
         }
         fixture.pool.close().await;
     }
@@ -330,5 +324,40 @@ async fn a_source_that_changes_its_addresses_has_no_new_chapters() {
     });
     assert_eq!(fixture.refresh(moved).await, [4]);
     assert_eq!(fixture.removed().await, [1, 2, 3]);
+    fixture.pool.close().await;
+}
+
+#[tokio::test]
+async fn a_manga_that_could_not_be_checked_is_an_error() {
+    let mut fixture = Fixture::new().await;
+    fixture.update(&[1]).await;
+    sqlx::raw_sql(
+        "INSERT INTO manga (id, source_id, title, path, cover_url, date_added)
+         VALUES (2, 1, 'Broken', '/broken', '/cover', CURRENT_TIMESTAMP);
+         INSERT INTO user_library (user_id, manga_id) VALUES (1, 2);",
+    )
+    .execute(fixture.pool.write())
+    .await
+    .unwrap();
+
+    // The other manga is still checked.
+    fixture.list([1, 2].map(chapter));
+    let scan = async |fixture: &Fixture| {
+        let result = fixture
+            .worker
+            .check_library(None, "test", RequestPriority::High);
+        result.await.unwrap_err().to_string()
+    };
+    assert_eq!(scan(&fixture).await, "1 of 2 manga couldn't be checked");
+    assert_eq!(fixture.announced(), [2]);
+
+    let error = fixture.worker.check_manga(2).await.unwrap_err();
+    assert!(error.to_string().contains("no chapter list"), "{error}");
+
+    sqlx::query("ALTER TABLE user_library RENAME TO other")
+        .execute(fixture.pool.write())
+        .await
+        .unwrap();
+    assert!(scan(&fixture).await.contains("no such table"));
     fixture.pool.close().await;
 }

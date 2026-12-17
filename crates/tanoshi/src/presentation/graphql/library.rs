@@ -377,6 +377,17 @@ impl LibraryMutationRoot {
 
         if let Err(e) = ctx.data::<ChapterUpdateCommandSender>()?.try_send(command) {
             match e {
+                // A scan of the library can take long, so don't wait for it.
+                TrySendError::Full(ChapterUpdateCommand::Manga(manga_id, _)) => {
+                    let manga = ctx
+                        .data::<MangaService<MangaRepositoryImpl>>()?
+                        .fetch_manga_by_id(manga_id, false)
+                        .await?;
+                    ctx.data::<ChapterService<ChapterRepositoryImpl>>()?
+                        .refresh_chapters(manga.source_id, &manga.path, manga.id)
+                        .await?;
+                    return Ok(true);
+                }
                 TrySendError::Full(_) => {
                     return Err("chapter updates is ongoing, try again later".into());
                 }
