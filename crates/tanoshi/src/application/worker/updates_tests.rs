@@ -200,8 +200,7 @@ impl Fixture {
 #[tokio::test]
 async fn an_incomplete_refresh_keeps_chapters_and_announces_only_new_ones() {
     let mut fixture = Fixture::new().await;
-    // The library scan skips manga without chapters, so load the first list.
-    assert!(fixture.refresh([1, 2, 3].map(chapter)).await.is_empty());
+    assert!(fixture.update(&[1, 2, 3]).await.is_empty());
 
     sqlx::raw_sql(
         "INSERT INTO user_history (user_id, chapter_id, last_page)
@@ -263,6 +262,40 @@ async fn every_new_chapter_is_announced_once() {
                 };
                 assert_eq!(announced, Vec::from_iter(expected), "manual: {is_manual}");
             }
+        }
+        fixture.pool.close().await;
+    }
+}
+
+#[tokio::test]
+async fn library_scans_find_the_first_release_once() {
+    for is_manual in [true, false] {
+        let mut fixture = Fixture::new().await;
+        // Another user has it as well, and another manga isn't in a library.
+        sqlx::raw_sql(
+            "INSERT INTO user (id, username, password) VALUES (2, 'other', 'unused');
+             INSERT INTO user_library (user_id, manga_id) VALUES (2, 1);
+             INSERT INTO manga (id, source_id, title, path, cover_url, date_added)
+             VALUES (2, 1, 'Other', '/other', '/cover', CURRENT_TIMESTAMP);",
+        )
+        .execute(fixture.pool.write())
+        .await
+        .unwrap();
+
+        let release = (1, "/chapter/1".to_string(), chrono::Utc::now().timestamp());
+        for (listed, expected) in [
+            (vec![], vec![]),
+            (vec![release.clone()], vec![1]),
+            (vec![release], vec![]),
+        ] {
+            let (tx, rx) = tokio::sync::mpsc::channel(1);
+            if is_manual {
+                fixture.worker.start_chapter_update_queue_by_user_id(tx, 1);
+            } else {
+                fixture.worker.start_chapter_update_queue_all(tx);
+            }
+            let announced = fixture.check(listed, rx).await;
+            assert_eq!(announced, expected, "manual: {is_manual}");
         }
         fixture.pool.close().await;
     }

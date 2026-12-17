@@ -204,52 +204,9 @@ impl LibraryRepository for LibraryRepositoryImpl {
         &self,
     ) -> BoxStream<'_, Result<Manga, LibraryRepositoryError>> {
         sqlx::query(
-            r#"
-        SELECT DISTINCT
-            manga.*
-        FROM manga
-            JOIN user_library
-                ON manga.id = user_library.manga_id
-            JOIN chapter
-                ON manga.id = chapter.manga_id
-        GROUP by manga.id"#,
+            "SELECT * FROM manga
+            WHERE id IN (SELECT manga_id FROM user_library)",
         )
-        .fetch(self.pool.read())
-        .map(|row| {
-            row.map(|row| Manga {
-                id: row.get(0),
-                source_id: row.get(1),
-                title: row.get(2),
-                author: serde_json::from_str(row.get::<String, _>(3).as_str()).unwrap_or_default(),
-                genre: serde_json::from_str(row.get::<String, _>(4).as_str()).unwrap_or_default(),
-                status: row.get(5),
-                description: row.get(6),
-                path: row.get(7),
-                cover_url: row.get(8),
-                date_added: row.get(9),
-            })
-            .map_err(LibraryRepositoryError::DbError)
-        })
-        .boxed()
-    }
-
-    fn get_manga_from_all_users_library_by_manga_id_stream(
-        &self,
-        id: i64,
-    ) -> BoxStream<'_, Result<Manga, LibraryRepositoryError>> {
-        sqlx::query(
-            r#"
-        SELECT DISTINCT
-            manga.*
-        FROM manga
-            JOIN user_library
-                ON manga.id = user_library.manga_id
-            JOIN chapter
-                ON manga.id = chapter.manga_id
-        WHERE manga.id = ?
-        GROUP by manga.id"#,
-        )
-        .bind(id)
         .fetch(self.pool.read())
         .map(|row| {
             row.map(|row| Manga {
@@ -274,16 +231,8 @@ impl LibraryRepository for LibraryRepositoryImpl {
         user_id: i64,
     ) -> BoxStream<'_, Result<Manga, LibraryRepositoryError>> {
         sqlx::query(
-            r#"
-        SELECT DISTINCT
-            manga.*
-        FROM manga
-            JOIN user_library
-                ON manga.id = user_library.manga_id
-            JOIN chapter
-                ON manga.id = chapter.manga_id
-        WHERE user_library.user_id = ?
-        GROUP by manga.id"#,
+            "SELECT * FROM manga
+            WHERE id IN (SELECT manga_id FROM user_library WHERE user_id = ?)",
         )
         .bind(user_id)
         .fetch(self.pool.read())
