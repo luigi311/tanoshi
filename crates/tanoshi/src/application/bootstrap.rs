@@ -184,6 +184,8 @@ async fn bootstrap_inner(config: Config) -> Result<App> {
         None
     };
 
+    let (download_sender, download_receiver) = worker::downloads::channel();
+
     let (chapter_update_receiver, chapter_update_command_tx, update_worker_handle) =
         worker::updates::start(
             config.update_interval,
@@ -194,10 +196,11 @@ async fn bootstrap_inner(config: Config) -> Result<App> {
             extension_manager.clone(),
             notifier.clone(),
             config.extension_repository.clone(),
+            config
+                .auto_download_chapters
+                .then(|| download_sender.clone()),
             &config.cache_path,
         );
-
-    let (download_sender, download_receiver) = worker::downloads::channel();
 
     let download_repo = DownloadRepositoryImpl::new(pool.clone());
     let download_svc = DownloadService::new(download_repo.clone(), download_sender.clone());
@@ -207,12 +210,9 @@ async fn bootstrap_inner(config: Config) -> Result<App> {
         chapter_repo.clone(),
         manga_repo.clone(),
         download_repo.clone(),
-        library_repo.clone(),
         extension_manager.clone(),
         notifier.clone(),
         download_receiver,
-        chapter_update_receiver.resubscribe(),
-        config.auto_download_chapters,
     );
 
     let tracker_repo = TrackerRepositoryImpl::new(pool.clone(), mal_client.clone(), al_client);

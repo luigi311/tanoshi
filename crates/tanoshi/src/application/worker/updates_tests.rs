@@ -10,6 +10,7 @@ use bytes::Bytes;
 use tanoshi_lib::prelude::{ChapterInfo, Extension, Input, Lang, MangaInfo, SourceInfo};
 use tanoshi_vm::prelude::Source;
 
+use crate::domain::services::chapter::ChapterService;
 use crate::infrastructure::{
     database::{Pool, establish_connection},
     domain::repositories::{
@@ -92,6 +93,7 @@ struct Fixture {
     worker: UpdatesWorker<ChapterRepositoryImpl, MangaRepositoryImpl, LibraryRepositoryImpl>,
     updates: ChapterUpdateReceiver,
     listed: Arc<Mutex<Vec<Listed>>>,
+    downloads: tokio::sync::mpsc::UnboundedReceiver<DownloadCommand>,
 }
 
 impl Drop for Fixture {
@@ -127,6 +129,7 @@ impl Fixture {
             .await
             .unwrap();
         let (broadcast_tx, updates) = tokio::sync::broadcast::channel(100);
+        let (download_sender, downloads) = super::super::downloads::channel();
         let (worker, _) = UpdatesWorker::new(
             0,
             1,
@@ -137,6 +140,7 @@ impl Fixture {
             notification::Builder::new(UserRepositoryImpl::new(pool.clone())).finish(),
             String::new(),
             broadcast_tx,
+            Some(download_sender),
             dir.join("cache"),
         );
         Self {
@@ -145,6 +149,7 @@ impl Fixture {
             worker,
             updates,
             listed,
+            downloads,
         }
     }
 
@@ -181,6 +186,28 @@ impl Fixture {
         }
         announced.sort_unstable();
         announced
+    }
+
+    /// Saves the chapters as a page does that doesn't use the worker.
+    async fn save(&self, listed: impl IntoIterator<Item = Listed>) {
+        self.list(listed);
+        ChapterService::new(
+            self.worker.chapter_repo.clone(),
+            self.worker.extensions.clone(),
+        )
+        .refresh_chapters(1, "/manga", 1)
+        .await
+        .unwrap();
+    }
+
+    async fn requested_downloads(&self) -> Vec<i64> {
+        sqlx::query_scalar(
+            "SELECT CAST(number AS INTEGER) FROM download_request
+             JOIN chapter ON id = chapter_id ORDER BY number",
+        )
+        .fetch_all(self.pool.read())
+        .await
+        .unwrap()
     }
 
     async fn removed(&self) -> Vec<i64> {
@@ -359,5 +386,54 @@ async fn a_manga_that_could_not_be_checked_is_an_error() {
         .await
         .unwrap();
     assert!(scan(&fixture).await.contains("no such table"));
+    fixture.pool.close().await;
+}
+
+#[tokio::test]
+async fn saved_chapters_stay_new_until_they_are_announced() {
+    let mut fixture = Fixture::new().await;
+    // Nobody has the manga.
+    sqlx::query("DELETE FROM user_library")
+        .execute(fixture.pool.write())
+        .await
+        .unwrap();
+    fixture.save((1..=2).map(chapter)).await;
+    fixture.save((1..=3).map(chapter)).await;
+    sqlx::query("INSERT INTO user_library (user_id, manga_id) VALUES (1, 1)")
+        .execute(fixture.pool.write())
+        .await
+        .unwrap();
+
+    // More than the download worker could be behind before.
+    fixture.save((1..=40).map(chapter)).await;
+    sqlx::query("UPDATE chapter SET downloaded_path = '/4.cbz' WHERE number = 4")
+        .execute(fixture.pool.write())
+        .await
+        .unwrap();
+    assert!(fixture.announced().is_empty());
+
+    // As after a restart.
+    for expected in [(4..=40).collect(), vec![]] {
+        fixture.worker.announce_new_chapters(None).await.unwrap();
+        assert_eq!(fixture.announced(), expected);
+        assert_eq!(
+            fixture.requested_downloads().await,
+            (5..=40).collect::<Vec<_>>()
+        );
+    }
+    assert!(matches!(
+        fixture.downloads.try_recv(),
+        Ok(DownloadCommand::Download)
+    ));
+
+    // A library scan finds what was saved without it.
+    fixture.save((1..=41).map(chapter)).await;
+    assert_eq!(fixture.update_list((1..=41).map(chapter)).await, [41]);
+    assert!(fixture.requested_downloads().await.contains(&41));
+
+    // Not all servers download new chapters.
+    fixture.worker.auto_download = None;
+    assert_eq!(fixture.update_list((1..=42).map(chapter)).await, [42]);
+    assert!(!fixture.requested_downloads().await.contains(&42));
     fixture.pool.close().await;
 }

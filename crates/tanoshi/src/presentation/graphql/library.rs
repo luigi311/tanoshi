@@ -425,7 +425,9 @@ impl LibrarySubscriptionRoot {
 
         let stream = stream.filter_map(move |res| async move {
             debug!("update: {res:?}");
-            let update = res.ok()?;
+            let update = res
+                .inspect_err(|e| warn!("a client missed new chapters: {e}"))
+                .ok()?;
             if !update.users.contains(&user_id) {
                 return None;
             }

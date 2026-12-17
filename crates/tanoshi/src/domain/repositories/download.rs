@@ -3,7 +3,10 @@ use async_trait::async_trait;
 use thiserror::Error;
 
 use crate::domain::entities::{
-    download::{DownloadQueue, DownloadQueueEntry, DownloadedChapter, DownloadedChapterCursor},
+    download::{
+        DownloadQueue, DownloadQueueEntry, DownloadRequest, DownloadedChapter,
+        DownloadedChapterCursor,
+    },
     page::Page,
 };
 
@@ -42,6 +45,21 @@ pub trait DownloadRepository: Send + Sync {
         path: Option<String>,
     ) -> Result<(), DownloadRepositoryError>;
 
+    async fn get_next_download_request(
+        &self,
+    ) -> Result<Option<DownloadRequest>, DownloadRepositoryError>;
+
+    /// Counts a failed attempt.
+    async fn retry_download_request(
+        &self,
+        chapter_id: i64,
+        retry_at: i64,
+    ) -> Result<(), DownloadRepositoryError>;
+
+    async fn delete_download_request(&self, chapter_id: i64)
+    -> Result<(), DownloadRepositoryError>;
+
+    /// Also ends the requests for these chapters.
     async fn insert_download_queue(
         &self,
         items: &[DownloadQueue],

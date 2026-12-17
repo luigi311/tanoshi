@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 
 use async_trait::async_trait;
-use chrono::Utc;
+use chrono::{NaiveDateTime, Utc};
 use sqlx::{AssertSqlSafe, Row, Sqlite, SqliteConnection, sqlite::SqliteRow};
 
 use crate::{
@@ -179,24 +179,81 @@ impl ChapterRepository for ChapterRepositoryImpl {
             .map(|row| (row.get::<f64, _>("number").to_bits(), row.get("title")))
             .collect();
         // New rows get an ID above all existing ones.
-        let added = select_chapters("WHERE manga_id = ? AND id > ? ORDER BY number DESC")
+        let mut added: Vec<(i64, f64, String, NaiveDateTime)> = sqlx::query_as(
+            "SELECT id, number, title, uploaded FROM chapter WHERE manga_id = ? AND id > ?",
+        )
+        .bind(manga_id)
+        .bind(last_id)
+        .fetch_all(&mut *tx)
+        .await?;
+        added.retain(|(_, number, title, _)| {
+            !replaced.contains(&(number.to_bits(), title.as_str()))
+        });
+        if known.is_empty() {
+            // The back catalogue isn't news, but the first release of a manga
+            // that was saved before it is. Some sources only give the day.
+            let saved: NaiveDateTime =
+                sqlx::query_scalar("SELECT date_added FROM manga WHERE id = ?")
+                    .bind(manga_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            added.retain(|(.., uploaded)| uploaded.date() >= saved.date());
+        }
+        for (id, ..) in &added {
+            sqlx::query(
+                "INSERT INTO new_chapter (chapter_id)
+                 SELECT ? WHERE EXISTS (SELECT 1 FROM user_library WHERE manga_id = ?)",
+            )
+            .bind(id)
             .bind(manga_id)
-            .bind(last_id)
-            .fetch_all(&mut *tx)
-            .await?
-            .iter()
-            .map(chapter_from_row)
-            .filter(|chapter| {
-                !replaced.contains(&(chapter.number.to_bits(), chapter.title.as_str()))
-            })
-            .collect();
+            .execute(&mut *tx)
+            .await?;
+        }
         tx.commit().await?;
 
         Ok(ChapterChanges {
-            added,
+            added: added.len(),
             removed: removed.len(),
-            is_first_list: known.is_empty(),
         })
+    }
+
+    async fn get_new_chapters(
+        &self,
+        manga_id: Option<i64>,
+    ) -> Result<Vec<Chapter>, ChapterRepositoryError> {
+        let rows = select_chapters(
+            "WHERE id IN (SELECT chapter_id FROM new_chapter) AND manga_id = COALESCE(?, manga_id)
+            ORDER BY manga_id, number DESC",
+        )
+        .bind(manga_id)
+        .fetch_all(self.pool.read())
+        .await?;
+
+        Ok(rows.iter().map(chapter_from_row).collect())
+    }
+
+    async fn delete_new_chapter(&self, chapter_id: i64) -> Result<(), ChapterRepositoryError> {
+        sqlx::query("DELETE FROM new_chapter WHERE chapter_id = ?")
+            .bind(chapter_id)
+            .execute(self.pool.write())
+            .await?;
+
+        Ok(())
+    }
+
+    async fn request_new_chapters(&self) -> Result<(), ChapterRepositoryError> {
+        // It runs again for a chapter whose announcement was interrupted. The
+        // local source has nothing to download.
+        sqlx::query(
+            "INSERT OR IGNORE INTO download_request (chapter_id)
+             SELECT id FROM new_chapter JOIN chapter ON id = chapter_id
+             WHERE source_id < 10000 AND downloaded_path IS NULL
+                AND id NOT IN (SELECT chapter_id FROM download_queue)",
+        )
+        .execute(self.pool.write())
+        .await?;
+
+        Ok(())
     }
 
     async fn get_chapter_by_id(&self, id: i64) -> Result<Chapter, ChapterRepositoryError> {

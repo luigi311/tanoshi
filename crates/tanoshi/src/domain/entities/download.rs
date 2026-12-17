@@ -17,6 +17,16 @@ pub struct DownloadQueue {
     pub date_added: NaiveDateTime,
 }
 
+/// A chapter to download that isn't in the queue yet.
+#[derive(Debug, Clone)]
+pub struct DownloadRequest {
+    pub chapter_id: i64,
+    /// How often the source failed to list its pages.
+    pub attempts: u32,
+    /// In seconds since 1970.
+    pub retry_at: i64,
+}
+
 #[derive(Debug, Clone)]
 pub struct DownloadQueueEntry {
     pub source_id: i64,

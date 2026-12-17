@@ -477,40 +477,33 @@ async fn only_chapters_that_were_not_known_are_added() {
         for chapter in &mut list {
             chapter.manga_id = manga_id;
         }
-        let changes = fixture
-            .repo
-            .sync_chapters(1, manga_id, &list)
-            .await
-            .unwrap();
-        let paths: Vec<_> = changes.added.into_iter().map(|c| c.path).collect();
-        (paths, changes.is_first_list)
+        let changes = fixture.repo.sync_chapters(1, manga_id, &list).await;
+        changes.unwrap().added
     };
 
     // More than fit in one statement, the last of them twice.
     let mut list = fixture.new_chapters(1_001);
     list.push(list[1_000].clone());
-    let (added, is_first_list) = sync(3, list.clone()).await;
-    assert_eq!(added.len(), 1_001);
-    assert!(is_first_list);
+    assert_eq!(sync(3, list.clone()).await, 1_001);
 
     // Changed, and from another manga.
     list[0].title = "Renamed".into();
     list.push(fixture.chapters[0].clone());
-    assert_eq!(sync(3, list.clone()).await, (vec![], false));
+    assert_eq!(sync(3, list.clone()).await, 0);
 
     // A new address, also when the old one was gone for a while.
     let mut moved = list.remove(0);
-    assert_eq!(sync(3, list.clone()).await, (vec![], false));
+    assert_eq!(sync(3, list.clone()).await, 0);
     moved.path = "/moved".into();
     list.push(moved);
-    assert_eq!(sync(3, list.clone()).await, (vec![], false));
+    assert_eq!(sync(3, list.clone()).await, 0);
 
     // Another group's release, while the first is still listed.
     let mut other = list[0].clone();
     other.path = "/other-group".into();
     other.scanlator = "Other group".into();
     list.push(other);
-    assert_eq!(sync(3, list).await, (vec!["/other-group".into()], false));
+    assert_eq!(sync(3, list).await, 1);
     fixture.pool.close().await;
 }
 

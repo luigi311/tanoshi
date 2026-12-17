@@ -6,8 +6,8 @@ use crate::{
     domain::{
         entities::{
             download::{
-                DownloadQueue, DownloadQueueEntry, DownloadedChapter, DownloadedChapterCursor,
-                MAX_VALIDATION_FAILURES,
+                DownloadQueue, DownloadQueueEntry, DownloadRequest, DownloadedChapter,
+                DownloadedChapterCursor, MAX_VALIDATION_FAILURES,
             },
             page::Page,
         },
@@ -135,6 +135,55 @@ impl DownloadRepository for DownloadRepositoryImpl {
         Ok(())
     }
 
+    async fn get_next_download_request(
+        &self,
+    ) -> Result<Option<DownloadRequest>, DownloadRepositoryError> {
+        // Sources list the newest chapter first, so the oldest has the last ID.
+        let request: Option<(i64, u32, i64)> = sqlx::query_as(
+            "SELECT chapter_id, attempts, retry_at FROM download_request
+             ORDER BY retry_at, chapter_id DESC LIMIT 1",
+        )
+        .fetch_optional(self.pool.read())
+        .await?;
+
+        Ok(
+            request.map(|(chapter_id, attempts, retry_at)| DownloadRequest {
+                chapter_id,
+                attempts,
+                retry_at,
+            }),
+        )
+    }
+
+    async fn retry_download_request(
+        &self,
+        chapter_id: i64,
+        retry_at: i64,
+    ) -> Result<(), DownloadRepositoryError> {
+        sqlx::query(
+            "UPDATE download_request SET attempts = attempts + 1, retry_at = ?
+             WHERE chapter_id = ?",
+        )
+        .bind(retry_at)
+        .bind(chapter_id)
+        .execute(self.pool.write())
+        .await?;
+
+        Ok(())
+    }
+
+    async fn delete_download_request(
+        &self,
+        chapter_id: i64,
+    ) -> Result<(), DownloadRepositoryError> {
+        sqlx::query("DELETE FROM download_request WHERE chapter_id = ?")
+            .bind(chapter_id)
+            .execute(self.pool.write())
+            .await?;
+
+        Ok(())
+    }
+
     async fn insert_download_queue(
         &self,
         items: &[DownloadQueue],
@@ -178,7 +227,15 @@ impl DownloadRepository for DownloadRepositoryImpl {
                 .bind(item.date_added.and_utc().timestamp());
         }
 
-        query.execute(self.pool.write()).await?;
+        let mut tx = self.pool.write().begin().await?;
+        query.execute(&mut *tx).await?;
+        sqlx::query(
+            "DELETE FROM download_request
+             WHERE chapter_id IN (SELECT chapter_id FROM download_queue)",
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
         mutation.complete(items.iter().map(|item| item.chapter_id));
 
         Ok(())

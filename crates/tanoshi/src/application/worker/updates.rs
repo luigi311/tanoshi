@@ -32,11 +32,15 @@ use tokio::{
     time::{self, Instant},
 };
 
+use super::downloads::{Command as DownloadCommand, DownloadSender};
+
 #[cfg(test)]
 #[path = "updates_tests.rs"]
 mod tests;
 
 const SOURCE_UPDATE_FAILURE_THRESHOLD: usize = 3;
+/// How many new chapters a web client can be behind before it misses some.
+const UPDATE_BUFFER: usize = 1_000;
 const UPDATE_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const UPDATE_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -152,6 +156,8 @@ where
     extension_repository: String,
     image_cache: ImageCacheRepositoryImpl,
     broadcast_tx: ChapterUpdateSender,
+    /// Wakes the download worker if new chapters are downloaded.
+    auto_download: Option<DownloadSender>,
     command_rx: ChapterUpdateCommandReceiver,
 }
 
@@ -172,6 +178,7 @@ where
         notifier: Notification<UserRepositoryImpl>,
         extension_repository: String,
         broadcast_tx: ChapterUpdateSender,
+        auto_download: Option<DownloadSender>,
         cache_path: P,
     ) -> (Self, ChapterUpdateCommandSender) {
         #[cfg(not(debug_assertions))]
@@ -204,6 +211,7 @@ where
                 extension_repository,
                 image_cache: ImageCacheRepositoryImpl::new(cache_path),
                 broadcast_tx,
+                auto_download,
                 command_rx,
             },
             command_tx,
@@ -281,10 +289,15 @@ where
             run_summary.skipped
         );
 
+        // A manga can also be refreshed without this worker.
+        if let Err(error) = self.announce_new_chapters(None).await {
+            first_error.get_or_insert(error);
+        }
+
         let total = run_summary.checked + run_summary.skipped;
         match first_error {
             None => Ok(()),
-            Some(error) if total == 1 => Err(error),
+            Some(error) if total <= 1 => Err(error),
             Some(error) => {
                 let failed = run_summary.failed + run_summary.skipped;
                 Err(error.context(format!("{failed} of {total} manga couldn't be checked")))
@@ -396,27 +409,32 @@ where
             );
         }
 
-        let mut chapters = changes.added;
-        if changes.is_first_list {
-            // The back catalogue isn't news, but the first release of a manga
-            // that was saved before it is. Some sources only give the day.
-            let saved = manga.date_added.date();
-            chapters.retain(|chapter| chapter.uploaded.date() >= saved);
-        }
-
-        if chapters.is_empty() {
+        if changes.added == 0 {
             debug!("{} has no new chapters", manga.title);
         } else {
-            info!("{} has {} new chapters", manga.title, chapters.len());
+            info!("{} has {} new chapters", manga.title, changes.added);
+        }
+        self.announce_new_chapters(Some(manga.id)).await?;
+
+        Ok(MangaUpdateOutcome::Success)
+    }
+
+    /// Tells the users and the download worker about the new chapters of one
+    /// manga, or of all. A chapter stays new until this is done.
+    async fn announce_new_chapters(&self, manga_id: Option<i64>) -> Result<(), anyhow::Error> {
+        let chapters = self.chapter_repo.get_new_chapters(manga_id).await?;
+        if chapters.is_empty() {
+            return Ok(());
+        }
+        if let Some(download_worker) = &self.auto_download {
+            self.chapter_repo.request_new_chapters().await?;
+            let _ = download_worker.send(DownloadCommand::Download);
         }
 
-        let users = self
-            .library_repo
-            .get_users_by_manga_id(manga.id)
-            .await
-            .unwrap_or_default();
-
         for chapter in chapters {
+            let chapter_id = chapter.id;
+            let manga = self.manga_repo.get_manga_by_id(chapter.manga_id).await?;
+            let users = self.library_repo.get_users_by_manga_id(manga.id).await?;
             for user in &users {
                 if let Err(error) = self
                     .notifier
@@ -436,19 +454,20 @@ where
             }
 
             if let Err(e) = self.broadcast_tx.send(ChapterUpdate {
-                manga: manga.clone(),
+                manga,
                 chapter,
                 users: users.iter().map(|user| user.id).collect(),
             }) {
                 // the send error hands the unsent update back
                 error!(
                     "error broadcasting new chapter '{}' for manga '{}': {e}",
-                    e.0.chapter.title, manga.title
+                    e.0.chapter.title, e.0.manga.title
                 );
             }
+            self.chapter_repo.delete_new_chapter(chapter_id).await?;
         }
 
-        Ok(MangaUpdateOutcome::Success)
+        Ok(())
     }
 
     async fn check_extension_update(&self) -> Result<(), anyhow::Error> {
@@ -522,6 +541,11 @@ where
         let mut chapter_update_interval = time::interval(time::Duration::from_secs(period));
         let mut server_update_interval = time::interval(time::Duration::from_secs(86400));
         let mut clear_cache_interval = time::interval(time::Duration::from_secs(3 * 86400));
+
+        // The server may have stopped before this was done.
+        if let Err(e) = self.announce_new_chapters(None).await {
+            error!("failed to announce new chapters: {e}");
+        }
 
         loop {
             tokio::select! {
@@ -600,6 +624,7 @@ pub fn start<C, M, L, P>(
     extensions: ExtensionManager,
     notifier: Notification<UserRepositoryImpl>,
     extension_repository: String,
+    auto_download: Option<DownloadSender>,
     cache_path: P,
 ) -> (
     ChapterUpdateReceiver,
@@ -612,7 +637,7 @@ where
     L: LibraryRepository + 'static,
     P: AsRef<Path>,
 {
-    let (broadcast_tx, broadcast_rx) = tokio::sync::broadcast::channel(10);
+    let (broadcast_tx, broadcast_rx) = tokio::sync::broadcast::channel(UPDATE_BUFFER);
     let (worker, command_tx) = UpdatesWorker::new(
         period,
         max_concurrent_sources,
@@ -623,6 +648,7 @@ where
         notifier,
         extension_repository,
         broadcast_tx,
+        auto_download,
         cache_path,
     );
 

@@ -6,8 +6,7 @@ use crate::{
             manga::Manga,
         },
         repositories::{
-            chapter::ChapterRepository, download::DownloadRepository, library::LibraryRepository,
-            manga::MangaRepository,
+            chapter::ChapterRepository, download::DownloadRepository, manga::MangaRepository,
         },
     },
     infrastructure::{
@@ -37,8 +36,6 @@ use tokio::{
     time::{Duration, Instant, sleep, sleep_until},
 };
 
-use super::updates::ChapterUpdateReceiver;
-
 #[cfg(test)]
 #[path = "downloads_tests.rs"]
 mod tests;
@@ -50,6 +47,8 @@ const MAX_RETRIES: usize = 3;
 // Tests don't wait as long.
 const RETRY_DELAY: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 3_000 });
 const QUEUE_RETRY_DELAY: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 30_000 });
+/// Every wait is twice as long as the one before, about two hours in all.
+const MAX_REQUEST_ATTEMPTS: u32 = 9;
 /// In bytes, the limit on most filesystems.
 const MAX_FILENAME_LEN: usize = 255;
 
@@ -239,33 +238,28 @@ pub fn pause_file(download_dir: impl AsRef<Path>) -> PathBuf {
     download_dir.as_ref().join(".pause")
 }
 
-pub struct DownloadWorker<C, D, M, L>
+pub struct DownloadWorker<C, D, M>
 where
     C: ChapterRepository + 'static,
     D: DownloadRepository + 'static,
     M: MangaRepository + 'static,
-    L: LibraryRepository + 'static,
 {
     download_dir: PathBuf,
     chapter_repo: C,
     manga_repo: M,
     download_repo: D,
-    library_repo: L,
     ext: ExtensionManager,
     _notifier: Notification<UserRepositoryImpl>,
     rx: DownloadReceiver,
     pending_commands: VecDeque<Command>,
-    chapter_update_receiver: ChapterUpdateReceiver,
-    auto_download_chapter: bool,
     validated_chapter: Option<i64>,
 }
 
-impl<C, D, M, L> DownloadWorker<C, D, M, L>
+impl<C, D, M> DownloadWorker<C, D, M>
 where
     C: ChapterRepository + 'static,
     D: DownloadRepository + 'static,
     M: MangaRepository + 'static,
-    L: LibraryRepository + 'static,
 {
     #[allow(clippy::too_many_arguments)]
     pub fn new<P: AsRef<Path>>(
@@ -273,25 +267,19 @@ where
         chapter_repo: C,
         manga_repo: M,
         download_repo: D,
-        library_repo: L,
         ext: ExtensionManager,
         notifier: Notification<UserRepositoryImpl>,
         download_receiver: DownloadReceiver,
-        chapter_update_receiver: ChapterUpdateReceiver,
-        auto_download_chapter: bool,
     ) -> Self {
         Self {
             download_dir: PathBuf::new().join(dir),
             chapter_repo,
             manga_repo,
             download_repo,
-            library_repo,
             ext: ext.with_priority(RequestPriority::Low),
             _notifier: notifier,
             rx: download_receiver,
             pending_commands: VecDeque::new(),
-            chapter_update_receiver,
-            auto_download_chapter,
             validated_chapter: None,
         }
     }
@@ -373,6 +361,35 @@ where
         self.download_repo.insert_download_queue(&queue).await?;
 
         Ok(())
+    }
+
+    /// Moves one requested chapter to the queue. Returns when to look for the
+    /// next one.
+    async fn queue_requested_chapter(&mut self) -> Result<Option<Instant>> {
+        let Some(request) = self.download_repo.get_next_download_request().await? else {
+            return Ok(None);
+        };
+        let now = Utc::now().timestamp();
+        if let Ok(wait @ 1..) = u64::try_from(request.retry_at - now) {
+            return Ok(Some(Instant::now() + Duration::from_secs(wait)));
+        }
+
+        let id = request.chapter_id;
+        let chapter = self.chapter_repo.get_chapter_by_id(id).await?;
+        if let Err(error) = self.insert_to_queue(&chapter).await {
+            let attempts = request.attempts + 1;
+            if attempts < MAX_REQUEST_ATTEMPTS {
+                let delay = QUEUE_RETRY_DELAY.as_secs() << request.attempts;
+                warn!("failed to queue chapter {id}: {error}; retrying in {delay} seconds");
+                self.download_repo
+                    .retry_download_request(id, now + delay as i64)
+                    .await?;
+            } else {
+                error!("failed to queue chapter {id} {attempts} times, giving up: {error}");
+                self.download_repo.delete_download_request(id).await?;
+            }
+        }
+        Ok(Some(Instant::now()))
     }
 
     async fn paused(&self) -> bool {
@@ -769,15 +786,11 @@ where
 
     pub async fn run(mut self) {
         let mut next_download = Some(Instant::now());
+        let mut next_request = Some(Instant::now());
         loop {
             // Drain commands received during the fetch before starting more work.
             tokio::select! {
-                _ = async {
-                    match next_download {
-                        Some(deadline) => sleep_until(deadline).await,
-                        None => std::future::pending().await,
-                    }
-                }, if self.pending_commands.is_empty() => {
+                _ = wait_until(next_download), if self.pending_commands.is_empty() => {
                     next_download = if self.paused().await {
                         None
                     } else {
@@ -791,44 +804,15 @@ where
                         }
                     };
                 }
-                Ok(chapter) = self.chapter_update_receiver.recv(), if self.pending_commands.is_empty() => {
-                    if self.auto_download_chapter {
-                        let manga = self.manga_repo.get_manga_by_id(chapter.chapter.manga_id).await;
-                        let manga_title = manga.map(|m| m.title).unwrap_or_default();
-                        // Check if chapter is already downloaded
-                        match self.download_repo.get_chapter_downloaded_path(chapter.chapter.id).await {
-                            Ok(Some(_)) => {
-                                debug!("chapter {} for manga {} already downloaded, skipping", chapter.chapter.title, manga_title);
-                                continue;
-                            }
-                            Ok(None) => {}
-                            Err(e) => {
-                                error!("failed to get downloaded path for chapter {}, reason: {:?}", chapter.chapter.id, e);
-                            }
+                _ = wait_until(next_request), if self.pending_commands.is_empty() => {
+                    next_request = match self.queue_requested_chapter().await {
+                        Ok(next) => next,
+                        Err(error) => {
+                            error!("failed to queue requested chapters: {error}");
+                            Some(Instant::now() + QUEUE_RETRY_DELAY)
                         }
-                        match self.library_repo.get_users_by_manga_id(chapter.chapter.manga_id).await {
-                            Ok(users) => {
-                                if users.is_empty() {
-                                    debug!("manga {} not in library, skipping auto download for chapter {}", manga_title, chapter.chapter.title);
-                                    continue;
-                                }
-                            }
-                            Err(e) => {
-                                error!("failed to get library users for manga {}, reason: {:?}", manga_title, e);
-                            }
-                        }
-
-                        let insert_result = self
-                            .insert_to_queue(&chapter.chapter)
-                            .await;
-                        match insert_result {
-                            Err(e) => {
-                                error!("failed to insert queue, reason {e}");
-                            } Ok(()) => {
-                                next_download.get_or_insert_with(Instant::now);
-                            }
-                        }
-                    }
+                    };
+                    next_download.get_or_insert_with(Instant::now);
                 }
                 Some(cmd) = async {
                     match self.pending_commands.pop_front() {
@@ -890,6 +874,7 @@ where
                         }
                         Command::Download => {
                             next_download = Some(Instant::now());
+                            next_request = Some(Instant::now());
                         }
                     }
                 }
@@ -898,28 +883,31 @@ where
     }
 }
 
+async fn wait_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
 pub fn channel() -> (DownloadSender, DownloadReceiver) {
     tokio::sync::mpsc::unbounded_channel::<Command>()
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn start<C, D, M, L, P>(
+pub fn start<C, D, M, P>(
     dir: P,
     chapter_repo: C,
     manga_repo: M,
     download_repo: D,
-    library_repo: L,
     ext: ExtensionManager,
     notifier: Notification<UserRepositoryImpl>,
     download_receiver: DownloadReceiver,
-    chapter_update_receiver: ChapterUpdateReceiver,
-    auto_download_chapter: bool,
 ) -> JoinHandle<()>
 where
     C: ChapterRepository + 'static,
     D: DownloadRepository + 'static,
     M: MangaRepository + 'static,
-    L: LibraryRepository + 'static,
     P: AsRef<Path>,
 {
     let download_worker = DownloadWorker::new(
@@ -927,12 +915,9 @@ where
         chapter_repo,
         manga_repo,
         download_repo,
-        library_repo,
         ext,
         notifier,
         download_receiver,
-        chapter_update_receiver,
-        auto_download_chapter,
     );
 
     tokio::spawn(download_worker.run())
