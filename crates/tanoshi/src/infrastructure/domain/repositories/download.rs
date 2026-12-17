@@ -1,13 +1,15 @@
+use std::collections::HashSet;
+
 use async_trait::async_trait;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
-use sqlx::{AssertSqlSafe, QueryBuilder, Row};
+use sqlx::{AssertSqlSafe, QueryBuilder, Row, SqliteConnection};
 
 use crate::{
     domain::{
         entities::{
             download::{
                 DownloadQueue, DownloadQueueEntry, DownloadRequest, DownloadedChapter,
-                DownloadedChapterCursor, MAX_VALIDATION_FAILURES,
+                DownloadedChapterCursor, MAX_REQUEST_ATTEMPTS, MAX_VALIDATION_FAILURES,
             },
             page::Page,
         },
@@ -31,6 +33,104 @@ impl DownloadRepositoryImpl {
             pool: pool.into(),
             updates: updates::QueueUpdates::default(),
         }
+    }
+
+    async fn get_queued_chapters(
+        connection: &mut SqliteConnection,
+        chapter_ids: &[i64],
+    ) -> Result<Vec<DownloadQueueEntry>, DownloadRepositoryError> {
+        let mut query = r#"
+        SELECT
+            dq.source_id,
+            dq.source_name,
+            dq.manga_id,
+            dq.manga_title,
+            dq.chapter_id,
+            dq.chapter_title,
+            COALESCE(SUM(dq.downloaded), 0),
+            COUNT(1),
+            dq.priority,
+            dq.date_added,
+            MAX(dq.validation_failures) >= ?
+        FROM download_queue dq"#
+            .to_string();
+
+        if !chapter_ids.is_empty() {
+            query = format!(
+                r#"{query}
+                WHERE dq.chapter_id IN ({})"#,
+                vec!["?"; chapter_ids.len()].join(",")
+            );
+        }
+
+        query = format!(
+            r#"{query}
+            GROUP BY dq.chapter_id
+            ORDER BY dq.priority ASC, dq.date_added ASC, dq.chapter_id ASC"#
+        );
+
+        let mut query = sqlx::query(AssertSqlSafe(query)).bind(MAX_VALIDATION_FAILURES);
+        for chapter_id in chapter_ids {
+            query = query.bind(chapter_id);
+        }
+
+        let data = query
+            .fetch_all(connection)
+            .await?
+            .iter()
+            .map(|row| DownloadQueueEntry {
+                source_id: row.get(0),
+                source_name: row.get(1),
+                manga_id: row.get(2),
+                manga_title: row.get(3),
+                chapter_id: row.get(4),
+                chapter_title: row.get(5),
+                downloaded: row.get(6),
+                total: row.get(7),
+                priority: row.get(8),
+                date_added: row.get(9),
+                failed: row.get(10),
+            })
+            .collect();
+
+        Ok(data)
+    }
+
+    async fn get_requested_chapters(
+        connection: &mut SqliteConnection,
+        chapter_ids: &[i64],
+    ) -> Result<Vec<DownloadQueueEntry>, DownloadRepositoryError> {
+        let ids = serde_json::json!(chapter_ids).to_string();
+        let rows = sqlx::query(
+            "SELECT c.source_id, c.manga_id, m.title, c.id, c.number, c.title,
+                r.attempts > 0, datetime(r.retry_at, 'unixepoch')
+             FROM download_request r
+             JOIN chapter c ON c.id = r.chapter_id
+             JOIN manga m ON m.id = c.manga_id
+             WHERE json_array_length(?1) = 0
+                OR r.chapter_id IN (SELECT value FROM json_each(?1))
+             ORDER BY r.retry_at, r.chapter_id DESC",
+        )
+        .bind(ids)
+        .fetch_all(connection)
+        .await?;
+
+        Ok(rows
+            .iter()
+            .map(|row| DownloadQueueEntry {
+                source_id: row.get(0),
+                source_name: String::new(),
+                manga_id: row.get(1),
+                manga_title: row.get(2),
+                chapter_id: row.get(3),
+                chapter_title: format!("{} - {}", row.get::<f64, _>(4), row.get::<String, _>(5)),
+                downloaded: 0,
+                failed: row.get(6),
+                total: 0,
+                priority: 0,
+                date_added: row.get(7),
+            })
+            .collect())
     }
 }
 
@@ -135,14 +235,74 @@ impl DownloadRepository for DownloadRepositoryImpl {
         Ok(())
     }
 
+    async fn request_chapters(
+        &self,
+        chapter_ids: &[i64],
+    ) -> Result<Vec<i64>, DownloadRepositoryError> {
+        let mutation = self.updates.mutation().await;
+        let mut tx = self.pool.write().begin().await?;
+        // The local source has nothing to download.
+        let accepted: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM chapter
+             WHERE id IN (SELECT value FROM json_each(?))
+                AND source_id < 10000 AND removed_at IS NULL",
+        )
+        .bind(serde_json::json!(chapter_ids).to_string())
+        .fetch_all(&mut *tx)
+        .await?;
+        let requested: Vec<i64> = sqlx::query_scalar(
+            "INSERT INTO download_request (chapter_id, retry_at)
+             SELECT value, unixepoch() FROM json_each(?)
+             WHERE value NOT IN (
+                SELECT chapter_id FROM download_queue
+                GROUP BY chapter_id HAVING MAX(validation_failures) < ?
+             )
+             ON CONFLICT (chapter_id) DO UPDATE
+             SET attempts = 0, retry_at = excluded.retry_at WHERE attempts > 0
+             RETURNING chapter_id",
+        )
+        .bind(serde_json::json!(accepted).to_string())
+        .bind(MAX_VALIDATION_FAILURES)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        mutation.complete(requested);
+
+        Ok(accepted)
+    }
+
+    async fn request_new_chapters(
+        &self,
+        chapter_ids: &[i64],
+    ) -> Result<(), DownloadRepositoryError> {
+        let mutation = self.updates.mutation().await;
+        // It runs again for a chapter whose announcement was interrupted.
+        let requested: Vec<i64> = sqlx::query_scalar(
+            "INSERT OR IGNORE INTO download_request (chapter_id, retry_at)
+             SELECT id, unixepoch() FROM chapter
+             WHERE id IN (SELECT value FROM json_each(?))
+                AND source_id < 10000 AND removed_at IS NULL AND downloaded_path IS NULL
+                AND manga_id IN (SELECT manga_id FROM user_library)
+                AND id NOT IN (SELECT chapter_id FROM download_queue)
+             RETURNING chapter_id",
+        )
+        .bind(serde_json::json!(chapter_ids).to_string())
+        .fetch_all(self.pool.write())
+        .await?;
+        mutation.complete(requested);
+
+        Ok(())
+    }
+
     async fn get_next_download_request(
         &self,
     ) -> Result<Option<DownloadRequest>, DownloadRepositoryError> {
         // Sources list the newest chapter first, so the oldest has the last ID.
         let request: Option<(i64, u32, i64)> = sqlx::query_as(
             "SELECT chapter_id, attempts, retry_at FROM download_request
-             ORDER BY retry_at, chapter_id DESC LIMIT 1",
+             WHERE attempts < ? ORDER BY retry_at, chapter_id DESC LIMIT 1",
         )
+        .bind(MAX_REQUEST_ATTEMPTS)
         .fetch_optional(self.pool.read())
         .await?;
 
@@ -160,6 +320,7 @@ impl DownloadRepository for DownloadRepositoryImpl {
         chapter_id: i64,
         retry_at: i64,
     ) -> Result<(), DownloadRepositoryError> {
+        let mutation = self.updates.mutation().await;
         sqlx::query(
             "UPDATE download_request SET attempts = attempts + 1, retry_at = ?
              WHERE chapter_id = ?",
@@ -168,33 +329,20 @@ impl DownloadRepository for DownloadRepositoryImpl {
         .bind(chapter_id)
         .execute(self.pool.write())
         .await?;
-
-        Ok(())
-    }
-
-    async fn delete_download_request(
-        &self,
-        chapter_id: i64,
-    ) -> Result<(), DownloadRepositoryError> {
-        sqlx::query("DELETE FROM download_request WHERE chapter_id = ?")
-            .bind(chapter_id)
-            .execute(self.pool.write())
-            .await?;
+        mutation.complete([chapter_id]);
 
         Ok(())
     }
 
     async fn insert_download_queue(
         &self,
-        items: &[DownloadQueue],
+        chapter_id: i64,
+        pages: &[DownloadQueue],
     ) -> Result<(), DownloadRepositoryError> {
-        if items.is_empty() {
-            return Ok(());
-        }
         let mutation = self.updates.mutation().await;
 
         let mut values = vec![];
-        values.resize(items.len(), "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+        values.resize(pages.len(), "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
 
         let query_str = format!(
             r#"INSERT INTO download_queue(
@@ -213,7 +361,7 @@ impl DownloadRepository for DownloadRepositoryImpl {
         );
 
         let mut query = sqlx::query(AssertSqlSafe(query_str));
-        for item in items {
+        for item in pages {
             query = query
                 .bind(item.source_id)
                 .bind(&item.source_name)
@@ -228,15 +376,17 @@ impl DownloadRepository for DownloadRepositoryImpl {
         }
 
         let mut tx = self.pool.write().begin().await?;
+        let request = sqlx::query("DELETE FROM download_request WHERE chapter_id = ?")
+            .bind(chapter_id)
+            .execute(&mut *tx)
+            .await?;
+        if request.rows_affected() == 0 {
+            mutation.unchanged();
+            return Ok(());
+        }
         query.execute(&mut *tx).await?;
-        sqlx::query(
-            "DELETE FROM download_request
-             WHERE chapter_id IN (SELECT chapter_id FROM download_queue)",
-        )
-        .execute(&mut *tx)
-        .await?;
         tx.commit().await?;
-        mutation.complete(items.iter().map(|item| item.chapter_id));
+        mutation.complete([chapter_id]);
 
         Ok(())
     }
@@ -373,65 +523,31 @@ impl DownloadRepository for DownloadRepositoryImpl {
         Ok(())
     }
 
+    async fn get_queued_chapter(
+        &self,
+        chapter_id: i64,
+    ) -> Result<Option<DownloadQueueEntry>, DownloadRepositoryError> {
+        let mut connection = self.pool.read().acquire().await?;
+        Ok(Self::get_queued_chapters(&mut connection, &[chapter_id])
+            .await?
+            .pop())
+    }
+
     async fn get_download_queue(
         &self,
         chapter_ids: &[i64],
     ) -> Result<Vec<DownloadQueueEntry>, DownloadRepositoryError> {
-        let mut query = r#"
-        SELECT
-            dq.source_id,
-            dq.source_name,
-            dq.manga_id,
-            dq.manga_title, 
-            dq.chapter_id,
-            dq.chapter_title, 
-            COALESCE(SUM(dq.downloaded), 0),
-            COUNT(1),
-            dq.priority,
-            dq.date_added,
-            MAX(dq.validation_failures) >= ?
-        FROM download_queue dq"#
-            .to_string();
+        // Both from the same state of the queue.
+        let mut tx = self.pool.read().begin().await?;
+        // A chapter whose pages are requested again is in both.
+        let requested = Self::get_requested_chapters(&mut tx, chapter_ids).await?;
+        let ids: HashSet<_> = requested.iter().map(|entry| entry.chapter_id).collect();
+        let mut queue = Self::get_queued_chapters(&mut tx, chapter_ids).await?;
+        tx.commit().await?;
+        queue.retain(|entry| !ids.contains(&entry.chapter_id));
+        queue.extend(requested);
 
-        if !chapter_ids.is_empty() {
-            query = format!(
-                r#"{query}
-                WHERE dq.chapter_id IN ({})"#,
-                vec!["?"; chapter_ids.len()].join(",")
-            );
-        }
-
-        query = format!(
-            r#"{query}
-            GROUP BY dq.chapter_id
-            ORDER BY dq.priority ASC, dq.date_added ASC, dq.chapter_id ASC"#
-        );
-
-        let mut query = sqlx::query(AssertSqlSafe(query)).bind(MAX_VALIDATION_FAILURES);
-        for chapter_id in chapter_ids {
-            query = query.bind(chapter_id);
-        }
-
-        let data = query
-            .fetch_all(self.pool.read())
-            .await?
-            .iter()
-            .map(|row| DownloadQueueEntry {
-                source_id: row.get(0),
-                source_name: row.get(1),
-                manga_id: row.get(2),
-                manga_title: row.get(3),
-                chapter_id: row.get(4),
-                chapter_title: row.get(5),
-                downloaded: row.get(6),
-                total: row.get(7),
-                priority: row.get(8),
-                date_added: row.get(9),
-                failed: row.get(10),
-            })
-            .collect();
-
-        Ok(data)
+        Ok(queue)
     }
 
     async fn delete_single_chapter_download_queue(
@@ -456,8 +572,24 @@ impl DownloadRepository for DownloadRepositoryImpl {
         &self,
         id: i64,
     ) -> Result<(), DownloadRepositoryError> {
+        let mutation = self.updates.mutation().await;
+        let mut tx = self.pool.write().begin().await?;
         // Priorities are ordering keys; gaps do not change the remaining order.
-        self.delete_single_chapter_download_queue(id).await
+        let result = sqlx::query(
+            "DELETE FROM download_queue WHERE chapter_id = ?1;
+             DELETE FROM download_request WHERE chapter_id = ?1",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if result.rows_affected() > 0 {
+            mutation.complete([id]);
+        } else {
+            mutation.unchanged();
+        }
+
+        Ok(())
     }
 
     async fn move_chapter_in_queue(

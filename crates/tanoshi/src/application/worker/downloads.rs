@@ -2,7 +2,7 @@ use crate::{
     domain::{
         entities::{
             chapter::Chapter,
-            download::{DownloadQueue, DownloadQueueEntry},
+            download::{DownloadQueue, DownloadQueueEntry, MAX_REQUEST_ATTEMPTS},
             manga::Manga,
         },
         repositories::{
@@ -47,8 +47,6 @@ const MAX_RETRIES: usize = 3;
 // Tests don't wait as long.
 const RETRY_DELAY: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 3_000 });
 const QUEUE_RETRY_DELAY: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 30_000 });
-/// Every wait is twice as long as the one before, about two hours in all.
-const MAX_REQUEST_ATTEMPTS: u32 = 9;
 /// In bytes, the limit on most filesystems.
 const MAX_FILENAME_LEN: usize = 255;
 
@@ -227,8 +225,6 @@ fn page_name(rank: i64, url: &Url, data: &[u8]) -> Result<String> {
 
 #[derive(Debug)]
 pub enum Command {
-    InsertIntoQueue(i64),
-    InsertIntoQueueBySourcePath(i64, String),
     CleanupCancelledChapter(DownloadQueueEntry),
     Download,
 }
@@ -358,7 +354,9 @@ where
             });
         }
 
-        self.download_repo.insert_download_queue(&queue).await?;
+        self.download_repo
+            .insert_download_queue(chapter.id, &queue)
+            .await?;
 
         Ok(())
     }
@@ -377,17 +375,18 @@ where
         let id = request.chapter_id;
         let chapter = self.chapter_repo.get_chapter_by_id(id).await?;
         if let Err(error) = self.insert_to_queue(&chapter).await {
+            // Every wait is twice as long as the one before, about two hours
+            // in all.
             let attempts = request.attempts + 1;
+            let delay = QUEUE_RETRY_DELAY.as_secs() << request.attempts;
             if attempts < MAX_REQUEST_ATTEMPTS {
-                let delay = QUEUE_RETRY_DELAY.as_secs() << request.attempts;
                 warn!("failed to queue chapter {id}: {error}; retrying in {delay} seconds");
-                self.download_repo
-                    .retry_download_request(id, now + delay as i64)
-                    .await?;
             } else {
                 error!("failed to queue chapter {id} {attempts} times, giving up: {error}");
-                self.download_repo.delete_download_request(id).await?;
             }
+            self.download_repo
+                .retry_download_request(id, now + delay as i64)
+                .await?;
         }
         Ok(Some(Instant::now()))
     }
@@ -401,11 +400,11 @@ where
     async fn cleanup_cancelled_chapter(&mut self, chapter: &DownloadQueueEntry) -> Result<()> {
         // A requeue may have arrived before this cleanup command. Its archive
         // belongs to the new download and must be preserved.
-        if !self
+        if self
             .download_repo
-            .get_download_queue(&[chapter.chapter_id])
+            .get_queued_chapter(chapter.chapter_id)
             .await?
-            .is_empty()
+            .is_some()
         {
             return Ok(());
         }
@@ -637,9 +636,9 @@ where
                                 if chapter.chapter_id == queue.chapter_id {
                                     // A requeue makes the old cleanup stale. Check
                                     // before dropping the current image request.
-                                    match self.download_repo.get_download_queue(&[chapter.chapter_id]).await {
-                                        Ok(queued) if queued.is_empty() => break chapter,
-                                        Ok(_) => continue,
+                                    match self.download_repo.get_queued_chapter(chapter.chapter_id).await {
+                                        Ok(None) => break chapter,
+                                        Ok(Some(_)) => continue,
                                         Err(error) => {
                                             error!("failed to check cancellation for chapter {}: {error}", chapter.chapter_id);
                                             continue;
@@ -680,11 +679,11 @@ where
         let Some(queue) = self.download_repo.get_single_download_queue().await? else {
             return Ok(false);
         };
-        let progress = self
+        let Some(progress) = self
             .download_repo
-            .get_download_queue(&[queue.chapter_id])
-            .await?;
-        let Some(progress) = progress.first() else {
+            .get_queued_chapter(queue.chapter_id)
+            .await?
+        else {
             // The chapter may have been removed while we were reading it.
             return Ok(true);
         };
@@ -821,50 +820,6 @@ where
                     }
                 } => {
                     match cmd {
-                        Command::InsertIntoQueue(chapter_id) => {
-                            let chapter_result = self
-                                .chapter_repo
-                                .get_chapter_by_id(chapter_id)
-                                .await;
-                            match chapter_result {
-                                Ok(chapter) => {
-                                    let insert_result = self.insert_to_queue(&chapter).await;
-                                    match insert_result {
-                                        Err(e) => {
-                                            error!("failed to insert queue, reason {e}");
-                                        }
-                                        Ok(()) => {
-                                            next_download.get_or_insert_with(Instant::now);
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    error!("chapter {chapter_id} not found, {e}");
-                                }
-                            }
-                        }
-                        Command::InsertIntoQueueBySourcePath(source_id, path) => {
-                            let chapter_result = self
-                                .chapter_repo
-                                .get_chapter_by_source_id_path(source_id, &path)
-                                .await;
-                            match chapter_result {
-                                Ok(chapter) => {
-                                    let insert_result = self.insert_to_queue(&chapter).await;
-                                    match insert_result {
-                                        Err(e) => {
-                                            error!("failed to insert queue, reason {e}");
-                                        }
-                                        Ok(()) => {
-                                            next_download.get_or_insert_with(Instant::now);
-                                        }
-                                    }
-                                }
-                                Err(e) => {
-                                    error!("chapter {source_id} {path} not found: {e}");
-                                }
-                            }
-                        }
                         Command::CleanupCancelledChapter(chapter) => {
                             // Commands run between page downloads, so an image
                             // request cannot recreate the archive after cleanup.

@@ -186,6 +186,7 @@ async fn bootstrap_inner(config: Config) -> Result<App> {
 
     let (download_sender, download_receiver) = worker::downloads::channel();
 
+    let download_repo = DownloadRepositoryImpl::new(pool.clone());
     let (chapter_update_receiver, chapter_update_command_tx, update_worker_handle) =
         worker::updates::start(
             config.update_interval,
@@ -198,11 +199,10 @@ async fn bootstrap_inner(config: Config) -> Result<App> {
             config.extension_repository.clone(),
             config
                 .auto_download_chapters
-                .then(|| download_sender.clone()),
+                .then(|| DownloadService::new(download_repo.clone(), download_sender.clone())),
             &config.cache_path,
         );
 
-    let download_repo = DownloadRepositoryImpl::new(pool.clone());
     let download_svc = DownloadService::new(download_repo.clone(), download_sender.clone());
 
     let download_worker_handle = worker::downloads::start(

@@ -15,7 +15,7 @@ use async_graphql::{
     connection::{Connection, Edge, EmptyFields, query},
 };
 use futures::{Stream, StreamExt};
-use rayon::iter::{IntoParallelIterator, ParallelIterator};
+use tanoshi_vm::extension::ExtensionManager;
 
 #[derive(Debug, SimpleObject)]
 pub struct DownloadQueueEntry {
@@ -32,11 +32,21 @@ pub struct DownloadQueueEntry {
     pub date_added: i64,
 }
 
-impl From<crate::domain::entities::download::DownloadQueueEntry> for DownloadQueueEntry {
-    fn from(queue: crate::domain::entities::download::DownloadQueueEntry) -> Self {
+impl DownloadQueueEntry {
+    pub fn new(
+        queue: crate::domain::entities::download::DownloadQueueEntry,
+        extensions: &ExtensionManager,
+    ) -> Self {
+        let source_name = if queue.source_name.is_empty() {
+            extensions
+                .get_source_info(queue.source_id)
+                .map_or_else(|_| String::new(), |source| source.name)
+        } else {
+            queue.source_name
+        };
         Self {
             source_id: queue.source_id,
-            source_name: queue.source_name,
+            source_name,
             manga_id: queue.manga_id,
             manga_title: queue.manga_title,
             chapter_id: queue.chapter_id,
@@ -72,13 +82,18 @@ impl DownloadSubscriptionRoot {
     ) -> Result<impl Stream<Item = DownloadQueueUpdate> + use<>> {
         let service = ctx.data::<DownloadService<DownloadRepositoryImpl>>()?;
         let path = pause_file(&ctx.data::<Config>()?.download_path);
+        let extensions = ctx.data::<ExtensionManager>()?.clone();
         let stream = service.subscribe_download_queue().await?;
         Ok(stream.map(move |update| {
             let outgoing = DownloadQueueUpdate {
                 snapshot: update.snapshot,
                 from_version: update.from_version,
                 version: update.version,
-                updates: update.updates.into_iter().map(Into::into).collect(),
+                updates: update
+                    .updates
+                    .into_iter()
+                    .map(|entry| DownloadQueueEntry::new(entry, &extensions))
+                    .collect(),
                 removed_ids: update.removed_ids,
                 resync_required: update.resync_required,
                 download_status: !path.exists(),
@@ -119,12 +134,13 @@ impl DownloadRoot {
     }
 
     async fn download_queue(&self, ctx: &Context<'_>) -> Result<Vec<DownloadQueueEntry>> {
+        let extensions = ctx.data::<ExtensionManager>()?;
         let queue = ctx
             .data::<DownloadService<DownloadRepositoryImpl>>()?
             .get_download_queue(vec![])
             .await?
-            .into_par_iter()
-            .map(Into::into)
+            .into_iter()
+            .map(|entry| DownloadQueueEntry::new(entry, extensions))
             .collect();
 
         Ok(queue)
@@ -245,14 +261,14 @@ impl DownloadMutationRoot {
         Ok(true)
     }
 
+    /// Returns the chapters that will be downloaded, which the queue now shows.
+    /// The others are unknown or not available from their source.
     #[graphql(guard = "UserGuard")]
-    async fn download_chapters(&self, ctx: &Context<'_>, ids: Vec<i64>) -> Result<i64> {
-        let len = ids.len() as i64;
-        ctx.data::<DownloadService<DownloadRepositoryImpl>>()?
+    async fn download_chapters(&self, ctx: &Context<'_>, ids: Vec<i64>) -> Result<Vec<i64>> {
+        Ok(ctx
+            .data::<DownloadService<DownloadRepositoryImpl>>()?
             .download_chapters(ids)
-            .await?;
-
-        Ok(len)
+            .await?)
     }
 
     async fn remove_chapters_from_queue(&self, ctx: &Context<'_>, ids: Vec<i64>) -> Result<i64> {

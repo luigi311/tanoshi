@@ -1,6 +1,8 @@
 use chrono::NaiveDateTime;
 
 pub const MAX_VALIDATION_FAILURES: i64 = 3;
+/// How often the source is asked for a chapter's pages.
+pub const MAX_REQUEST_ATTEMPTS: u32 = 9;
 
 #[derive(Debug, Clone)]
 pub struct DownloadQueue {
@@ -27,9 +29,12 @@ pub struct DownloadRequest {
     pub retry_at: i64,
 }
 
+/// A chapter in the queue, or one that is requested. The latter has no pages
+/// yet, so its total is 0, and is due at `date_added`.
 #[derive(Debug, Clone)]
 pub struct DownloadQueueEntry {
     pub source_id: i64,
+    /// Empty for a requested chapter.
     pub source_name: String,
     pub manga_id: i64,
     pub manga_title: String,

@@ -10,6 +10,7 @@ use bytes::Bytes;
 use tanoshi_lib::prelude::{ChapterInfo, Extension, Input, Lang, MangaInfo, SourceInfo};
 use tanoshi_vm::prelude::Source;
 
+use crate::application::worker::downloads::Command as DownloadCommand;
 use crate::domain::services::chapter::ChapterService;
 use crate::infrastructure::{
     database::{Pool, establish_connection},
@@ -140,7 +141,10 @@ impl Fixture {
             notification::Builder::new(UserRepositoryImpl::new(pool.clone())).finish(),
             String::new(),
             broadcast_tx,
-            Some(download_sender),
+            Some(DownloadService::new(
+                DownloadRepositoryImpl::new(pool.clone()),
+                download_sender,
+            )),
             dir.join("cache"),
         );
         Self {

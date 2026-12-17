@@ -300,7 +300,11 @@ type MutationRoot {
 	clearDownloadQueueRepro(runId: String!): Int!
 	pauseDownload: Boolean!
 	resumeDownload: Boolean!
-	downloadChapters(ids: [Int!]!): Int!
+	"""
+	Returns the chapters that will be downloaded, which the queue now shows.
+	The others are unknown or not available from their source.
+	"""
+	downloadChapters(ids: [Int!]!): [Int!]!
 	removeChaptersFromQueue(ids: [Int!]!): Int!
 	removeDownloadedChapters(ids: [Int!]!): Int!
 	moveChapterInQueue(id: Int!, up: Boolean!): Boolean!

@@ -241,38 +241,9 @@ impl ChapterRepository for ChapterRepositoryImpl {
         Ok(())
     }
 
-    async fn request_new_chapters(&self) -> Result<(), ChapterRepositoryError> {
-        // It runs again for a chapter whose announcement was interrupted. The
-        // local source has nothing to download.
-        sqlx::query(
-            "INSERT OR IGNORE INTO download_request (chapter_id)
-             SELECT id FROM new_chapter JOIN chapter ON id = chapter_id
-             WHERE source_id < 10000 AND downloaded_path IS NULL
-                AND id NOT IN (SELECT chapter_id FROM download_queue)",
-        )
-        .execute(self.pool.write())
-        .await?;
-
-        Ok(())
-    }
-
     async fn get_chapter_by_id(&self, id: i64) -> Result<Chapter, ChapterRepositoryError> {
         let row = select_chapters("WHERE id = ?")
             .bind(id)
-            .fetch_one(self.pool.read())
-            .await?;
-
-        Ok(chapter_from_row(&row))
-    }
-
-    async fn get_chapter_by_source_id_path(
-        &self,
-        source_id: i64,
-        path: &str,
-    ) -> Result<Chapter, ChapterRepositoryError> {
-        let row = select_chapters("WHERE source_id = ? AND path = ?")
-            .bind(source_id)
-            .bind(path.to_owned())
             .fetch_one(self.pool.read())
             .await?;
 

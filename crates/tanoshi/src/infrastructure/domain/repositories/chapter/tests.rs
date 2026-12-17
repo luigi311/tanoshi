@@ -2,7 +2,7 @@ use std::{fs, path::PathBuf};
 
 use chrono::{NaiveDateTime, Utc};
 
-use super::ChapterRepositoryImpl;
+use super::{ChapterRepositoryImpl, chapter_from_row, select_chapters};
 use crate::{
     domain::{
         entities::{chapter::Chapter, page::Page},
@@ -13,6 +13,15 @@ use crate::{
         domain::repositories::download::DownloadRepositoryImpl,
     },
 };
+
+async fn chapter_by_path(pool: &Pool, path: &str) -> Chapter {
+    let row = select_chapters("WHERE path = ?")
+        .bind(path.to_owned())
+        .fetch_one(pool.read())
+        .await
+        .unwrap();
+    chapter_from_row(&row)
+}
 
 struct Fixture {
     dir: PathBuf,
@@ -69,10 +78,7 @@ impl Fixture {
         .await
         .unwrap();
         for chapter in &mut chapters {
-            *chapter = repo
-                .get_chapter_by_source_id_path(chapter.source_id, &chapter.path)
-                .await
-                .unwrap();
+            *chapter = chapter_by_path(&pool, &chapter.path).await;
         }
 
         sqlx::query("CREATE TABLE chapter_updates (chapter_id INTEGER NOT NULL)")
@@ -253,11 +259,7 @@ async fn new_chapters_get_date_added_without_updating_existing_chapters() {
     let before = Utc::now().naive_utc();
     fixture.repo.sync_chapters(1, 1, &chapters).await.unwrap();
     let after = Utc::now().naive_utc();
-    let stored = fixture
-        .repo
-        .get_chapter_by_source_id_path(1, "/chapter/3")
-        .await
-        .unwrap();
+    let stored = chapter_by_path(&fixture.pool, "/chapter/3").await;
     assert!(stored.date_added >= before && stored.date_added <= after);
     assert_eq!(stored.title, "New chapter");
     assert_eq!(stored.number, 3.0);
@@ -446,11 +448,7 @@ async fn chapters_that_return_keep_their_id_progress_and_download() {
             .removed,
         0
     );
-    let returned = fixture
-        .repo
-        .get_chapter_by_source_id_path(1, &original.path)
-        .await
-        .unwrap();
+    let returned = chapter_by_path(&fixture.pool, &original.path).await;
     assert_eq!(returned.id, original.id);
     assert_eq!(returned.removed_at, None);
     assert_eq!(returned.date_added, original.date_added);

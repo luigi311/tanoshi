@@ -36,16 +36,7 @@ pub trait ChapterRepository: Send + Sync {
 
     async fn delete_new_chapter(&self, chapter_id: i64) -> Result<(), ChapterRepositoryError>;
 
-    /// Asks for the download of all new chapters that a source can provide.
-    async fn request_new_chapters(&self) -> Result<(), ChapterRepositoryError>;
-
     async fn get_chapter_by_id(&self, id: i64) -> Result<Chapter, ChapterRepositoryError>;
-
-    async fn get_chapter_by_source_id_path(
-        &self,
-        source_id: i64,
-        path: &str,
-    ) -> Result<Chapter, ChapterRepositoryError>;
 
     /// Chapters to show a user: those the source lists, and removed ones that
     /// are downloaded or that the user has read.

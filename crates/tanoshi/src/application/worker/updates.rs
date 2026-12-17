@@ -21,9 +21,13 @@ use crate::{
             library::LibraryRepository,
             manga::MangaRepository,
         },
+        services::download::DownloadService,
     },
     infrastructure::{
-        domain::repositories::{image_cache::ImageCacheRepositoryImpl, user::UserRepositoryImpl},
+        domain::repositories::{
+            download::DownloadRepositoryImpl, image_cache::ImageCacheRepositoryImpl,
+            user::UserRepositoryImpl,
+        },
         notification::Notification,
     },
 };
@@ -31,8 +35,6 @@ use tokio::{
     task::JoinHandle,
     time::{self, Instant},
 };
-
-use super::downloads::{Command as DownloadCommand, DownloadSender};
 
 #[cfg(test)]
 #[path = "updates_tests.rs"]
@@ -156,8 +158,8 @@ where
     extension_repository: String,
     image_cache: ImageCacheRepositoryImpl,
     broadcast_tx: ChapterUpdateSender,
-    /// Wakes the download worker if new chapters are downloaded.
-    auto_download: Option<DownloadSender>,
+    /// Set if new chapters are downloaded.
+    auto_download: Option<DownloadService<DownloadRepositoryImpl>>,
     command_rx: ChapterUpdateCommandReceiver,
 }
 
@@ -178,7 +180,7 @@ where
         notifier: Notification<UserRepositoryImpl>,
         extension_repository: String,
         broadcast_tx: ChapterUpdateSender,
-        auto_download: Option<DownloadSender>,
+        auto_download: Option<DownloadService<DownloadRepositoryImpl>>,
         cache_path: P,
     ) -> (Self, ChapterUpdateCommandSender) {
         #[cfg(not(debug_assertions))]
@@ -426,9 +428,10 @@ where
         if chapters.is_empty() {
             return Ok(());
         }
-        if let Some(download_worker) = &self.auto_download {
-            self.chapter_repo.request_new_chapters().await?;
-            let _ = download_worker.send(DownloadCommand::Download);
+        if let Some(downloads) = &self.auto_download {
+            // Others may have been saved since. They belong to the next round.
+            let ids: Vec<_> = chapters.iter().map(|chapter| chapter.id).collect();
+            downloads.download_new_chapters(&ids).await?;
         }
 
         for chapter in chapters {
@@ -624,7 +627,7 @@ pub fn start<C, M, L, P>(
     extensions: ExtensionManager,
     notifier: Notification<UserRepositoryImpl>,
     extension_repository: String,
-    auto_download: Option<DownloadSender>,
+    auto_download: Option<DownloadService<DownloadRepositoryImpl>>,
     cache_path: P,
 ) -> (
     ChapterUpdateReceiver,

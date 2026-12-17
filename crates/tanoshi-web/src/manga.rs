@@ -476,10 +476,9 @@ fn MangaPage(lookup: MangaKey) -> Element {
     let mut hide_write_spinner = use_signal(|| false);
     let mut edit = use_action(move |action: EditAction| {
         hide_write_spinner.set(false);
-        let (submitted_mask, mut ids, skipped) = {
+        let (submitted_mask, ids) = {
             let mask = selected.peek().clone();
             let mut ids = Vec::new();
-            let mut skipped = 0;
             if let Some(Some(d)) = &*detail.peek() {
                 for (_, chapter) in d
                     .chapters
@@ -487,33 +486,17 @@ fn MangaPage(lookup: MangaKey) -> Element {
                     .enumerate()
                     .filter(|&(i, _)| mask.get(i).copied().unwrap_or(false))
                 {
-                    // The source no longer has these, so there is nothing to fetch.
-                    if matches!(action, EditAction::Download) && chapter.removed {
-                        skipped += 1;
-                    } else {
-                        ids.push(chapter.id);
-                    }
+                    ids.push(chapter.id);
                 }
             }
-            (mask, ids, skipped)
+            (mask, ids)
         };
         async move {
             let write = async move {
                 match action {
                     EditAction::MarkAsRead => query::mark_chapter_as_read(&ids).await,
                     EditAction::MarkAsUnread => query::mark_chapter_as_unread(&ids).await,
-                    EditAction::Download => {
-                        ids.sort_by(|a, b| b.cmp(a));
-                        if !ids.is_empty() {
-                            query::download_chapters(&ids).await?;
-                        }
-                        if skipped > 0 {
-                            snackbar::show(format!(
-                                "{skipped} no longer available from the source and can't be downloaded"
-                            ));
-                        }
-                        Ok(())
-                    }
+                    EditAction::Download => query::download_chapters(&ids).await,
                     EditAction::RemoveDownload => query::remove_downloaded_chapters(&ids).await,
                 }
             };
