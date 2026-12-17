@@ -10,9 +10,9 @@ use axum::{
     routing::{get, post},
     Router,
 };
-use axum_server;
+use axum_server::Handle;
 use futures::{future::BoxFuture, FutureExt};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpListener};
 use tower_http::{
     compression::CompressionLayer,
     cors::{Any, CorsLayer},
@@ -200,27 +200,28 @@ impl ServerBuilder {
         }
     }
 
-    /// Serve on `addr`.
+    /// Serve on `listener` until `handle` stops it.
     ///
-    /// The returned future is boxed inside this crate (see `serve_boxed`) so
+    /// The returned future is boxed inside this crate so
     /// the server's state machine, and the whole GraphQL schema reachable from
     /// it, is compiled once in this crate instead of being monomorphized again
     /// in every binary that awaits it.
-    pub fn serve<A: Into<SocketAddr>>(
-        self,
-        addr: A,
-    ) -> BoxFuture<'static, Result<(), anyhow::Error>> {
-        self.serve_boxed(addr.into())
-    }
-
     // Must stay non-generic and out-of-line: if it were inlined into the
     // caller's crate, the boxed async body would be codegenned there too.
     #[inline(never)]
-    fn serve_boxed(self, addr: SocketAddr) -> BoxFuture<'static, Result<(), anyhow::Error>> {
-        self.serve_inner(addr).boxed()
+    pub fn serve(
+        self,
+        listener: TcpListener,
+        handle: Handle<SocketAddr>,
+    ) -> BoxFuture<'static, Result<(), anyhow::Error>> {
+        self.serve_inner(listener, handle).boxed()
     }
 
-    async fn serve_inner(self, addr: SocketAddr) -> Result<(), anyhow::Error> {
+    async fn serve_inner(
+        self,
+        listener: TcpListener,
+        handle: Handle<SocketAddr>,
+    ) -> Result<(), anyhow::Error> {
         let config = self.config.ok_or_else(|| anyhow!("no config"))?;
         let user_svc = self.user_svc.ok_or_else(|| anyhow!("no user service"))?;
         let tracker_svc = self
@@ -312,11 +313,11 @@ impl ServerBuilder {
             router = router.fallback(get(assets::static_handler).layer(CompressionLayer::new()));
         }
 
-        let _ = axum_server::bind(addr)
+        listener.set_nonblocking(true)?;
+        axum_server::from_tcp(listener)?
+            .handle(handle)
             .serve(router.into_make_service())
-            .await
-            .map_err(|e| anyhow!("{e}"));
-
+            .await?;
 
         Ok(())
     }
