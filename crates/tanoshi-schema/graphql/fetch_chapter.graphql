@@ -1,4 +1,5 @@
 query FetchChapter($chapterId: Int!) {
+  readerSession
   chapter(id: $chapterId) {
     title
     number

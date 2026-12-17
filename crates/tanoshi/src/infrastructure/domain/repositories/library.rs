@@ -185,6 +185,7 @@ impl LibraryRepository for LibraryRepositoryImpl {
         .into_par_iter()
         .map(|row| User {
             id: row.get(0),
+            account_id: row.get("account_id"),
             username: row.get(1),
             password: String::new(),
             is_admin: row.get(3),
@@ -519,55 +520,68 @@ impl LibraryRepository for LibraryRepositoryImpl {
             .execute(&mut *tx)
             .await?;
 
-        let read_chapters = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM user_history uh JOIN chapter fc ON fc.id = uh.chapter_id
-            WHERE uh.user_id = ? AND fc.manga_id = ?",
+        // Prefer number over title and listed chapters over removed downloads.
+        // A tie in either direction is unsafe to copy. Keep that history only
+        // on the old manga and count each affected source chapter once.
+        let matches: Vec<(i64, Option<i64>, bool)> = sqlx::query_as(
+            r#"
+            WITH old AS (
+                SELECT c.id, c.number, c.title FROM chapter c
+                JOIN user_history h ON h.chapter_id = c.id
+                WHERE h.user_id = ?1 AND c.manga_id = ?2
+            ), numbered AS (
+                SELECT o.id AS src, c.id AS dst, c.removed_at IS NOT NULL AS removed
+                FROM old o JOIN chapter c ON c.number = o.number
+                WHERE c.manga_id = ?3 AND (c.removed_at IS NULL OR c.downloaded_path IS NOT NULL)
+            ), candidates AS (
+                SELECT * FROM numbered
+                UNION ALL
+                -- Skip title lookups entirely when a number matched, including ties.
+                SELECT o.id, c.id, c.removed_at IS NOT NULL
+                FROM old o CROSS JOIN chapter c ON c.title = o.title COLLATE NOCASE
+                WHERE o.id NOT IN (SELECT src FROM numbered)
+                    AND c.manga_id = ?3 AND trim(o.title) <> ''
+                    AND (c.removed_at IS NULL OR c.downloaded_path IS NOT NULL)
+            ), ranked AS (
+                SELECT src, dst, RANK() OVER (PARTITION BY src ORDER BY removed) AS preference
+                FROM candidates
+            ), best AS (
+                SELECT src, dst, COUNT(*) OVER (PARTITION BY dst) AS sources
+                FROM ranked WHERE preference = 1
+            )
+            SELECT old.id, MIN(dst), COUNT(dst) > 1 OR COALESCE(MAX(sources), 0) > 1
+            FROM old LEFT JOIN best ON src = old.id GROUP BY old.id"#,
         )
         .bind(user_id)
         .bind(from_manga_id)
-        .fetch_one(&mut *tx)
+        .bind(to_manga_id)
+        .fetch_all(&mut *tx)
         .await?;
+        let read_chapters = matches.len() as i64;
+        let mut ambiguous_chapters = 0;
+        let mut pairs = Vec::new();
+        for (src, dst, ambiguous) in matches {
+            if ambiguous {
+                ambiguous_chapters += 1;
+            } else if let Some(dst) = dst {
+                pairs.push((src, dst));
+            }
+        }
 
-        // Copy read progress, with its original date, onto the readable
-        // destination chapter with the same number, or else the same title.
-        // Prefer one the source still lists if there are several. Separate
-        // lookups by number and title can each use an index. Chapters
-        // without a match keep their progress on the old manga only. On
-        // conflict keep the furthest progress.
+        // Bind the pairs as one value to avoid SQLite's parameter limit.
+        // CROSS JOIN keeps the pairs on the outside of the loop so each
+        // history lookup uses both user_id and chapter_id.
         let matched_chapters = sqlx::query(
-            r#"
-        INSERT INTO user_history(user_id, chapter_id, last_page, read_at, is_complete)
-        SELECT user_id, to_chapter_id, last_page, read_at, is_complete
-        FROM (
-            SELECT uh.user_id AS user_id,
-                   COALESCE(
-                       (SELECT tc.id FROM chapter tc
-                        WHERE tc.manga_id = ? AND tc.number = fc.number
-                            AND (tc.removed_at IS NULL OR tc.downloaded_path IS NOT NULL)
-                        ORDER BY tc.removed_at IS NOT NULL, tc.id LIMIT 1),
-                       (SELECT tc.id FROM chapter tc
-                        WHERE tc.manga_id = ? AND tc.title = fc.title COLLATE NOCASE
-                            AND (tc.removed_at IS NULL OR tc.downloaded_path IS NOT NULL)
-                        ORDER BY tc.removed_at IS NOT NULL, tc.id LIMIT 1)
-                   ) AS to_chapter_id,
-                   uh.last_page AS last_page,
-                   uh.read_at AS read_at,
-                   uh.is_complete AS is_complete
-            FROM user_history uh
-                JOIN chapter fc
-                    ON fc.id = uh.chapter_id
-                    AND fc.manga_id = ?
-            WHERE uh.user_id = ?
+            r#"INSERT INTO user_history(user_id, chapter_id, last_page, read_at, is_complete)
+            SELECT h.user_id, json_extract(pair.value, '$[1]'), h.last_page, h.read_at, h.is_complete
+            FROM json_each(?) pair CROSS JOIN user_history h
+            WHERE h.user_id = ? AND h.chapter_id = json_extract(pair.value, '$[0]')
+            ON CONFLICT(user_id, chapter_id) DO UPDATE SET
+                last_page = MAX(user_history.last_page, excluded.last_page),
+                read_at = MAX(user_history.read_at, excluded.read_at),
+                is_complete = MAX(user_history.is_complete, excluded.is_complete)"#,
         )
-        WHERE to_chapter_id IS NOT NULL
-        ON CONFLICT(user_id, chapter_id) DO UPDATE SET
-            last_page = MAX(user_history.last_page, excluded.last_page),
-            read_at = MAX(user_history.read_at, excluded.read_at),
-            is_complete = MAX(user_history.is_complete, excluded.is_complete)"#,
-        )
-        .bind(to_manga_id)
-        .bind(to_manga_id)
-        .bind(from_manga_id)
+        .bind(sqlx::types::Json(pairs))
         .bind(user_id)
         .execute(&mut *tx)
         .await?
@@ -589,6 +603,27 @@ impl LibraryRepository for LibraryRepositoryImpl {
         .bind(user_id)
         .bind(from_manga_id)
         .fetch_all(&mut *tx)
+        .await?;
+
+        // Two links to the same remote entry share the outstanding progress.
+        sqlx::query(
+            r#"UPDATE tracker_manga AS dest SET
+                pending_progress = CASE WHEN old.pending_progress IS NULL THEN dest.pending_progress
+                    ELSE MAX(IFNULL(dest.pending_progress, 0), old.pending_progress) END,
+                progress_during_change = CASE
+                    WHEN dest.progress_during_change IS NOT NULL OR old.progress_during_change IS NOT NULL
+                    THEN MAX(IFNULL(dest.progress_during_change, 0), IFNULL(old.progress_during_change, 0))
+                END
+            FROM tracker_manga old
+            WHERE dest.user_id = ? AND dest.manga_id = ? AND old.manga_id = ?
+                AND old.user_id = dest.user_id AND old.tracker = dest.tracker
+                AND old.tracker_manga_id = dest.tracker_manga_id
+                AND (old.pending_progress IS NOT NULL OR old.progress_during_change IS NOT NULL)"#,
+        )
+        .bind(user_id)
+        .bind(to_manga_id)
+        .bind(from_manga_id)
+        .execute(&mut *tx)
         .await?;
 
         // Move trackers. OR IGNORE skips trackers already attached to the
@@ -613,6 +648,7 @@ impl LibraryRepository for LibraryRepositoryImpl {
         Ok(MangaMigration {
             read_chapters,
             matched_chapters,
+            ambiguous_chapters,
             replaced_trackers,
         })
     }

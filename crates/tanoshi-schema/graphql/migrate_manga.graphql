@@ -3,6 +3,7 @@ mutation MigrateManga($mangaId: Int!, $toSourceId: Int!, $toPath: String!) {
     mangaId
     readChapters
     matchedChapters
+    ambiguousChapters
     replacedTrackers
   }
 }

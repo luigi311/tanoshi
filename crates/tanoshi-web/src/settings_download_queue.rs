@@ -146,6 +146,9 @@ pub fn SettingsDownloadQueue() -> Element {
                         "move-up-btn" => {
                             queue_action(query::move_chapter_in_queue(chapter_id, true))
                         }
+                        "retry-btn" => queue_action(async move {
+                            query::download_chapters(&[chapter_id]).await
+                        }),
                         "remove-btn" => queue_action(async move {
                             query::remove_chapter_from_queue(&[chapter_id]).await
                         }),
@@ -167,6 +170,7 @@ fn same_labels(state: &DownloadQueueState, new: &DownloadQueue) -> bool {
         old.manga_title == new.manga_title
             && old.source_name == new.source_name
             && old.chapter_title == new.chapter_title
+            && old.failed == new.failed
     })
 }
 
@@ -258,6 +262,8 @@ fn sync_dom(state: &DownloadQueueState, changed: &[i64], dom: &mut QueueDom) {
         fast_dom::push_packed(&mut packed, &entry.source_name);
         packed.push('\0');
         fast_dom::push_packed(&mut packed, &entry.chapter_title);
+        packed.push('\0');
+        packed.push(if entry.failed { '1' } else { '0' });
         downloaded.push(entry.downloaded as i32);
         total.push(entry.total as i32);
     }

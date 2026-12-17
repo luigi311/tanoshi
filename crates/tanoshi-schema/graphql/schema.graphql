@@ -78,6 +78,7 @@ type DownloadQueueEntry {
 	chapterId: Int!
 	chapterTitle: String!
 	downloaded: Int!
+	failed: Boolean!
 	total: Int!
 	priority: Int!
 	dateAdded: Int!
@@ -148,6 +149,10 @@ type MangaMigration {
 	"""
 	matchedChapters: Int!
 	"""
+	Read chapters skipped because the match was not one-to-one.
+	"""
+	ambiguousChapters: Int!
+	"""
 	Trackers linked to a different entry on each manga. The destination's
 	link was kept.
 	"""
@@ -204,7 +209,15 @@ type MutationRoot {
 		"""
 		is_complete
 		"""
-		isComplete: Boolean!
+		isComplete: Boolean!,
+		"""
+		Reader activation ID from readerSession, or a legacy random ID
+		"""
+		readerId: Int,
+		"""
+		Increasing save number within the reader session
+		"""
+		sequence: Int
 	): Int!
 	markChapterAsRead(
 		"""
@@ -401,6 +414,10 @@ type QueryRoot {
 		"""
 		id: Int!
 	): Chapter!
+	"""
+	Increasing ID for a reader activation. Older clients used random 31-bit IDs.
+	"""
+	readerSession: Int!
 	library(
 		"""
 		category id

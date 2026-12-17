@@ -80,6 +80,11 @@ impl Fixture {
     async fn call(&self, user_id: i64, query: String) -> Result<Value, String> {
         let request = Request::new(query).data(Claims {
             sub: user_id,
+            account_id: sqlx::query_scalar("SELECT account_id FROM user WHERE id = ?")
+                .bind(user_id)
+                .fetch_one(self.pool.read())
+                .await
+                .unwrap(),
             username: "reader".into(),
             is_admin: false,
             exp: usize::MAX,
@@ -243,4 +248,25 @@ async fn the_last_sign_in_counts() {
                 .contains(&link(1, tracker, "last", &last))
         );
     }
+}
+
+#[tokio::test]
+async fn a_reused_user_id_cannot_finish_the_previous_accounts_sign_in() {
+    let fixture = Fixture::new().await;
+    let login = fixture.start(2, "anilist").await;
+    sqlx::query("DELETE FROM user WHERE id = 2")
+        .execute(fixture.pool.write())
+        .await
+        .unwrap();
+    let replacement =
+        sqlx::query("INSERT INTO user(username, password) VALUES ('other', 'unused')")
+            .execute(fixture.pool.write())
+            .await
+            .unwrap()
+            .last_insert_rowid();
+    assert_eq!(replacement, 2);
+    fixture
+        .refuses(replacement, "anilist", &login["state"])
+        .await;
+    fixture.pool.close().await;
 }

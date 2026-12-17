@@ -184,6 +184,7 @@ struct FavoriteQuery {
 fn request(user_id: i64) -> Request {
     Request::new("{ catalogue { id isFavorite } }").data(Claims {
         sub: user_id,
+        account_id: user_id,
         username: format!("reader-{user_id}"),
         is_admin: false,
         exp: usize::MAX,

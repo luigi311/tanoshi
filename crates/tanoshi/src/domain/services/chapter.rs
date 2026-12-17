@@ -68,37 +68,45 @@ where
         user_id: Option<i64>,
         refresh: bool,
     ) -> Result<Vec<Chapter>, ChapterError> {
-        let mut chapters = self
-            .repo
-            .get_visible_chapters_by_manga_id(manga_id, user_id)
-            .await
-            .unwrap_or_default();
-
-        if refresh || chapters.is_empty() {
-            let source_chapters: Vec<Chapter> = self
-                .extension_manager
-                .get_chapters(source_id, path.to_string())
-                .await?
-                .into_par_iter()
-                .map(|c| {
-                    let mut c: Chapter = c.into();
-                    c.manga_id = manga_id;
-                    c
-                })
-                .collect();
-
-            self.repo
-                .sync_chapters(source_id, manga_id, &source_chapters)
-                .await?;
-
-            chapters = self
+        if !refresh {
+            let chapters = self
                 .repo
                 .get_visible_chapters_by_manga_id(manga_id, user_id)
-                .await
-                .unwrap_or_default();
+                .await?;
+            if !chapters.is_empty() {
+                return Ok(chapters);
+            }
         }
+        self.refresh_chapters(source_id, path, manga_id).await?;
+        Ok(self
+            .repo
+            .get_visible_chapters_by_manga_id(manga_id, user_id)
+            .await?)
+    }
 
-        Ok(chapters)
+    /// Returns how many chapters the source listed, even when an empty
+    /// response leaves cached chapters visible.
+    pub async fn refresh_chapters(
+        &self,
+        source_id: i64,
+        path: &str,
+        manga_id: i64,
+    ) -> Result<usize, ChapterError> {
+        let chapters: Vec<Chapter> = self
+            .extension_manager
+            .get_chapters(source_id, path.to_string())
+            .await?
+            .into_par_iter()
+            .map(|c| {
+                let mut chapter: Chapter = c.into();
+                chapter.manga_id = manga_id;
+                chapter
+            })
+            .collect();
+        self.repo
+            .sync_chapters(source_id, manga_id, &chapters)
+            .await?;
+        Ok(chapters.len())
     }
 
     pub async fn fetch_chapter_pages(

@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
     fs::{self, File},
-    io::{ErrorKind, Write},
+    io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
 };
 use tanoshi_vm::extension::{ExtensionManager, RequestPriority};
@@ -77,30 +77,153 @@ fn page_prefix(rank: i64) -> String {
     format!("{rank:04}_")
 }
 
-/// `infer` doesn't know SVGs. Other text can have one in it, like the page of an
-/// error.
-fn is_svg(data: &[u8]) -> bool {
-    let data = data.trim_ascii_start();
-    data.starts_with(b"<svg")
-        || data.starts_with(b"<?xml") && data.windows(4).any(|tag| tag == b"<svg")
+const MAX_PAGE_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DECODED_BYTES: usize = 256 * 1024 * 1024;
+
+/// Decode one frame at a time and bound the total work even for tiny frames.
+fn validate_frames(frames: image::Frames<'_>, mut budget: image::Limits) -> Result<()> {
+    let mut count = 0;
+    for frame in frames {
+        count += 1;
+        anyhow::ensure!(count <= 4096, "too many image frames");
+        budget.reserve_usize(frame?.buffer().as_raw().len())?;
+    }
+    anyhow::ensure!(count > 0, "image has no frames");
+    Ok(())
 }
+
+/// Decode before writing so a plausible header on a truncated response
+/// cannot replace a working download. Keep the original bytes in the CBZ.
+fn image_extension(data: &[u8]) -> Result<&'static str> {
+    use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
+
+    anyhow::ensure!(data.len() <= MAX_PAGE_BYTES, "page exceeds 64 MiB");
+    if data.trim_ascii_start().starts_with(b"<") {
+        let xml = std::str::from_utf8(data)?;
+        // Accept SVG DOCTYPE declarations without loading external resources
+        // or expanding user-defined entities.
+        let options = roxmltree::ParsingOptions {
+            allow_dtd: !xml.contains("<!ENTITY"),
+            entity_resolver: None,
+            nodes_limit: 250_000,
+        };
+        let svg = roxmltree::Document::parse_with_options(xml, options)?;
+        anyhow::ensure!(
+            svg.root_element().tag_name().name() == "svg",
+            "expected SVG"
+        );
+        return Ok("svg");
+    }
+
+    let format = image::guess_format(data)?;
+    if format == ImageFormat::Jpeg {
+        // The image crate deliberately decodes partial JPEG scans for display.
+        // Require a complete scan before replacing a working archive.
+        use zune_jpeg::{
+            JpegDecoder,
+            zune_core::{bytestream::ZCursor, options::DecoderOptions},
+        };
+        let options = DecoderOptions::default()
+            .set_strict_mode(true)
+            .set_max_width(u16::MAX as usize)
+            .set_max_height(u16::MAX as usize);
+        let mut decoder = JpegDecoder::new_with_options(ZCursor::new(data), options);
+        decoder.decode_headers()?;
+        anyhow::ensure!(
+            decoder
+                .output_buffer_size()
+                .is_some_and(|n| n <= MAX_DECODED_BYTES),
+            "JPEG dimensions too large"
+        );
+        decoder.decode()?;
+    } else if format == ImageFormat::Avif {
+        let avif = avif_parse::read_avif(&mut &data[..])?;
+        avif_decode::Decoder::new(1, 32 * 1024 * 1024)?.decode(
+            &avif.primary_item,
+            avif.alpha_item.as_deref(),
+            avif.premultiplied_alpha,
+        )?;
+    } else {
+        let input = std::io::Cursor::new(data);
+        let mut limits = Limits::default();
+        limits.max_alloc = Some(MAX_DECODED_BYTES as u64);
+        match format {
+            ImageFormat::Gif => {
+                let mut decoder = image::codecs::gif::GifDecoder::new(input)?;
+                decoder.set_limits(limits.clone())?;
+                validate_frames(decoder.into_frames(), limits)?;
+            }
+            ImageFormat::Png => {
+                // Validate the original samples, including 16-bit APNG frames.
+                // No compositing or conversion to an 8-bit display buffer is needed.
+                let mut png = png::Decoder::new_with_limits(
+                    input,
+                    png::Limits {
+                        bytes: MAX_DECODED_BYTES,
+                    },
+                )
+                .read_info()?;
+                let info = png.info();
+                let frames = match info.animation_control {
+                    // A separate default image is not counted in acTL.
+                    Some(animation) => {
+                        u64::from(animation.num_frames) + u64::from(info.frame_control.is_none())
+                    }
+                    None => 1,
+                };
+                anyhow::ensure!((1..=4096).contains(&frames), "invalid PNG frame count");
+                let size = png
+                    .output_buffer_size()
+                    .ok_or_else(|| anyhow!("PNG dimensions too large"))?;
+                limits.reserve((size as u64).saturating_mul(frames))?;
+                let mut buffer = vec![0; size];
+                for _ in 0..frames {
+                    png.next_frame(&mut buffer)?;
+                }
+                png.finish()?;
+            }
+            ImageFormat::WebP => {
+                let decoder = image::codecs::webp::WebPDecoder::new(input)?;
+                if decoder.has_animation() {
+                    // A truncated file can end before the next frame header.
+                    let riff_size = u32::from_le_bytes(data[4..8].try_into().unwrap());
+                    anyhow::ensure!(
+                        u64::from(riff_size) + 8 <= data.len() as u64,
+                        "truncated WebP"
+                    );
+                    // The WebP frame iterator allocates an RGBA canvas itself.
+                    let (width, height) = decoder.dimensions();
+                    limits
+                        .clone()
+                        .reserve_buffer(width, height, image::ColorType::Rgba8)?;
+                    validate_frames(decoder.into_frames(), limits)?;
+                } else {
+                    limits.reserve(decoder.total_bytes())?;
+                    DynamicImage::from_decoder(decoder)?;
+                }
+            }
+            _ => {
+                let mut reader = ImageReader::with_format(input, format);
+                reader.limits(limits);
+                reader.decode()?;
+            }
+        }
+    }
+    Ok(format.extensions_str()[0])
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0} is not an image: {1}")]
+struct InvalidPage(Url, anyhow::Error);
 
 /// A page's name in the archive. Browsers cache pages by name, so it identifies
 /// the image: downloading a chapter again reuses the pages that are the same
 /// and shows the ones that changed. Fails if the data isn't an image.
 fn page_name(rank: i64, url: &Url, data: &[u8]) -> Result<String> {
+    let extension = image_extension(data).map_err(|e| InvalidPage(url.clone(), e))?;
     let hash = Sha256::digest(data);
     let hash = u64::from_be_bytes(hash[..8].try_into().expect("a SHA-256 hash has 32 bytes"));
-    // The reader recognizes images by their extension. Don't trust the one of
-    // the address: it can be missing or wrong, or lead to an error message.
-    let extension = match infer::get(data) {
-        Some(kind) if kind.extension() != "xml" => kind.extension(),
-        _ if is_svg(data) => "svg",
-        _ => "",
-    };
-    let name = format!("{}{hash:016x}.{extension}", page_prefix(rank));
-    anyhow::ensure!(local::is_image(Path::new(&name)), "{url} is not an image");
-    Ok(name)
+    Ok(format!("{}{hash:016x}.{extension}", page_prefix(rank)))
 }
 
 #[derive(Debug)]
@@ -298,8 +421,12 @@ where
                         // Reading through EOF checks both decompression and CRC; a
                         // readable directory alone does not guarantee intact pages.
                         for index in 0..archive.len() {
-                            let mut page = archive.by_index(index)?;
-                            if let Err(error) = std::io::copy(&mut page, &mut std::io::sink()) {
+                            let page = archive.by_index(index)?;
+                            let name = page.name()?.into_owned();
+                            let mut data = Vec::new();
+                            if let Err(error) =
+                                page.take(MAX_PAGE_BYTES as u64 + 1).read_to_end(&mut data)
+                            {
                                 if matches!(
                                     error.kind(),
                                     ErrorKind::InvalidData
@@ -307,11 +434,17 @@ where
                                         | ErrorKind::UnexpectedEof
                                 ) {
                                     return Err(ZipError::InvalidArchive(
-                                        format!("damaged page {}: {error}", page.name()?).into(),
+                                        format!("damaged page {name}: {error}").into(),
                                     )
                                     .into());
                                 }
                                 return Err(error.into());
+                            }
+                            if let Err(error) = image_extension(&data) {
+                                return Err(ZipError::InvalidArchive(
+                                    format!("invalid image {name}: {error}").into(),
+                                )
+                                .into());
                             }
                         }
                     }
@@ -600,7 +733,23 @@ where
             // Finish and flush in one blocking task, awaiting it before progress
             // updates or cleanup commands can run. A hard exit during this write
             // is handled by archive recovery on the next run.
-            Self::write_page(&manga_path, &tmp, queue.rank, &url, data, append).await?;
+            if let Err(error) =
+                Self::write_page(&manga_path, &tmp, queue.rank, &url, data, append).await
+            {
+                if error.is::<InvalidPage>()
+                    && self
+                        .download_repo
+                        .record_validation_failure(queue.id)
+                        .await?
+                {
+                    error!(
+                        "chapter {} failed image validation repeatedly: {error}",
+                        queue.chapter_id
+                    );
+                    return Ok(true);
+                }
+                return Err(error);
+            }
         }
 
         self.download_repo

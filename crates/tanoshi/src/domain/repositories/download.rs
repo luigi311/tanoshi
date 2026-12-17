@@ -56,6 +56,9 @@ pub trait DownloadRepository: Send + Sync {
         chapter_id: i64,
     ) -> Result<bool, DownloadRepositoryError>;
 
+    /// True when the chapter is no longer eligible for automatic retries.
+    async fn record_validation_failure(&self, id: i64) -> Result<bool, DownloadRepositoryError>;
+
     async fn mark_single_download_queue_as_completed(
         &self,
         id: i64,

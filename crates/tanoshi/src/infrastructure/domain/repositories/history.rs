@@ -209,28 +209,55 @@ impl HistoryRepository for HistoryRepositoryImpl {
         chapter_id: i64,
         page: i64,
         is_complete: bool,
+        save_order: Option<(i64, i64)>,
     ) -> Result<(), HistoryRepositoryError> {
         let mut tx = self.pool.write().begin().await?;
 
-        sqlx::query(
+        // A server-issued reader ID orders activations, including an older
+        // session's first save arriving late. Legacy random IDs are ordered
+        // by first accepted save. Only compare sequences within one session.
+        // Unsequenced writes carry no evidence of a new reader.
+        let (reader_id, sequence) = save_order.unzip();
+        let saved = sqlx::query(
             r#"
-            INSERT INTO user_history(user_id, chapter_id, last_page, read_at, is_complete)
-            VALUES(?, ?, ?, ?, ?)
+            INSERT INTO user_history(user_id, chapter_id, last_page, read_at, is_complete, reader_id, save_sequence)
+            VALUES(?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id, chapter_id)
             DO UPDATE SET
                 last_page = excluded.last_page,
                 read_at = excluded.read_at,
-                is_complete = CASE is_complete WHEN 0 THEN excluded.is_complete ELSE is_complete END"#,
+                is_complete = is_complete OR excluded.is_complete,
+                reader_id = COALESCE(excluded.reader_id, reader_id),
+                save_sequence = COALESCE(excluded.save_sequence, save_sequence)
+            WHERE excluded.reader_id IS NULL
+                OR (reader_id = excluded.reader_id AND save_sequence < excluded.save_sequence)
+                OR (reader_id IS NOT excluded.reader_id
+                    AND (reader_id IS NULL OR reader_id <= ? OR excluded.reader_id <= ?
+                         OR excluded.reader_id > reader_id)
+                    AND NOT EXISTS (
+                        SELECT 1 FROM previous_reader p
+                        WHERE p.user_id = excluded.user_id AND p.chapter_id = excluded.chapter_id
+                            AND p.reader_id = excluded.reader_id
+                    ))"#,
         )
         .bind(user_id)
         .bind(chapter_id)
         .bind(page)
         .bind(Utc::now().naive_utc())
         .bind(is_complete)
+        .bind(reader_id)
+        .bind(sequence)
+        .bind(i32::MAX)
+        .bind(i32::MAX)
         .execute(&mut *tx)
         .await?;
 
         if is_complete {
+            // A later page turn doesn't undo an earlier completion.
+            if saved.rows_affected() == 0 {
+                sqlx::query("UPDATE user_history SET is_complete = true WHERE user_id = ? AND chapter_id = ?")
+                    .bind(user_id).bind(chapter_id).execute(&mut *tx).await?;
+            }
             // Trackers only know whole chapters: chapter 10.5 counts as 10.
             // Leave out local chapters without a number.
             sqlx::query(
@@ -239,7 +266,7 @@ impl HistoryRepository for HistoryRepositoryImpl {
                 SET pending_progress = MAX(
                     IFNULL(pending_progress, 0),
                     CAST(chapter.number AS INTEGER)
-                )
+                ), progress_during_change = MAX(progress_during_change, CAST(chapter.number AS INTEGER))
                 FROM chapter
                 WHERE chapter.id = ?
                     AND chapter.number >= 1

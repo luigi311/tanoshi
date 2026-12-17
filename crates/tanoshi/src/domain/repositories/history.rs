@@ -64,6 +64,7 @@ pub trait HistoryRepository: Send + Sync {
         chapter_id: i64,
         page: i64,
         is_complete: bool,
+        save_order: Option<(i64, i64)>,
     ) -> Result<(), HistoryRepositoryError>;
 
     async fn insert_history_chapters_as_completed(

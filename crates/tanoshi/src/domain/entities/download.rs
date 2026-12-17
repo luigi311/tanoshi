@@ -1,5 +1,7 @@
 use chrono::NaiveDateTime;
 
+pub const MAX_VALIDATION_FAILURES: i64 = 3;
+
 #[derive(Debug, Clone)]
 pub struct DownloadQueue {
     pub id: i64,
@@ -24,6 +26,7 @@ pub struct DownloadQueueEntry {
     pub chapter_id: i64,
     pub chapter_title: String,
     pub downloaded: i64,
+    pub failed: bool,
     pub total: i64,
     pub priority: i64,
     pub date_added: NaiveDateTime,

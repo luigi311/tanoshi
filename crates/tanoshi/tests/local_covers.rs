@@ -54,6 +54,7 @@ async fn titles_without_a_cover_are_listed() {
     let response = schema
         .execute(Request::new(query).data(Claims {
             sub: 1,
+            account_id: 1,
             username: "reader".into(),
             is_admin: false,
             exp: usize::MAX,

@@ -78,6 +78,7 @@ impl Fixture {
             ))
             .data(Claims {
                 sub: 1,
+                account_id: 1,
                 username: "admin".into(),
                 is_admin: true,
                 exp: usize::MAX,

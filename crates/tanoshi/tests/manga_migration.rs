@@ -187,6 +187,7 @@ async fn the_result_counts_matches_and_replaced_trackers() {
         MangaMigration {
             read_chapters: 4,
             matched_chapters: 3,
+            ambiguous_chapters: 0,
             replaced_trackers: vec!["anilist".into()],
         }
     );
@@ -205,4 +206,94 @@ async fn the_result_counts_matches_and_replaced_trackers() {
             .unwrap();
     assert_eq!(links, [(2, "88".to_string()), (2, "9".to_string())]);
     fixture.pool.close().await;
+}
+
+#[tokio::test]
+async fn repeated_titles_do_not_compete_with_number_matches() {
+    let fixture = Fixture::new(
+        "WITH RECURSIVE numbers(i) AS (SELECT 2 UNION ALL SELECT i + 1 FROM numbers WHERE i < 1000)
+         INSERT INTO chapter (id, source_id, manga_id, title, path, number, uploaded, date_added)
+         SELECT i+5, 1, 1, 'One', '/old/'||i, i, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM numbers
+         UNION ALL
+         SELECT i+2000, 2, 2, 'One', '/new/'||i, i, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP FROM numbers;
+         INSERT INTO user_history (user_id, chapter_id, last_page)
+         SELECT 1, id, 2 FROM chapter WHERE manga_id = 1 AND id > 1;",
+    ).await;
+    let result = fixture.service.migrate_manga(1, 1, 2).await.unwrap();
+    assert_eq!(result.matched_chapters, 1000);
+    assert_eq!(result.ambiguous_chapters, 0);
+    fixture.pool.close().await;
+}
+
+#[tokio::test]
+async fn migration_skips_ambiguous_matches_in_both_directions() {
+    let fixture = Fixture::new(
+        "INSERT INTO chapter (id, source_id, manga_id, title, path, number, uploaded, date_added) VALUES
+             (3, 2, 2, 'Alternate', '/new/3', 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+             (4, 1, 1, 'Part A', '/old/4', 2, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+             (5, 1, 1, 'Part B', '/old/5', 2, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP),
+             (6, 2, 2, 'Two', '/new/6', 2, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP);
+         INSERT INTO user_history (user_id, chapter_id, last_page) VALUES (1, 4, 1), (1, 5, 8);",
+    ).await;
+    let result = fixture.service.migrate_manga(1, 1, 2).await.unwrap();
+    assert_eq!(result.read_chapters, 3);
+    assert_eq!(result.ambiguous_chapters, 3);
+    assert_eq!(result.matched_chapters, 0);
+    assert_eq!(
+        fixture.progress().await,
+        [
+            (1, "page 1".into()),
+            (1, "page 5".into()),
+            (1, "page 8".into()),
+            (2, "77".into())
+        ]
+    );
+    fixture.pool.close().await;
+}
+
+#[tokio::test]
+async fn merging_the_same_tracker_entry_keeps_the_highest_pending_chapter() {
+    let fixture = Fixture::new(
+        "UPDATE tracker_manga SET pending_progress = 9;
+         INSERT INTO tracker_manga (user_id, manga_id, tracker, tracker_manga_id, pending_progress)
+         VALUES (1, 2, 'anilist', '77', 3);",
+    )
+    .await;
+    fixture.service.migrate_manga(1, 1, 2).await.unwrap();
+    let pending: Vec<(i64, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT manga_id, pending_progress, progress_during_change FROM tracker_manga",
+    )
+    .fetch_all(fixture.pool.read())
+    .await
+    .unwrap();
+    assert_eq!(pending, [(2, 9, None)]);
+    fixture.pool.close().await;
+}
+
+#[tokio::test]
+async fn merging_tracker_links_preserves_a_correction_on_either_side() {
+    for (old, dest, expected) in [
+        (Some(0), None, 0),
+        (Some(7), None, 7),
+        (None, Some(5), 5),
+        (Some(7), Some(5), 7),
+        (Some(5), Some(7), 7),
+    ] {
+        let fixture = Fixture::new(
+            "INSERT INTO tracker_manga (user_id, manga_id, tracker, tracker_manga_id, pending_progress)
+             VALUES (1, 2, 'anilist', '77', 9);",
+        ).await;
+        sqlx::query("UPDATE tracker_manga SET pending_progress = CASE manga_id WHEN 1 THEN NULLIF(?, 0) ELSE 9 END,
+            progress_during_change = CASE manga_id WHEN 1 THEN ? ELSE ? END")
+            .bind(old).bind(old).bind(dest).execute(fixture.pool.write()).await.unwrap();
+        fixture.service.migrate_manga(1, 1, 2).await.unwrap();
+        let merged: (i64, Option<i64>) = sqlx::query_as(
+            "SELECT pending_progress, progress_during_change FROM tracker_manga WHERE manga_id = 2",
+        )
+        .fetch_one(fixture.pool.read())
+        .await
+        .unwrap();
+        assert_eq!(merged, (9, Some(expected)));
+        fixture.pool.close().await;
+    }
 }

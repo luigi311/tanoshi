@@ -72,7 +72,7 @@ pub fn Profile() -> Element {
                     snackbar::clear();
                     // Signed out, which closes this account's recent updates
                     // subscription; the next sign in opens its own.
-                    app.refresh_server_status();
+                    app.set_signed_in(false);
                     navigator().push(Route::Login {});
                 },
                 button { class: "uninstall-btn", span { "Logout" } }

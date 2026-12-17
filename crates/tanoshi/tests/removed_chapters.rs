@@ -99,6 +99,9 @@ impl Extension for TestExtension {
         unreachable!()
     }
     fn get_chapters(&self, path: String) -> Result<Vec<ChapterInfo>> {
+        if path == "/empty" {
+            return Ok(vec![]);
+        }
         assert_eq!(path, "/destination");
         Ok(vec![ChapterInfo {
             source_id: 1,
@@ -190,6 +193,7 @@ impl Fixture {
                     .variables(Variables::from_json(variables))
                     .data(Claims {
                         sub: user_id,
+                        account_id: user_id,
                         username: "reader".into(),
                         is_admin: false,
                         exp: usize::MAX,
@@ -435,7 +439,26 @@ async fn migrating_reports_how_much_of_the_reading_matched() {
         .await;
     assert_eq!(
         data["migrateManga"],
-        json!({"mangaId": 2, "readChapters": 2, "matchedChapters": 1, "replacedTrackers": []})
+        json!({"mangaId": 2, "readChapters": 2, "matchedChapters": 1, "ambiguousChapters": 0, "replacedTrackers": []})
     );
+    fixture.pool.close().await;
+}
+
+#[tokio::test]
+async fn cached_chapters_do_not_mask_an_empty_migration_destination() {
+    let fixture = Fixture::new().await;
+    sqlx::query("UPDATE manga SET path = '/empty' WHERE id = 2")
+        .execute(fixture.pool.write())
+        .await
+        .unwrap();
+    let response = fixture
+        .execute(
+            1,
+            MIGRATE,
+            json!({"mangaId": 1, "toSourceId": 1, "toPath": "/empty"}),
+        )
+        .await;
+    assert!(response.errors[0].message.contains("no chapters"));
+    assert_eq!(fixture.detail(1).await["isFavorite"], true);
     fixture.pool.close().await;
 }

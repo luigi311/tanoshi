@@ -285,14 +285,11 @@ impl Config {
         config.path = path;
         if config.secret.is_empty() {
             config.secret = default_secret();
-            match config.add_secret(&contents) {
-                Ok(()) => info!("Add a secret to {:?}", config.path),
-                Err(error) => warn!(
-                    "can't add a secret to {}, so everyone has to sign in again after each \
-                     restart until you set one: {error:#}",
-                    config.path.display()
-                ),
-            }
+            config.add_secret(&contents).with_context(|| format!(
+                "can't save the generated secret to {}. Set a random secret of at least {MIN_SECRET_LEN} characters or make the file writable",
+                config.path.display()
+            ))?;
+            info!("Added a secret to {:?}", config.path);
         }
 
         Ok(config)
@@ -506,9 +503,7 @@ cache_path: /data/cache";
         ] {
             let dir = Dir::new();
             fs::write(dir.path(), &settings).unwrap();
-            let config = open(&dir).unwrap();
-            assert_eq!(config.secret.len(), MIN_SECRET_LEN);
-            assert_eq!(config.database_path, "/data/t.db");
+            assert!(open_error(&dir).contains("Set a random secret"));
             assert_eq!(fs::read_to_string(dir.path()).unwrap(), settings);
         }
     }

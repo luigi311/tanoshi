@@ -223,6 +223,7 @@ impl Fixture {
         ))
         .data(Claims {
             sub: user_id,
+            account_id: user_id,
             username: "reader".into(),
             is_admin: false,
             exp: usize::MAX,
@@ -339,11 +340,11 @@ async fn graphql_history_paginates_ties_and_nanoseconds_in_both_directions() {
 async fn reading_bulk_completion_and_unread_update_latest_history() {
     let f = Fixture::new().await;
     f.history
-        .insert_history_chapter(1, 1, 7, true)
+        .insert_history_chapter(1, 1, 7, true, None)
         .await
         .unwrap();
     f.history
-        .insert_history_chapter(1, 1, 9, false)
+        .insert_history_chapter(1, 1, 9, false, None)
         .await
         .unwrap();
     let rows = f
@@ -548,6 +549,11 @@ async fn chapter_manga_and_user_deletions_keep_latest_history_consistent() {
 #[tokio::test]
 async fn manga_migration_and_rollback_preserve_latest_reads_and_users() {
     let f = Fixture::new().await;
+    // Give chapter 8 a unique match. Ambiguous matches are skipped.
+    sqlx::query("UPDATE chapter SET number = 8 WHERE id IN (8, 9)")
+        .execute(f.pool.write())
+        .await
+        .unwrap();
     let library = LibraryRepositoryImpl::new(f.pool.clone());
     let before = f.summaries().await;
     sqlx::raw_sql(
@@ -662,5 +668,138 @@ async fn existing_database_backfills_latest_reads_without_changing_precision() {
     let cursor =
         HistoryCursor::decode_cursor(page["edges"][0]["cursor"].as_str().unwrap()).unwrap();
     assert_eq!(cursor.read_at.and_utc().timestamp_subsec_nanos(), 123456790);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn a_delayed_save_can_complete_a_chapter_without_rewinding_the_reader() {
+    let f = Fixture::new().await;
+    let position = async || -> (i64, bool, NaiveDateTime) {
+        sqlx::query_as("SELECT last_page, is_complete, read_at FROM user_history WHERE user_id = 1 AND chapter_id = 1")
+            .fetch_one(f.pool.read()).await.unwrap()
+    };
+    f.history
+        .insert_history_chapter(1, 1, 6, false, Some((42, 2)))
+        .await
+        .unwrap();
+    let (_, _, read_at) = position().await;
+    f.history
+        .insert_history_chapter(1, 1, 9, true, Some((42, 1)))
+        .await
+        .unwrap();
+    assert_eq!(position().await, (6, true, read_at));
+    f.history
+        .insert_history_chapter(1, 1, 3, false, Some((42, 3)))
+        .await
+        .unwrap();
+    assert_eq!(position().await.0, 3);
+    f.history
+        .insert_history_chapter(1, 1, 1, false, Some((43, 1)))
+        .await
+        .unwrap();
+    let resumed = position().await;
+    assert_eq!(resumed.0, 1);
+    // A slow request from the previous document arrives after a reload.
+    f.history
+        .insert_history_chapter(1, 1, 8, false, Some((42, 2)))
+        .await
+        .unwrap();
+    assert_eq!(position().await, resumed);
+    // A higher sequence can also be in flight when the session is displaced.
+    for sequence in [3, 4] {
+        f.history
+            .insert_history_chapter(1, 1, 8, false, Some((42, sequence)))
+            .await
+            .unwrap();
+        assert_eq!(position().await, resumed);
+    }
+    // Reopening the chapter or returning to the tab starts a fresh session.
+    f.history
+        .insert_history_chapter(1, 1, 4, false, Some((44, 0)))
+        .await
+        .unwrap();
+    assert_eq!(position().await.0, 4);
+    for reader in 45..56 {
+        f.history
+            .insert_history_chapter(1, 1, 5, false, Some((reader, 1)))
+            .await
+            .unwrap();
+    }
+    let remembered: i64 = sqlx::query_scalar("SELECT count(*) FROM previous_reader")
+        .fetch_one(f.pool.read())
+        .await
+        .unwrap();
+    let latest = position().await;
+    f.history
+        .insert_history_chapter(1, 1, 9, false, Some((42, 5)))
+        .await
+        .unwrap();
+    assert_eq!(position().await, latest);
+    assert!(remembered > 8);
+
+    // Simulate aging the retained IDs past the request lifetime.
+    sqlx::query("UPDATE previous_reader SET retired_at = unixepoch() - 301")
+        .execute(f.pool.write())
+        .await
+        .unwrap();
+    // Obtain the ordering tokens through the same API the reader uses.
+    let activate = async || {
+        let request = Request::new("{ readerSession }").data(Claims {
+            sub: 1,
+            account_id: 1,
+            username: "reader".into(),
+            is_admin: false,
+            exp: usize::MAX,
+        });
+        let response = f.schema.execute(request).await.into_result().unwrap();
+        response.data.into_json().unwrap()["readerSession"]
+            .as_i64()
+            .unwrap()
+    };
+    let earlier = activate().await;
+    let generation = activate().await;
+    assert!(generation > earlier && earlier > i64::from(i32::MAX));
+    f.history
+        .insert_history_chapter(1, 1, 7, false, Some((generation, 0)))
+        .await
+        .unwrap();
+    let current = position().await;
+    assert_eq!(current.0, 7);
+    // An older session had not yet managed to submit even its first save.
+    f.history
+        .insert_history_chapter(1, 1, 2, false, Some((earlier, 999)))
+        .await
+        .unwrap();
+    assert_eq!(position().await, current);
+    // An unsequenced write does not retire a reader. Its next turn is valid.
+    f.history
+        .insert_history_chapter(1, 1, 8, false, None)
+        .await
+        .unwrap();
+    f.history
+        .insert_history_chapter(1, 1, 3, false, Some((generation, 1)))
+        .await
+        .unwrap();
+    assert_eq!(position().await.0, 3);
+    f.history
+        .insert_history_chapter(1, 1, 5, false, Some((activate().await, 0)))
+        .await
+        .unwrap();
+    assert_eq!(position().await.0, 5);
+    let retained: i64 = sqlx::query_scalar("SELECT count(*) FROM previous_reader")
+        .fetch_one(f.pool.read())
+        .await
+        .unwrap();
+    assert_eq!(retained, 2);
+    sqlx::query("DELETE FROM user_history WHERE user_id = 1 AND chapter_id = 1")
+        .execute(f.pool.write())
+        .await
+        .unwrap();
+    let remembered: i64 = sqlx::query_scalar("SELECT count(*) FROM previous_reader")
+        .fetch_one(f.pool.read())
+        .await
+        .unwrap();
+    assert_eq!(remembered, 0);
+    f.assert_consistent().await;
     f.close().await;
 }

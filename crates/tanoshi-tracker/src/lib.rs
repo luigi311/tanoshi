@@ -103,6 +103,8 @@ pub struct TrackerManga {
 
 #[derive(Debug, Default, Clone)]
 pub struct TrackerStatus {
+    /// The user's entry in the tracker list, when distinct from the manga.
+    pub entry_id: Option<i64>,
     pub tracker: String,
     pub tracker_manga_id: Option<String>,
     pub tracker_manga_title: Option<String>,
@@ -140,6 +142,7 @@ pub trait Tracker: Sync + Send {
         &self,
         token: String,
         tracker_manga_id: i64,
+        previous: Option<&TrackerStatus>,
         status: Option<String>,
         score: Option<i64>,
         progress: Option<i64>,

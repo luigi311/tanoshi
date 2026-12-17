@@ -90,8 +90,9 @@ all of its fields listed below are required.
 | `enable_playground` | `false` | Enable the browser-based GraphQL Playground at `/graphql`. |
 
 If `secret` is missing, Tanoshi generates one and adds it to the end of the file.
-If it can't, for example because the file is read-only, it logs a warning and
-uses a new value after each restart, which signs everyone out.
+If the file is read-only or the setting cannot be appended, startup stops.
+Supply a random secret of at least 16 characters in the configuration or
+allow Tanoshi to append the setting before restarting.
 
 To replace the secret, for example after someone else may have seen the file,
 delete its line and restart Tanoshi. Everyone has to sign in again, and pages
@@ -233,6 +234,18 @@ anilist:
 
 For this example, the callback URL is
 `https://manga.example.com/tracker/anilist/redirect`.
+
+## Source preferences
+
+Tanoshi saves each source's settings in `<plugin_path>/preferences/<source_id>.json`.
+Renaming, updating or reinstalling the same source preserves its settings. When
+an installed source first loads, Tanoshi moves its old name-based settings file
+to this location. If both names exist after a rename, the current display name
+takes precedence unless that file belongs to another installed source.
+
+If Tanoshi cannot read or parse the file at startup, the source loads with
+defaults and the file stays in place. Repair the file or save the settings
+again in the source preferences before updating the source.
 
 ## Extension concurrency
 

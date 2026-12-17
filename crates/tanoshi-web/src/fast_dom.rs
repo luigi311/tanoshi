@@ -260,7 +260,7 @@ export function queue_sync(ul,map,ids,packed,dls,tots,orderIds,fullSync){
     pr.appendChild(D.createTextNode(""));r1.append(mt,E("span"));r2.append(E("span"),pr);tr.appendChild(bar);bd.append(r1,r2,tr);li.append(btns,bd);qT=li;
   }
   const p=packed?packed.split("\0"):[];
-  for(let i=0,j=0;i<ids.length;i++,j+=3){
+  for(let i=0,j=0;i<ids.length;i++,j+=4){
     const id=ids[i],dl=dls[i],tot=tots[i],pct=tot>0?(dl/tot*100)+"%":"0%";
     let r=map.get(id);
     if(!r){
@@ -270,6 +270,10 @@ export function queue_sync(ul,map,ids,packed,dls,tots,orderIds,fullSync){
       r={li,cn,bs:bar.style,dl,tot,ls:[r1.children[0],r1.children[1],r2.children[0]],lt:[]};map.set(id,r);
     }else if(r.dl!==dl||r.tot!==tot){r.cn.data=dl+"/"+tot;r.bs.width=pct;r.dl=dl;r.tot=tot}
     for(let k=0;k<3;k++)if(r.lt[k]!==p[j+k])r.ls[k].textContent=r.lt[k]=p[j+k];
+    if(p[j+3]==="1"&&!r.retry){
+      r.retry=E("button");r.retry.id="retry-btn";r.retry.textContent="Failed · Retry";
+      r.li.lastChild.appendChild(r.retry);
+    }else if(p[j+3]!=="1"&&r.retry){r.retry.remove();r.retry=null}
   }
   if(!fullSync)return;
   const n=orderIds.length;

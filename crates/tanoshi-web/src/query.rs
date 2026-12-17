@@ -418,7 +418,7 @@ pub async fn fetch_manga_detail(
 /// `read_progress` is `None` for an error, not for a chapter never read.
 pub async fn fetch_chapter(
     chapter_id: i64,
-) -> Result<(fetch_chapter::FetchChapterChapter, bool), Box<dyn Error>> {
+) -> Result<(fetch_chapter::FetchChapterChapter, bool, i64), Box<dyn Error>> {
     let (data, errors) =
         post_graphql_partial::<FetchChapter>(fetch_chapter::Variables { chapter_id }).await?;
     let progress_failed = errors.iter().any(|error| {
@@ -426,7 +426,13 @@ pub async fn fetch_chapter(
             matches!(fragment, graphql_client::PathFragment::Key(key) if key == "readProgress")
         })
     });
-    Ok((data.chapter, progress_failed))
+    Ok((data.chapter, progress_failed, data.reader_session))
+}
+
+pub async fn reader_session() -> Result<i64, Box<dyn Error>> {
+    Ok(post_graphql::<ReaderSession>(reader_session::Variables {})
+        .await?
+        .reader_session)
 }
 
 pub async fn add_to_library(manga_id: i64, category_ids: Vec<i64>) -> Result<(), Box<dyn Error>> {
@@ -482,11 +488,15 @@ pub async fn delete_category(id: i64) -> Result<(), Box<dyn Error>> {
 /// Sends the request right away, and not just once the future is polled: the
 /// browser may be about to close the page.
 pub fn update_page_read_at(
+    reader_id: i64,
+    sequence: i64,
     chapter_id: i64,
     page: i64,
     is_complete: bool,
 ) -> impl Future<Output = Result<(), Box<dyn Error>>> {
     let query = UpdatePageReadAt::build_query(update_page_read_at::Variables {
+        reader_id: Some(reader_id),
+        sequence: Some(sequence),
         chapter_id,
         page,
         is_complete,
@@ -1035,6 +1045,7 @@ pub async fn subscribe_download_queue(
                         chapter_id: entry.chapter_id,
                         chapter_title: entry.chapter_title,
                         downloaded: entry.downloaded,
+                        failed: entry.failed,
                         total: entry.total,
                         priority: entry.priority,
                         date_added: entry.date_added,

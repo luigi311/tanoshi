@@ -86,7 +86,7 @@ fn login_start(ctx: &Context<'_>, tracker: &str) -> Result<Session> {
         .map_err(|_| "token not exists, please login")?;
     let authorize_url = ctx
         .data::<TrackerService<TrackerRepositoryImpl>>()?
-        .login_start(user.sub, tracker)?;
+        .login_start(user.account_id, tracker)?;
 
     Ok(Session { authorize_url })
 }
@@ -96,7 +96,7 @@ async fn login_end(ctx: &Context<'_>, tracker: &str, code: String, state: &str) 
         .data::<Claims>()
         .map_err(|_| "token not exists, please login")?;
     ctx.data::<TrackerService<TrackerRepositoryImpl>>()?
-        .login_end(user.sub, tracker, code, state)
+        .login_end(user.sub, user.account_id, tracker, code, state)
         .await?;
 
     Ok("Success".to_string())
@@ -232,6 +232,7 @@ impl TrackingMutationRoot {
                 &tracker,
                 tracker_manga_id,
                 TrackerStatusUpdate {
+                    previous: None,
                     status: status.status,
                     score: status.score,
                     progress: status.num_chapters_read,

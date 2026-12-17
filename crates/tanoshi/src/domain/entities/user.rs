@@ -3,6 +3,7 @@ use chrono::NaiveDateTime;
 #[derive(Clone, Default)]
 pub struct User {
     pub id: i64,
+    pub account_id: i64,
     pub username: String,
     pub password: String,
     pub is_admin: bool,
