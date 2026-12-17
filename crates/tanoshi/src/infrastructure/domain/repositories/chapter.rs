@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use async_trait::async_trait;
 use chrono::{NaiveDateTime, Utc};
-use sqlx::{AssertSqlSafe, Row, Sqlite, SqliteConnection, sqlite::SqliteRow};
+use sqlx::{AssertSqlSafe, Row, Sqlite, SqliteConnection, sqlite::SqliteRow, types::Json};
 
 use crate::{
     domain::{
@@ -162,17 +162,13 @@ impl ChapterRepository for ChapterRepositoryImpl {
             .collect();
 
         let removed_at = Utc::now().naive_utc();
-        for chunk in removed.chunks(CHAPTER_CHUNK_SIZE) {
-            let query_str = format!(
-                "UPDATE chapter SET removed_at = ? WHERE id IN ({})",
-                vec!["?"; chunk.len()].join(",")
-            );
-            let mut query = sqlx::query(AssertSqlSafe(query_str)).bind(removed_at);
-            for chapter_id in chunk {
-                query = query.bind(chapter_id);
-            }
-            query.execute(&mut *tx).await?;
-        }
+        sqlx::query(
+            "UPDATE chapter SET removed_at = ? WHERE id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(removed_at)
+        .bind(Json(&removed))
+        .execute(&mut *tx)
+        .await?;
 
         let replaced: HashSet<(u64, &str)> = unlisted
             .iter()

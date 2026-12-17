@@ -1,7 +1,7 @@
 use std::{collections::HashMap, sync::Arc};
 
 use async_trait::async_trait;
-use sqlx::{AssertSqlSafe, Row};
+use sqlx::{Row, types::Json};
 use tanoshi_tracker::{
     AniList, MyAnimeList, Session, Tracker, TrackerManga, anilist, myanimelist,
     oauth2::PkceCodeVerifier,
@@ -233,32 +233,24 @@ impl TrackerRepository for TrackerRepositoryImpl {
         user_id: i64,
         manga_ids: &[i64],
     ) -> Result<Vec<TrackedManga>, TrackerRepositoryError> {
-        let query_str = format!(
+        let rows = sqlx::query(
             r#"SELECT m.id as manga_id, tc.tracker, tm.tracker_manga_id FROM tracker_credential tc
-                LEFT JOIN manga m ON m.id IN ({})
+                LEFT JOIN manga m ON m.id IN (SELECT value FROM json_each(?))
                 LEFT JOIN tracker_manga tm ON tc.tracker = tm.tracker AND tm.manga_id = m.id
                     AND tm.user_id = tc.user_id
                 WHERE tc.user_id = ?"#,
-            vec!["?"; manga_ids.len()].join(",")
-        );
-
-        let mut query = sqlx::query(AssertSqlSafe(query_str));
-
-        for manga_id in manga_ids {
-            query = query.bind(manga_id);
-        }
-
-        let rows = query
-            .bind(user_id)
-            .fetch_all(self.pool.read())
-            .await?
-            .iter()
-            .map(|row| TrackedManga {
-                manga_id: row.get(0),
-                tracker: row.get(1),
-                tracker_manga_id: row.get(2),
-            })
-            .collect();
+        )
+        .bind(Json(manga_ids))
+        .bind(user_id)
+        .fetch_all(self.pool.read())
+        .await?
+        .iter()
+        .map(|row| TrackedManga {
+            manga_id: row.get(0),
+            tracker: row.get(1),
+            tracker_manga_id: row.get(2),
+        })
+        .collect();
 
         Ok(rows)
     }

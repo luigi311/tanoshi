@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use async_trait::async_trait;
 use chrono::NaiveDateTime;
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
-use sqlx::{AssertSqlSafe, QueryBuilder, Row, SqliteConnection};
+use sqlx::{QueryBuilder, Row, SqliteConnection, types::Json};
 
 use crate::{
     domain::{
@@ -40,7 +40,8 @@ impl DownloadRepositoryImpl {
         connection: &mut SqliteConnection,
         chapter_ids: &[i64],
     ) -> Result<Vec<DownloadQueueEntry>, DownloadRepositoryError> {
-        let mut query = r#"
+        let mut query = QueryBuilder::new(
+            r#"
         SELECT
             dq.source_id,
             dq.source_name,
@@ -52,29 +53,23 @@ impl DownloadRepositoryImpl {
             COUNT(1),
             dq.priority,
             dq.date_added
-        FROM download_queue dq"#
-            .to_string();
-
-        if !chapter_ids.is_empty() {
-            query = format!(
-                r#"{query}
-                WHERE dq.chapter_id IN ({})"#,
-                vec!["?"; chapter_ids.len()].join(",")
-            );
-        }
-
-        query = format!(
-            r#"{query}
-            GROUP BY dq.chapter_id
-            ORDER BY dq.priority ASC, dq.date_added ASC, dq.chapter_id ASC"#
+        FROM download_queue dq"#,
         );
 
-        let mut query = sqlx::query(AssertSqlSafe(query));
-        for chapter_id in chapter_ids {
-            query = query.bind(chapter_id);
+        if !chapter_ids.is_empty() {
+            query
+                .push(" WHERE dq.chapter_id IN (SELECT value FROM json_each(")
+                .push_bind(Json(chapter_ids))
+                .push("))");
         }
+        query.push(
+            r#"
+            GROUP BY dq.chapter_id
+            ORDER BY dq.priority ASC, dq.date_added ASC, dq.chapter_id ASC"#,
+        );
 
         let data = query
+            .build()
             .fetch_all(connection)
             .await?
             .iter()
@@ -100,7 +95,6 @@ impl DownloadRepositoryImpl {
         connection: &mut SqliteConnection,
         chapter_ids: &[i64],
     ) -> Result<Vec<DownloadQueueEntry>, DownloadRepositoryError> {
-        let ids = serde_json::json!(chapter_ids).to_string();
         let rows = sqlx::query(
             "SELECT c.source_id, c.manga_id, m.title, c.id, c.number, c.title,
                 r.error, datetime(r.retry_at, 'unixepoch')
@@ -111,7 +105,7 @@ impl DownloadRepositoryImpl {
                 OR r.chapter_id IN (SELECT value FROM json_each(?1))
              ORDER BY r.retry_at, r.chapter_id DESC",
         )
-        .bind(ids)
+        .bind(Json(chapter_ids))
         .fetch_all(connection)
         .await?;
 
@@ -248,7 +242,7 @@ impl DownloadRepository for DownloadRepositoryImpl {
                 AND source_id < 10000
                 AND (removed_at IS NULL OR id IN (SELECT chapter_id FROM download_queue))",
         )
-        .bind(serde_json::json!(chapter_ids).to_string())
+        .bind(Json(chapter_ids))
         .fetch_all(&mut *tx)
         .await?;
         let requested: Vec<i64> = sqlx::query_scalar(
@@ -260,14 +254,14 @@ impl DownloadRepository for DownloadRepositoryImpl {
              SET attempts = 0, retry_at = excluded.retry_at, error = NULL WHERE attempts > 0
              RETURNING chapter_id",
         )
-        .bind(serde_json::json!(accepted).to_string())
+        .bind(Json(&accepted))
         .fetch_all(&mut *tx)
         .await?;
         sqlx::query(
             "UPDATE download_queue SET failures = 0
              WHERE failures > 0 AND chapter_id IN (SELECT value FROM json_each(?))",
         )
-        .bind(serde_json::json!(requested).to_string())
+        .bind(Json(&requested))
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -291,7 +285,7 @@ impl DownloadRepository for DownloadRepositoryImpl {
                 AND id NOT IN (SELECT chapter_id FROM download_queue)
              RETURNING chapter_id",
         )
-        .bind(serde_json::json!(chapter_ids).to_string())
+        .bind(Json(chapter_ids))
         .fetch_all(self.pool.write())
         .await?;
         mutation.complete(requested);
@@ -436,42 +430,35 @@ impl DownloadRepository for DownloadRepositoryImpl {
             .bind(chapter_id)
             .execute(&mut *tx)
             .await?;
-        let mut values = vec![];
-        values.resize(pages.len(), "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
-
-        let query_str = format!(
-            r#"INSERT INTO download_queue(
-                source_id,
-                source_name,
-                manga_id,
-                manga_title,
-                chapter_id,
-                chapter_title,
-                rank,
-                url,
-                priority,
-                date_added 
-        ) VALUES {}"#,
-            values.join(",")
-        );
-
-        let mut query = sqlx::query(AssertSqlSafe(query_str));
-        for item in pages {
-            let (priority, date_added) = place.unwrap_or((item.priority, item.date_added));
-            query = query
-                .bind(item.source_id)
-                .bind(&item.source_name)
-                .bind(item.manga_id)
-                .bind(&item.manga_title)
-                .bind(item.chapter_id)
-                .bind(&item.chapter_title)
-                .bind(item.rank)
-                .bind(&item.url)
-                .bind(priority)
-                .bind(date_added.and_utc().timestamp());
+        for page in pages {
+            let (priority, date_added) = place.unwrap_or((page.priority, page.date_added));
+            sqlx::query(
+                r#"INSERT INTO download_queue(
+                    source_id,
+                    source_name,
+                    manga_id,
+                    manga_title,
+                    chapter_id,
+                    chapter_title,
+                    rank,
+                    url,
+                    priority,
+                    date_added
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"#,
+            )
+            .bind(page.source_id)
+            .bind(&page.source_name)
+            .bind(page.manga_id)
+            .bind(&page.manga_title)
+            .bind(page.chapter_id)
+            .bind(&page.chapter_title)
+            .bind(page.rank)
+            .bind(&page.url)
+            .bind(priority)
+            .bind(date_added.and_utc().timestamp())
+            .execute(&mut *tx)
+            .await?;
         }
-
-        query.execute(&mut *tx).await?;
         for (rank, failures) in failures {
             sqlx::query("UPDATE download_queue SET failures = ? WHERE chapter_id = ? AND rank = ?")
                 .bind(failures)
