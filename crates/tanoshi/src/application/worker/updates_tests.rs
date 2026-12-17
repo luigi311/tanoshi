@@ -18,8 +18,19 @@ use crate::infrastructure::{
     notification,
 };
 
-/// Lists whichever chapter numbers the test sets.
-struct TestExtension(Arc<Mutex<Vec<i64>>>);
+const DAY: i64 = 86_400;
+
+/// Number, path and upload time of a chapter.
+type Listed = (i64, String, i64);
+
+/// Uploaded long before the manga was saved.
+fn chapter(number: i64) -> Listed {
+    let uploaded = 1_700_000_000 + number * DAY;
+    (number, format!("/chapter/{number}"), uploaded)
+}
+
+/// Lists whichever chapters the test sets.
+struct TestExtension(Arc<Mutex<Vec<Listed>>>);
 
 impl Extension for TestExtension {
     fn get_source_info(&self) -> SourceInfo {
@@ -56,13 +67,13 @@ impl Extension for TestExtension {
             .lock()
             .unwrap()
             .iter()
-            .map(|&number| ChapterInfo {
+            .map(|(number, path, uploaded)| ChapterInfo {
                 source_id: 1,
                 title: format!("Chapter {number}"),
-                path: format!("/chapter/{number}"),
-                number: number as f64,
+                path: path.clone(),
+                number: *number as f64,
                 scanlator: None,
-                uploaded: 1_700_000_000 + number * 86_400,
+                uploaded: *uploaded,
             })
             .collect())
     }
@@ -79,7 +90,7 @@ struct Fixture {
     pool: Pool,
     worker: UpdatesWorker<ChapterRepositoryImpl, MangaRepositoryImpl, LibraryRepositoryImpl>,
     updates: ChapterUpdateReceiver,
-    listed: Arc<Mutex<Vec<i64>>>,
+    listed: Arc<Mutex<Vec<Listed>>>,
 }
 
 impl Drop for Fixture {
@@ -108,7 +119,7 @@ impl Fixture {
         .await
         .unwrap();
 
-        let listed = Arc::new(Mutex::new(vec![1, 2, 3]));
+        let listed = Arc::new(Mutex::new(vec![]));
         let extensions = ExtensionManager::new(dir.join("plugins"));
         extensions
             .insert(Source::from(Box::new(TestExtension(listed.clone()))))
@@ -138,9 +149,32 @@ impl Fixture {
 
     /// Runs a library update and returns the chapter numbers it announced.
     async fn update(&mut self, listed: &[i64]) -> Vec<i64> {
-        *self.listed.lock().unwrap() = listed.to_vec();
+        self.update_list(listed.iter().copied().map(chapter)).await
+    }
+
+    async fn update_list(&mut self, listed: impl IntoIterator<Item = Listed>) -> Vec<i64> {
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         self.worker.start_chapter_update_queue_all(tx);
+        self.check(listed, rx).await
+    }
+
+    /// Refreshes the manga as its own page does.
+    async fn refresh(&mut self, listed: impl IntoIterator<Item = Listed>) -> Vec<i64> {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        self.worker
+            .start_chapter_update_queue_by_manga_id(&tx, 1)
+            .await
+            .unwrap();
+        drop(tx);
+        self.check(listed, rx).await
+    }
+
+    async fn check(
+        &mut self,
+        listed: impl IntoIterator<Item = Listed>,
+        rx: tokio::sync::mpsc::Receiver<Manga>,
+    ) -> Vec<i64> {
+        *self.listed.lock().unwrap() = listed.into_iter().collect();
         self.worker
             .check_chapter_update(rx, "test", RequestPriority::High)
             .await
@@ -167,13 +201,7 @@ impl Fixture {
 async fn an_incomplete_refresh_keeps_chapters_and_announces_only_new_ones() {
     let mut fixture = Fixture::new().await;
     // The library scan skips manga without chapters, so load the first list.
-    let manga = fixture.worker.manga_repo.get_manga_by_id(1).await.unwrap();
-    fixture
-        .worker
-        .check_manga_update(manga, RequestPriority::High)
-        .await
-        .unwrap();
-    while fixture.updates.try_recv().is_ok() {}
+    assert!(fixture.refresh([1, 2, 3].map(chapter)).await.is_empty());
 
     sqlx::raw_sql(
         "INSERT INTO user_history (user_id, chapter_id, last_page)
@@ -202,21 +230,72 @@ async fn an_incomplete_refresh_keeps_chapters_and_announces_only_new_ones() {
     assert!(fixture.update(&[]).await.is_empty());
     assert_eq!(fixture.removed().await, [3]);
 
-    // Refreshing a single manga announces everything that is still listed.
-    let manga = fixture.worker.manga_repo.get_manga_by_id(1).await.unwrap();
-    *fixture.listed.lock().unwrap() = vec![1, 2];
-    fixture
-        .worker
-        .check_manga_update(manga, RequestPriority::High)
-        .await
-        .unwrap();
-    while let Ok(update) = fixture.updates.try_recv() {
-        assert_ne!(update.chapter.number, 3.0);
-    }
+    assert!(fixture.refresh([1, 2].map(chapter)).await.is_empty());
 
     // Chapter 3 is the newest one, yet returning does not make it new again.
     assert_eq!(fixture.update(&[1, 2, 3, 4]).await, [4]);
     assert!(fixture.removed().await.is_empty());
     assert_eq!(kept(fixture.pool.clone()).await, original);
+    fixture.pool.close().await;
+}
+
+#[tokio::test]
+async fn every_new_chapter_is_announced_once() {
+    let first = [1, 2, 3].map(chapter);
+    for is_manual in [true, false] {
+        let mut fixture = Fixture::new().await;
+        fixture.refresh(first.clone()).await;
+        let mut listed = first.to_vec();
+        let newest = first[2].2;
+        for (new, uploaded) in [
+            (None, 0),
+            // The same time as the newest chapter, and older than all.
+            (Some(4), newest),
+            (Some(5), 0),
+            (Some(6), newest + DAY),
+        ] {
+            listed.extend(new.map(|number| (number, format!("/chapter/{number}"), uploaded)));
+            for expected in [new, None] {
+                let announced = if is_manual {
+                    fixture.refresh(listed.clone()).await
+                } else {
+                    fixture.update_list(listed.clone()).await
+                };
+                assert_eq!(announced, Vec::from_iter(expected), "manual: {is_manual}");
+            }
+        }
+        fixture.pool.close().await;
+    }
+}
+
+#[tokio::test]
+async fn the_first_list_announces_only_what_was_released_since() {
+    let mut fixture = Fixture::new().await;
+    let saved: i64 = sqlx::query_scalar("SELECT unixepoch(date_added, 'start of day') FROM manga")
+        .fetch_one(fixture.pool.read())
+        .await
+        .unwrap();
+
+    let listed = [
+        chapter(1),
+        (2, "/chapter/2".into(), saved - 1),
+        (3, "/chapter/3".into(), saved),
+        (4, "/chapter/4".into(), saved + DAY),
+    ];
+    assert_eq!(fixture.refresh(listed).await, [3, 4]);
+    fixture.pool.close().await;
+}
+
+#[tokio::test]
+async fn a_source_that_changes_its_addresses_has_no_new_chapters() {
+    let mut fixture = Fixture::new().await;
+    fixture.refresh([1, 2, 3].map(chapter)).await;
+
+    let moved = [1, 2, 3, 4].map(|number| {
+        let (_, _, uploaded) = chapter(number);
+        (number, format!("/new/{number}"), uploaded)
+    });
+    assert_eq!(fixture.refresh(moved).await, [4]);
+    assert_eq!(fixture.removed().await, [1, 2, 3]);
     fixture.pool.close().await;
 }

@@ -206,8 +206,7 @@ impl LibraryRepository for LibraryRepositoryImpl {
         sqlx::query(
             r#"
         SELECT DISTINCT
-            manga.*,
-            MAX(chapter.uploaded) as last_uploaded
+            manga.*
         FROM manga
             JOIN user_library
                 ON manga.id = user_library.manga_id
@@ -228,7 +227,6 @@ impl LibraryRepository for LibraryRepositoryImpl {
                 path: row.get(7),
                 cover_url: row.get(8),
                 date_added: row.get(9),
-                last_uploaded_at: row.get(10),
             })
             .map_err(LibraryRepositoryError::DbError)
         })
@@ -242,8 +240,7 @@ impl LibraryRepository for LibraryRepositoryImpl {
         sqlx::query(
             r#"
         SELECT DISTINCT
-            manga.*,
-            MAX(chapter.uploaded) as last_uploaded
+            manga.*
         FROM manga
             JOIN user_library
                 ON manga.id = user_library.manga_id
@@ -266,7 +263,6 @@ impl LibraryRepository for LibraryRepositoryImpl {
                 path: row.get(7),
                 cover_url: row.get(8),
                 date_added: row.get(9),
-                last_uploaded_at: row.get(10),
             })
             .map_err(LibraryRepositoryError::DbError)
         })
@@ -280,8 +276,7 @@ impl LibraryRepository for LibraryRepositoryImpl {
         sqlx::query(
             r#"
         SELECT DISTINCT
-            manga.*,
-            MAX(chapter.uploaded) as last_uploaded
+            manga.*
         FROM manga
             JOIN user_library
                 ON manga.id = user_library.manga_id
@@ -304,7 +299,6 @@ impl LibraryRepository for LibraryRepositoryImpl {
                 path: row.get(7),
                 cover_url: row.get(8),
                 date_added: row.get(9),
-                last_uploaded_at: row.get(10),
             })
             .map_err(LibraryRepositoryError::DbError)
         })
@@ -407,7 +401,6 @@ impl LibraryRepository for LibraryRepositoryImpl {
             path: row.get(7),
             cover_url: row.get(8),
             date_added: row.get(9),
-            last_uploaded_at: None,
         })
         .collect();
 

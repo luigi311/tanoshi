@@ -414,41 +414,28 @@ where
             }
         };
 
-        match self
+        let changes = match self
             .chapter_repo
             .sync_chapters(manga.source_id, manga.id, &chapters)
             .await
         {
-            Ok(0) => {}
-            Ok(removed) => info!(
-                "{removed} chapters of {} are no longer listed by source {}",
-                manga.title, manga.source_id
-            ),
+            Ok(changes) => changes,
             Err(error) => return handle_chapter_repository_error(&manga, "sync_chapters", error),
+        };
+        if changes.removed > 0 {
+            info!(
+                "{} chapters of {} are no longer listed by source {}",
+                changes.removed, manga.title, manga.source_id
+            );
         }
 
-        let last_uploaded_chapter = manga.last_uploaded_at.unwrap_or_default();
-
-        let chapters = match self
-            .chapter_repo
-            .get_chapters_by_manga_id(manga.id)
-            .await
-        {
-            Ok(chapters) => chapters,
-            Err(error) => {
-                return handle_chapter_repository_error(
-                    &manga,
-                    "get_chapters_by_manga_id",
-                    error,
-                );
-            }
-        };
-        let chapters: Vec<Chapter> = chapters
-            .into_par_iter()
-            .filter(|chapter| {
-                chapter.removed_at.is_none() && chapter.uploaded > last_uploaded_chapter
-            })
-            .collect();
+        let mut chapters = changes.added;
+        if changes.is_first_list {
+            // The back catalogue isn't news, but the first release of a manga
+            // that was saved before it is. Some sources only give the day.
+            let saved = manga.date_added.date();
+            chapters.retain(|chapter| chapter.uploaded.date() >= saved);
+        }
 
         if chapters.is_empty() {
             debug!("{} has no new chapters", manga.title);

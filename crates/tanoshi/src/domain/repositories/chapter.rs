@@ -2,7 +2,7 @@ use async_trait::async_trait;
 
 use thiserror::Error;
 
-use crate::domain::entities::chapter::Chapter;
+use crate::domain::entities::chapter::{Chapter, ChapterChanges};
 
 #[derive(Debug, Error)]
 pub enum ChapterRepositoryError {
@@ -16,15 +16,15 @@ pub enum ChapterRepositoryError {
 pub trait ChapterRepository: Send + Sync {
     /// Saves a source's chapter list and marks the manga's other chapters as
     /// removed, keeping their history and downloads. A chapter that is listed
-    /// again is restored. Returns how many chapters were newly marked. An empty
-    /// list is more likely a source problem than a real change, so it does nothing.
+    /// again is restored. An empty list is more likely a source problem than a
+    /// real change, so it does nothing.
     /// A list containing another source's chapters is refused.
     async fn sync_chapters(
         &self,
         source_id: i64,
         manga_id: i64,
         chapters: &[Chapter],
-    ) -> Result<usize, ChapterRepositoryError>;
+    ) -> Result<ChapterChanges, ChapterRepositoryError>;
 
     async fn get_chapter_by_id(&self, id: i64) -> Result<Chapter, ChapterRepositoryError>;
 
@@ -33,12 +33,6 @@ pub trait ChapterRepository: Send + Sync {
         source_id: i64,
         path: &str,
     ) -> Result<Chapter, ChapterRepositoryError>;
-
-    /// Every chapter, including removed ones.
-    async fn get_chapters_by_manga_id(
-        &self,
-        manga_id: i64,
-    ) -> Result<Vec<Chapter>, ChapterRepositoryError>;
 
     /// Chapters to show a user: those the source lists, and removed ones that
     /// are downloaded or that the user has read.
