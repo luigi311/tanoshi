@@ -1054,7 +1054,7 @@ pub async fn subscribe_download_queue(
                         chapter_id: entry.chapter_id,
                         chapter_title: entry.chapter_title,
                         downloaded: entry.downloaded,
-                        failed: entry.failed,
+                        error: entry.error,
                         total: entry.total,
                         priority: entry.priority,
                         date_added: entry.date_added,

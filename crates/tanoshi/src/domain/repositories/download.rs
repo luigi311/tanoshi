@@ -46,7 +46,8 @@ pub trait DownloadRepository: Send + Sync {
     ) -> Result<(), DownloadRepositoryError>;
 
     /// Requests the download of these chapters, unless they are in the queue
-    /// already. Returns the ones that a source can provide.
+    /// and didn't fail. Returns the accepted ones: those that a source can
+    /// provide, and queued ones.
     async fn request_chapters(
         &self,
         chapter_ids: &[i64],
@@ -59,20 +60,34 @@ pub trait DownloadRepository: Send + Sync {
         chapter_ids: &[i64],
     ) -> Result<(), DownloadRepositoryError>;
 
-    /// Leaves out requests that failed too often.
+    /// Leaves out requests that failed `max_attempts` times.
     async fn get_next_download_request(
         &self,
+        max_attempts: u32,
     ) -> Result<Option<DownloadRequest>, DownloadRepositoryError>;
 
-    /// Counts a failed attempt.
+    /// Counts a failed attempt to list the pages.
     async fn retry_download_request(
         &self,
-        chapter_id: i64,
+        request: &DownloadRequest,
         retry_at: i64,
+        error: &str,
     ) -> Result<(), DownloadRepositoryError>;
 
-    /// Replaces the request for a chapter by its pages. Does nothing if the
-    /// request was removed meanwhile.
+    /// Counts a failure of this page and requests its chapter again. The queue
+    /// goes on with other chapters until then.
+    async fn retry_download(
+        &self,
+        page_id: i64,
+        retry_at: i64,
+        error: &str,
+    ) -> Result<(), DownloadRepositoryError>;
+
+    /// Ends the request for a chapter whose pages in the queue are still right.
+    async fn resume_download(&self, chapter_id: i64) -> Result<(), DownloadRepositoryError>;
+
+    /// Replaces the request for a chapter, and any earlier pages, by its pages.
+    /// Does nothing if the request was removed meanwhile.
     async fn insert_download_queue(
         &self,
         chapter_id: i64,
@@ -88,9 +103,6 @@ pub trait DownloadRepository: Send + Sync {
         chapter_id: i64,
     ) -> Result<bool, DownloadRepositoryError>;
 
-    /// True when the chapter is no longer eligible for automatic retries.
-    async fn record_validation_failure(&self, id: i64) -> Result<bool, DownloadRepositoryError>;
-
     async fn mark_single_download_queue_as_completed(
         &self,
         id: i64,
@@ -104,6 +116,12 @@ pub trait DownloadRepository: Send + Sync {
     async fn get_download_queue_last_priority(
         &self,
     ) -> Result<Option<i64>, DownloadRepositoryError>;
+
+    /// The addresses of a chapter's pages.
+    async fn get_queued_pages(
+        &self,
+        chapter_id: i64,
+    ) -> Result<Vec<String>, DownloadRepositoryError>;
 
     async fn get_queued_chapter(
         &self,

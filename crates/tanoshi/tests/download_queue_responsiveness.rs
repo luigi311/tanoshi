@@ -46,6 +46,7 @@ use serde_json::{Value, json};
 use tanoshi::{
     application::worker::downloads,
     domain::{
+        entities::download::DownloadRequest,
         repositories::download::DownloadRepository,
         services::{
             download::DownloadService, image::ImageService, library::LibraryService,
@@ -680,15 +681,21 @@ async fn queue_subscription_includes_requested_chapters() {
         let rows = batches
             .iter()
             .flat_map(|batch| batch["updates"].as_array().unwrap());
-        rows.map(|row| json!([row["chapterId"], row["total"], row["failed"]]))
+        rows.map(|row| json!([row["chapterId"], row["total"], row["error"]]))
             .collect()
     };
     let batches = queue_updates_through(&mut stream, 1).await;
-    assert_eq!(states(&batches), [json!([3, 0, false])]);
+    assert_eq!(states(&batches), [json!([3, 0, null])]);
 
-    fixture.repo.retry_download_request(3, 0).await.unwrap();
+    let request = DownloadRequest {
+        chapter_id: 3,
+        attempts: 0,
+        retry_at: 0,
+    };
+    let failed = fixture.repo.retry_download_request(&request, 0, "offline");
+    failed.await.unwrap();
     let batches = queue_updates_through(&mut stream, 2).await;
-    assert_eq!(states(&batches), [json!([3, 0, true])]);
+    assert_eq!(states(&batches), [json!([3, 0, "offline"])]);
 
     execute_data(
         &fixture.schema,

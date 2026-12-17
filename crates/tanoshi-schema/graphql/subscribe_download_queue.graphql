@@ -12,7 +12,7 @@ subscription SubscribeDownloadQueue {
       chapterId
       chapterTitle
       downloaded
-      failed
+      error
       total
       priority
       dateAdded

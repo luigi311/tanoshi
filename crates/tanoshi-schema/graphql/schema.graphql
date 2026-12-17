@@ -78,7 +78,12 @@ type DownloadQueueEntry {
 	chapterId: Int!
 	chapterTitle: String!
 	downloaded: Int!
-	failed: Boolean!
+	"""
+	Why the last attempt failed. It is tried again later, or at once if its
+	download is requested. Only for admins, as it can contain addresses
+	that a source keeps private.
+	"""
+	error: String
 	total: Int!
 	priority: Int!
 	dateAdded: Int!

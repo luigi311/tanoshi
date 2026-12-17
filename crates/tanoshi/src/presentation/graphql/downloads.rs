@@ -26,7 +26,11 @@ pub struct DownloadQueueEntry {
     pub chapter_id: i64,
     pub chapter_title: String,
     pub downloaded: i64,
-    pub failed: bool,
+    /// Why the last attempt failed. It is tried again later, or at once if its
+    /// download is requested. Only for admins, as it can contain addresses
+    /// that a source keeps private.
+    #[graphql(guard = "AdminGuard")]
+    pub error: Option<String>,
     pub total: i64,
     pub priority: i64,
     pub date_added: i64,
@@ -52,7 +56,7 @@ impl DownloadQueueEntry {
             chapter_id: queue.chapter_id,
             chapter_title: queue.chapter_title,
             downloaded: queue.downloaded,
-            failed: queue.failed,
+            error: queue.error,
             total: queue.total,
             priority: queue.priority,
             date_added: queue.date_added.and_utc().timestamp(),
