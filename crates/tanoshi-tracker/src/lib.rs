@@ -53,6 +53,8 @@ fn oauth_http_client() -> Result<oauth2::reqwest::Client, Error> {
 pub enum Error {
     #[error("unauthorized")]
     Unauthorized,
+    #[error("the tracker doesn't have this manga")]
+    NotFound,
     #[error(transparent)]
     Other(#[from] anyhow::Error),
 }

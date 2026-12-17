@@ -326,6 +326,15 @@ impl Fixture {
         .map(|data| data["mangaTrackerStatus"].clone())
     }
 
+    async fn search(&self, tracker: &str) -> Result<Value, String> {
+        let query = format!(
+            r#"{{ searchTrackerManga(tracker: "{tracker}", title: "manga") {{ title }} }}"#
+        );
+        self.call(query)
+            .await
+            .map(|data| data["searchTrackerManga"].clone())
+    }
+
     fn refuse(&self, tracker: &str, status: StatusCode, body: Value) {
         let refusal = (status, body);
         self.tracker(tracker, |tracker| tracker.refusals.push_back(refusal));
@@ -414,6 +423,21 @@ async fn an_old_token_is_refreshed_once() {
 }
 
 #[tokio::test]
+async fn a_search_without_matches_is_empty() {
+    let fixture = Fixture::new().await;
+    let no_match = json!({
+        "errors": [{ "message": "Not Found.", "status": 404 }],
+        "data": { "Media": null },
+    });
+    fixture.refuse("anilist", StatusCode::NOT_FOUND, no_match);
+
+    assert_eq!(fixture.search("anilist").await.unwrap(), json!([]));
+    assert_eq!(fixture.requests("anilist"), ["read"]);
+    let found = fixture.search("anilist").await.unwrap();
+    assert_eq!(found[0]["title"], "Manga");
+}
+
+#[tokio::test]
 async fn requests_at_the_same_time_share_a_refresh() {
     for tracker in TRACKERS {
         let fixture = Fixture::new().await;
@@ -446,6 +470,9 @@ async fn a_refused_refresh_is_not_repeated() {
         let status = &fixture.status().await.unwrap()[0];
         assert!(status["error"].as_str().unwrap().contains("Sign in"));
         assert_eq!(fixture.requests(tracker), ["read", "refresh"]);
+
+        let error = fixture.set_progress(tracker, 9).await.unwrap_err();
+        assert!(error.contains("sign in to this tracker again"), "{error}");
     }
 }
 
