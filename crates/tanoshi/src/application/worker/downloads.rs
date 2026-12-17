@@ -10,6 +10,7 @@ use crate::{
         },
     },
     infrastructure::{
+        archive::MAX_PAGE_SIZE,
         domain::repositories::user::UserRepositoryImpl,
         local::{self, LocalMangaInfo},
         notification::Notification,
@@ -74,7 +75,6 @@ fn page_prefix(rank: i64) -> String {
     format!("{rank:04}_")
 }
 
-const MAX_PAGE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DECODED_BYTES: usize = 256 * 1024 * 1024;
 
 /// Decode one frame at a time and bound the total work even for tiny frames.
@@ -94,7 +94,7 @@ fn validate_frames(frames: image::Frames<'_>, mut budget: image::Limits) -> Resu
 fn image_extension(data: &[u8]) -> Result<&'static str> {
     use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 
-    anyhow::ensure!(data.len() <= MAX_PAGE_BYTES, "page exceeds 64 MiB");
+    anyhow::ensure!(data.len() as u64 <= MAX_PAGE_SIZE, "page exceeds 64 MiB");
     if data.trim_ascii_start().starts_with(b"<") {
         let xml = std::str::from_utf8(data)?;
         // Accept SVG DOCTYPE declarations without loading external resources
@@ -449,8 +449,7 @@ where
                             let page = archive.by_index(index)?;
                             let name = page.name()?.into_owned();
                             let mut data = Vec::new();
-                            if let Err(error) =
-                                page.take(MAX_PAGE_BYTES as u64 + 1).read_to_end(&mut data)
+                            if let Err(error) = page.take(MAX_PAGE_SIZE + 1).read_to_end(&mut data)
                             {
                                 if matches!(
                                     error.kind(),
