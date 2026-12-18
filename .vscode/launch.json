@@ -186,17 +186,6 @@
                     "--package=tanoshi-app"
                 ]
             }
-        },
-        {
-            "name": "Debug unit tests in library 'tanoshi_util'",
-            "type": "lldb",
-            "request": "launch",
-            "cargo": {
-                "args": [
-                    "test",
-                    "--package=tanoshi-util"
-                ]
-            }
         }
     ]
 }
