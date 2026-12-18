@@ -9,8 +9,11 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use serde::Serialize;
-use tanoshi_lib::prelude::SourceInfo;
-use tanoshi_vm::{PLUGIN_EXTENSION, extension::plugin_file_name, prelude::ExtensionManager};
+use tanoshi_vm::{
+    PLUGIN_EXTENSION,
+    extension::plugin_file_name,
+    prelude::{ExtensionManager, SourceMetadata},
+};
 
 const TARGET: &str = env!("TARGET");
 
@@ -32,7 +35,7 @@ enum Command {
 #[derive(Debug, Serialize)]
 struct SourceIndex {
     #[serde(flatten)]
-    source: SourceInfo,
+    source: SourceMetadata,
     rustc_version: String,
     lib_version: String,
 }

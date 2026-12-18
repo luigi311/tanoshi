@@ -4,7 +4,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use tanoshi_lib::prelude::{Extension, Lang};
+use tanoshi_lib::prelude::{Extension, Lang, SourceInfo};
 use tokio::io::{DuplexStream, duplex};
 
 use super::*;
@@ -867,7 +867,7 @@ async fn test_client() -> (Arc<WorkerClient>, mpsc::Receiver<WorkerCall>) {
         requests,
         shutdown,
         task: None,
-        source_info: WorkerSourceInfo {
+        source_info: SourceMetadata {
             id: 1,
             name: "test".into(),
             url: String::new(),

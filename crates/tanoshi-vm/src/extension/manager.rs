@@ -18,7 +18,7 @@ use tokio::{io::AsyncWriteExt, sync::Mutex as AsyncMutex};
 
 use crate::{
     PLUGIN_EXTENSION,
-    prelude::{Source, SourceEntry},
+    prelude::{Source, SourceEntry, SourceMetadata},
 };
 
 use super::queue::{RequestPermit, RequestPriority};
@@ -929,7 +929,7 @@ impl ExtensionManager {
         Ok(self.read()?.get(&source_id).is_some())
     }
 
-    pub async fn list(&self) -> Result<Vec<SourceInfo>> {
+    pub async fn list(&self) -> Result<Vec<SourceMetadata>> {
         let entries = self.read()?.values().cloned().collect::<Vec<_>>();
         Ok(entries
             .into_iter()
@@ -1050,7 +1050,7 @@ impl ExtensionManager {
             entry.source_id
         );
         if let Some(installed) = installed {
-            let (new, old) = (entry.source_info.version, installed.source_info.version);
+            let (new, old) = (&entry.source_info.version, &installed.source_info.version);
             ensure!(
                 Version::from_str(new)? > Version::from_str(old)?,
                 "the downloaded version {new} is not newer than the installed version {old}"
@@ -1397,13 +1397,13 @@ impl ExtensionManager {
         Ok((rustc_version, lib_version))
     }
 
-    pub fn get_source_info(&self, source_id: i64) -> Result<SourceInfo> {
+    pub fn get_source_info(&self, source_id: i64) -> Result<SourceMetadata> {
         let entry = self.read()?.get(&source_id).cloned();
         if let Some(entry) = entry {
             Ok(entry.source_info.clone())
         } else {
             println!("Returning dummy source info");
-            Ok(dummy_source_info(source_id))
+            Ok(SourceMetadata::from(&dummy_source_info(source_id)))
         }
     }
 

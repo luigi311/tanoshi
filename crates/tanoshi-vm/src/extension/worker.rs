@@ -12,7 +12,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::sync::atomic::{AtomicBool, Ordering};
-use tanoshi_lib::prelude::{ChapterInfo, Input, MangaInfo, PluginDeclaration, SourceInfo};
+use tanoshi_lib::prelude::{ChapterInfo, Input, MangaInfo, PluginDeclaration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader as AsyncBufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
@@ -22,7 +22,7 @@ use tokio::{
 };
 
 use super::{
-    Source, SourceEntry,
+    Source, SourceEntry, SourceMetadata,
     source::{SourceAdmission, SourceHealth, panic_payload_message},
 };
 
@@ -81,7 +81,7 @@ struct WorkerRequestEnvelope {
 pub(crate) enum WorkerResponse {
     Ready {
         protocol_version: u32,
-        source_info: WorkerSourceInfo,
+        source_info: SourceMetadata,
         rustc_version: String,
         lib_version: String,
     },
@@ -115,45 +115,6 @@ pub(crate) enum WorkerValue {
         #[serde(with = "base64_bytes")]
         bytes: Vec<u8>,
     },
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct WorkerSourceInfo {
-    pub id: i64,
-    pub name: String,
-    pub url: String,
-    pub version: String,
-    pub icon: String,
-    pub languages: tanoshi_lib::prelude::Lang,
-    pub nsfw: bool,
-}
-
-impl From<&SourceInfo> for WorkerSourceInfo {
-    fn from(source_info: &SourceInfo) -> Self {
-        Self {
-            id: source_info.id,
-            name: source_info.name.clone(),
-            url: source_info.url.clone(),
-            version: source_info.version.to_string(),
-            icon: source_info.icon.to_string(),
-            languages: source_info.languages.clone(),
-            nsfw: source_info.nsfw,
-        }
-    }
-}
-
-impl WorkerSourceInfo {
-    pub(crate) fn into_source_info(self) -> SourceInfo {
-        SourceInfo {
-            id: self.id,
-            name: self.name,
-            url: self.url,
-            version: Box::leak(self.version.into_boxed_str()),
-            icon: Box::leak(self.icon.into_boxed_str()),
-            languages: self.languages,
-            nsfw: self.nsfw,
-        }
-    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -371,7 +332,7 @@ struct WorkerProcess {
     requests: mpsc::Sender<WorkerCall>,
     shutdown: watch::Sender<bool>,
     task: Option<JoinHandle<()>>,
-    source_info: WorkerSourceInfo,
+    source_info: SourceMetadata,
     rustc_version: String,
     lib_version: String,
 }
@@ -446,7 +407,7 @@ impl WorkerClient {
         })
     }
 
-    pub(crate) async fn start(&self) -> Result<(WorkerSourceInfo, String, String)> {
+    pub(crate) async fn start(&self) -> Result<(SourceMetadata, String, String)> {
         let mut process = self.process.lock().await;
         if self.stopped.load(Ordering::Acquire) {
             bail!("extension worker is shut down");
@@ -1299,7 +1260,7 @@ where
         &mut output,
         &WorkerResponse::Ready {
             protocol_version: PROTOCOL_VERSION,
-            source_info: WorkerSourceInfo::from(&entry.source_info),
+            source_info: entry.source_info.clone(),
             rustc_version: entry.rustc_version.clone(),
             lib_version: entry.lib_version.clone(),
         },

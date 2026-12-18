@@ -505,7 +505,7 @@ where
             if available_sources_map
                 .get(&source.id)
                 .and_then(|index| Version::from_str(&index.version).ok())
-                .is_some_and(|v| v > Version::from_str(source.version).unwrap_or_default())
+                .is_some_and(|v| v > Version::from_str(&source.version).unwrap_or_default())
             {
                 let message = format!("{} extension update available", source.name);
                 if let Err(e) = self.notifier.send_to_admins(&message).await {
