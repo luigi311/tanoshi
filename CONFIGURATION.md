@@ -147,7 +147,7 @@ each folder already is.
 
 | Setting | Default | Description |
 | ------- | ------- | ----------- |
-| `update_interval` | `3600` | Seconds between automatic chapter update checks. Release builds use a minimum of `3600` seconds (one hour). `0` also uses `3600`; it does not disable updates. Debug builds allow shorter positive intervals. |
+| `update_interval` | `3600` | Seconds between automatic chapter update checks. `0` turns them off; chapters are then only checked when someone refreshes. Release builds check at most once an hour, so they treat shorter intervals as `3600`; debug builds don't. |
 | `max_concurrent_update_sources` | `2` | Maximum number of sources checked for chapter updates at the same time. `0` is treated as `1`. This is separate from the number of requests allowed within each source. |
 | `auto_download_chapters` | `false` | Automatically queue newly discovered chapters for manga in at least one user's library, skipping chapters already downloaded. Manual downloads are available regardless of this setting. |
 
@@ -201,10 +201,11 @@ Each user saves their Gotify application token in their Tanoshi profile.
 
 ## Manga tracking
 
-Both tracker integrations require the top-level `base_url`; Tanoshi cannot start
-with a tracker configured and `base_url` missing. Use the public address through
-which users access Tanoshi and register the matching callback URL with each
-tracker application. Each user then signs in to the tracker from their profile.
+Both tracker integrations require the top-level `base_url`; Tanoshi doesn't start
+with a tracker configured and `base_url` missing or not a full `http` or `https`
+URL. Use the public address through which users access Tanoshi and register the
+matching callback URL with each tracker application. Each user then signs in to
+the tracker from their profile.
 
 ### MyAnimeList (`myanimelist`)
 

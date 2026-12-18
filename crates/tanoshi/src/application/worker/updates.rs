@@ -50,6 +50,8 @@ const ANNOUNCE_INTERVAL: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(60)
 };
+/// How often release builds may check the library at most.
+const MIN_UPDATE_PERIOD: Duration = Duration::from_secs(3600);
 const UPDATE_HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const UPDATE_HTTP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -70,6 +72,17 @@ struct SourceUpdateSummary {
 struct SourceUpdateResult {
     summary: SourceUpdateSummary,
     first_error: Option<anyhow::Error>,
+}
+
+/// How often to check the library, if at all: `update_interval` is 0 to turn
+/// it off.
+fn update_period(seconds: u64, release: bool) -> Option<Duration> {
+    let period = Duration::from_secs(seconds);
+    match seconds {
+        0 => None,
+        _ if release => Some(period.max(MIN_UPDATE_PERIOD)),
+        _ => Some(period),
+    }
 }
 
 fn is_operational_source_failure(error: &anyhow::Error) -> bool {
@@ -154,7 +167,7 @@ where
     M: MangaRepository + 'static,
     L: LibraryRepository + 'static,
 {
-    period: u64,
+    period: Option<Duration>,
     max_concurrent_sources: usize,
     client: reqwest::Client,
     library_repo: L,
@@ -192,13 +205,11 @@ where
         auto_download: Option<DownloadService<DownloadRepositoryImpl>>,
         cache_path: P,
     ) -> (Self, ChapterUpdateCommandSender) {
-        #[cfg(not(debug_assertions))]
-        let period = if period > 0 && period < 3600 {
-            3600
-        } else {
-            period
-        };
-        info!("periodic updates every {period} seconds");
+        let period = update_period(period, cfg!(not(debug_assertions)));
+        match period {
+            Some(period) => info!("checking the library every {} seconds", period.as_secs()),
+            None => info!("not checking the library by itself, as update_interval is 0"),
+        }
         let max_concurrent_sources = max_concurrent_sources.max(1);
         info!("updating up to {max_concurrent_sources} sources concurrently");
         let client = reqwest::Client::builder()
@@ -563,8 +574,7 @@ where
     }
 
     async fn scan(&self) {
-        let period = if self.period == 0 { 3600 } else { self.period };
-        let mut chapter_update_interval = time::interval(time::Duration::from_secs(period));
+        let mut chapter_update_interval = time::interval(self.period.unwrap_or(MIN_UPDATE_PERIOD));
         let mut clear_cache_interval = time::interval(time::Duration::from_secs(3 * 86400));
 
         loop {
@@ -594,7 +604,7 @@ where
                     }
                 }
                 start = chapter_update_interval.tick() => {
-                    if self.period == 0 {
+                    if self.period.is_none() {
                         continue;
                     }
 

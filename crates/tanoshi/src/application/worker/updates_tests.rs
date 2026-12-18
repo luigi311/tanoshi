@@ -582,3 +582,14 @@ async fn a_test_message_reports_why_it_failed() {
     }
     fixture.pool.close().await;
 }
+
+#[test]
+fn zero_turns_checks_off_and_release_builds_check_at_most_hourly() {
+    let seconds = |seconds| Some(Duration::from_secs(seconds));
+    for release in [false, true] {
+        assert_eq!(update_period(0, release), None);
+        assert_eq!(update_period(7200, release), seconds(7200));
+    }
+    assert_eq!(update_period(60, false), seconds(60));
+    assert_eq!(update_period(60, true), seconds(3600));
+}

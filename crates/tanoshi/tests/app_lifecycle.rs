@@ -5,10 +5,10 @@ use std::{net::TcpListener, time::Duration};
 use futures::FutureExt;
 use tanoshi::{
     application::bootstrap::{App, bootstrap},
-    infrastructure::config::{Config, LocalFolders},
+    infrastructure::config::{Config, LocalFolders, MyAnimeListConfig},
 };
 
-async fn app(dir: &std::path::Path) -> App {
+fn config(dir: &std::path::Path) -> Config {
     let path = |name: &str| dir.join(name).display().to_string();
     for name in ["plugins", "manga"] {
         std::fs::create_dir(dir.join(name)).unwrap();
@@ -23,7 +23,11 @@ async fn app(dir: &std::path::Path) -> App {
     config.update_interval = 0;
     // Nothing answers there.
     config.extension_repository = "http://127.0.0.1:1".into();
-    bootstrap(config).await.unwrap()
+    config
+}
+
+async fn app(dir: &std::path::Path) -> App {
+    bootstrap(config(dir)).await.unwrap()
 }
 
 fn listener() -> TcpListener {
@@ -83,4 +87,26 @@ async fn an_idle_connection_does_not_keep_the_app_running() {
     result.unwrap().unwrap().unwrap();
     assert!(pool.read().is_closed());
     client.get(&health).send().await.unwrap_err();
+}
+
+#[tokio::test]
+async fn a_tracker_that_cant_be_set_up_stops_the_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(dir.path());
+    config.base_url = Some("localhost:8080".into());
+    config.myanimelist = Some(MyAnimeListConfig {
+        client_id: "id".into(),
+        client_secret: "do-not-show".into(),
+    });
+
+    let Err(error) = bootstrap(config).await else {
+        panic!("it started");
+    };
+    let error = format!("{error:#}");
+    assert!(
+        error.starts_with("Invalid config: MyAnimeList tracker needs base_url to be a full http"),
+        "{error}"
+    );
+    assert!(!error.contains("localhost"), "{error}");
+    assert!(!error.contains("do-not-show"), "{error}");
 }

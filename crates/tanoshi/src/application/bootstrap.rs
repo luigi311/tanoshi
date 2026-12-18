@@ -3,7 +3,7 @@
 //! Wires repositories, services and background workers from a [`Config`] and
 //! returns an [`App`] that is ready to [`run`](App::run) on a listener.
 
-use anyhow::{Context, Error, Result, anyhow};
+use anyhow::{Context, Error, Result, anyhow, ensure};
 use axum_server::Handle;
 use futures::future::BoxFuture;
 use futures::FutureExt;
@@ -124,6 +124,19 @@ fn stopped(task: &str, result: Result<Result<()>, JoinError>) -> Error {
     reason.context(format!("the {task} stopped unexpectedly"))
 }
 
+/// The address a tracker sends users back to after they sign in. The value
+/// isn't shown in errors, as it can hold a password.
+fn tracker_base_url<'a>(base_url: Option<&'a str>, tracker: &str) -> Result<&'a str> {
+    let base_url = base_url
+        .with_context(|| format!("Invalid config: {tracker} tracker needs base_url to login"))?;
+    let url = reqwest::Url::parse(base_url);
+    ensure!(
+        url.is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host()),
+        "Invalid config: {tracker} tracker needs base_url to be a full http or https address, such as https://tanoshi.example.com"
+    );
+    Ok(base_url)
+}
+
 /// Wire up the application from `config`.
 ///
 /// The returned future is boxed inside this crate, and this function is kept
@@ -207,35 +220,29 @@ async fn bootstrap_inner(config: Config) -> Result<App> {
     // validate tracker configuration before spawning workers so a config
     // error cannot leave detached workers running against the pool
     let mal_client = if let Some(mal_cfg) = config.myanimelist.as_ref() {
-        if let Some(base_url) = config.base_url.as_ref() {
-            MyAnimeList::new(
-                base_url,
-                mal_cfg.client_id.clone(),
-                mal_cfg.client_secret.clone(),
-            )
-            .ok()
-        } else {
-            return Err(anyhow::anyhow!(
-                "Invalid config: MyAnimeList tracker needs base_url to login"
-            ));
-        }
+        let base_url = tracker_base_url(config.base_url.as_deref(), "MyAnimeList")?;
+        let client = MyAnimeList::new(
+            base_url,
+            mal_cfg.client_id.clone(),
+            mal_cfg.client_secret.clone(),
+        )
+        .context("Invalid config: MyAnimeList tracker can't use base_url")?;
+        info!("MyAnimeList tracker enabled");
+        Some(client)
     } else {
         None
     };
 
     let al_client = if let Some(al_cfg) = config.anilist.as_ref() {
-        if let Some(base_url) = config.base_url.as_ref() {
-            AniList::new(
-                base_url,
-                al_cfg.client_id.clone(),
-                al_cfg.client_secret.clone(),
-            )
-            .ok()
-        } else {
-            return Err(anyhow::anyhow!(
-                "Invalid config: AniList tracker needs base_url to login"
-            ));
-        }
+        let base_url = tracker_base_url(config.base_url.as_deref(), "AniList")?;
+        let client = AniList::new(
+            base_url,
+            al_cfg.client_id.clone(),
+            al_cfg.client_secret.clone(),
+        )
+        .context("Invalid config: AniList tracker can't use base_url")?;
+        info!("AniList tracker enabled");
+        Some(client)
     } else {
         None
     };
