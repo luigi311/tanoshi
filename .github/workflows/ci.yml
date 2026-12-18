@@ -378,6 +378,15 @@ jobs:
           RUSTFLAGS: "-Clink-arg=-Wl,--allow-multiple-definition"
         run: cargo build -p tanoshi --release
 
+      # The debug tests don't catch what only fails to compile when optimized.
+      # Running it is opt-in: see the file for the command.
+      - name: Compile the release queue test
+        if: ${{ matrix.arch == 'amd64' }}
+        shell: bash
+        env:
+          RUSTFLAGS: "-Clink-arg=-Wl,--allow-multiple-definition"
+        run: cargo test -p tanoshi --release --test download_queue_responsiveness --locked --no-run
+
       - name: Upload dist
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
