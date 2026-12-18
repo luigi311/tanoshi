@@ -216,6 +216,27 @@ different binary, or `TANOSHI_WEB_DIST` to test another build.
 node --test crates/tanoshi-web/scripts/queue-repro.test.cjs
 ```
 
+### Cleaning up after the queue repro script
+
+Administrators can run `queue-repro.js` on a real server to test a slow queue.
+`seed()` adds only dummy rows to the download queue, under the manga title
+`Queue repro - <run ID>`: up to 5,000 chapters of up to 100 pages each, with no
+manga, chapter or library records. Their addresses don't exist, so remove them
+before resuming downloads:
+
+```js
+await tanoshiQueueRepro.cleanup()
+```
+
+The browser that seeded them remembers the run ID. In another browser, or
+after its storage was cleared, paste `queue-repro.js` into the console again,
+copy the ID from the title in Settings > Download Queue, then run:
+
+```js
+localStorage.setItem("tanoshi-queue-repro-run", JSON.stringify({ runId: "<run ID>" }))
+await tanoshiQueueRepro.cleanup()
+```
+
 ## GraphQL schema
 
 The web app's GraphQL types are generated from
