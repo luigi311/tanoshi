@@ -93,10 +93,34 @@ jobs:
         run: |
           cargo nextest run
 
+  # Runs the browser tests against the bundle that the packages are built with.
+  test-web:
+    runs-on: ubuntu-26.04
+    needs:
+      - build-web
+    container:
+      image: mcr.microsoft.com/playwright:v1.57.0-noble@sha256:3bed4b1a12f2338642f3d8cba28e291deef3c66bd4a964bbeb3e57bbff511dbd
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download dist
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: tanoshi-web
+          path: crates/tanoshi-web/dist
+
+      - name: Run the browser tests
+        # Chromium needs --no-sandbox to run as root in a container.
+        run: |
+          set -- /ms-playwright/chromium-*/chrome-linux*/chrome
+          printf '#!/bin/sh\nexec %s --no-sandbox "$@"\n' "$1" > "$RUNNER_TEMP/chromium"
+          chmod +x "$RUNNER_TEMP/chromium"
+          CHROMIUM="$RUNNER_TEMP/chromium" node --test crates/tanoshi-web/scripts/*.test.cjs
+
   build-cli:
     runs-on: ubuntu-26.04
-    permissions:
-      contents: write
     container:
       image: ghcr.io/luigi311/tanoshi-builder:sha-4065825
       # The image defaults to the non-root 'ubuntu' user for devcontainer use;
@@ -115,20 +139,14 @@ jobs:
           RUSTFLAGS: "-Clink-arg=-Wl,--allow-multiple-definition"
         run: cargo build -p tanoshi-cli --release
 
+      - name: Smoke test
+        run: target/release/tanoshi-cli --help
+
       - name: Upload artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: tanoshi-cli
           path: ${{ github.workspace }}/target/release/tanoshi-cli
-
-      - name: Upload binaries to GitHub Releases
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: svenstaro/upload-release-action@29e53e917877a24fad85510ded594ab3c9ca12de # latest
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: target/release/tanoshi-cli
-          asset_name: tanoshi-cli
-          tag: ${{ github.ref }}
 
   build-web:
     runs-on: ubuntu-26.04
@@ -162,8 +180,6 @@ jobs:
 
   build-tauri:
     runs-on: ${{ matrix.os }}
-    permissions:
-      contents: write
     needs:
       - build-web
     strategy:
@@ -274,20 +290,8 @@ jobs:
           name: tanoshi-app-${{ matrix.type }}-${{ matrix.arch }}
           path: ${{ github.workspace }}/builds/
 
-      - name: Upload binaries to GitHub Releases
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: svenstaro/upload-release-action@29e53e917877a24fad85510ded594ab3c9ca12de # latest
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: ${{ github.workspace }}/builds/*
-          tag: ${{ github.ref }}
-          file_glob: true
-          overwrite: true
-
   build-flatpak:
     runs-on: ${{ matrix.os }}
-    permissions:
-      contents: write
     needs: build-tauri
     container:
       image: ghcr.io/flathub-infra/flatpak-github-actions:gnome-47
@@ -327,16 +331,6 @@ jobs:
         with:
           name: tanoshi.${{ matrix.arch }}.flatpak
           path: tanoshi.${{ matrix.arch }}.flatpak
-
-      - name: Upload binaries to GitHub Releases
-        if: startsWith(github.ref, 'refs/tags/')
-        uses: svenstaro/upload-release-action@29e53e917877a24fad85510ded594ab3c9ca12de # latest
-        with:
-          repo_token: ${{ secrets.GITHUB_TOKEN }}
-          file: tanoshi.${{ matrix.arch }}.flatpak
-          tag: ${{ github.ref }}
-          file_glob: true
-          overwrite: true
 
   build-tanoshi:
     runs-on: ${{ matrix.os }}
@@ -378,6 +372,9 @@ jobs:
           RUSTFLAGS: "-Clink-arg=-Wl,--allow-multiple-definition"
         run: cargo build -p tanoshi --release
 
+      - name: Smoke test
+        run: target/release/tanoshi --help
+
       # The debug tests don't catch what only fails to compile when optimized.
       # Running it is opt-in: see the file for the command.
       - name: Compile the release queue test
@@ -397,8 +394,11 @@ jobs:
     runs-on: ubuntu-26.04
     permissions:
       packages: write
+    # Pushes an image for every branch, so it waits for the tests too.
     needs:
       - build-tanoshi
+      - test
+      - test-web
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -485,3 +485,33 @@ jobs:
         env:
           DIGEST: ${{ steps.build_push.outputs.digest }}
         run: echo "$DIGEST"
+
+  # Publishes a tag's packages once everything is built and tested.
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: write
+    needs:
+      - test
+      - test-web
+      - build-cli
+      - build-tauri
+      - build-flatpak
+      - build-tanoshi
+    steps:
+      - name: Download packages
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: "{tanoshi-cli,tanoshi-app-*,tanoshi.*.flatpak}"
+          path: release
+          merge-multiple: true
+
+      - name: Upload binaries to GitHub Releases
+        uses: svenstaro/upload-release-action@29e53e917877a24fad85510ded594ab3c9ca12de # latest
+        with:
+          repo_token: ${{ secrets.GITHUB_TOKEN }}
+          file: release/*
+          tag: ${{ github.ref }}
+          file_glob: true
+          overwrite: true
