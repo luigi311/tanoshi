@@ -135,9 +135,13 @@ local_path:
 
 Local sources support image folders and `.cbz`, `.cbr`, and `.cb7` comic archives.
 A page in an archive can have up to 64 MiB; image folders have no limit.
-Use `local_path: []` to register no local sources. Keep existing list entries in
-the same order after adding local manga to your library: local source IDs are
-assigned from their positions in this list.
+Use `local_path: []` to register no local sources. Each folder keeps its source,
+with its manga and reading progress, when you change its `name`, reorder the
+list or leave the folder out for a while, because Tanoshi knows it by its
+`path`. A folder at a new path is a new source, so manga saved from the old path
+can't be opened from it. After upgrading from an older version, start Tanoshi
+once before changing `local_path`, because that first start records which source
+each folder already is.
 
 ## Chapter updates and downloads
 

@@ -171,29 +171,19 @@ async fn bootstrap_inner(config: Config) -> Result<App> {
     let history_repo = HistoryRepositoryImpl::new(pool.clone());
     let history_svc = HistoryService::new(chapter_repo.clone(), history_repo.clone());
 
-    match &config.local_path {
-        config::LocalFolders::Single(local_path) => {
-            extension_manager
-                .insert(Source::from(Box::new(local::Local::new(
-                    10000,
-                    "Local".to_string(),
-                    local_path,
-                ))))
-                .await?;
-        }
-        config::LocalFolders::Multiple(local_paths) => {
-            for (index, local_path) in local_paths.iter().enumerate() {
-                // source id starts from 10000
-                let index = index + 10000;
-                extension_manager
-                    .insert(Source::from(Box::new(local::Local::new(
-                        index as i64,
-                        local_path.name.clone(),
-                        &local_path.path,
-                    ))))
-                    .await?;
-            }
-        }
+    let folders = match &config.local_path {
+        config::LocalFolders::Single(path) => vec![("Local".to_string(), path.as_str())],
+        config::LocalFolders::Multiple(folders) => folders
+            .iter()
+            .map(|folder| (folder.name.clone(), folder.path.as_str()))
+            .collect(),
+    };
+    let paths: Vec<_> = folders.iter().map(|&(_, path)| path).collect();
+    let ids = local::source_ids(&pool, &paths).await?;
+    for ((name, path), id) in folders.into_iter().zip(ids) {
+        extension_manager
+            .insert(Source::from(Box::new(local::Local::new(id, name, path))))
+            .await?;
     }
 
     let mut notifier = Notification::new(user_repo.clone(), config.base_url.clone());
