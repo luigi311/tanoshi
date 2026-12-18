@@ -1479,10 +1479,20 @@ impl ExtensionManager {
         }
         file.write_all(&serde_json::to_vec_pretty(&preferences)?)
             .await?;
+        // tokio reports a failed write on flush, not on sync_all.
         file.flush().await?;
+        // Otherwise a power cut after the rename can leave an empty file.
+        file.sync_all().await?;
         drop(file);
+        let saved = entry.worker().map(|worker| worker.preferences());
         self.apply_preferences(&entry, preferences).await?;
-        tokio::fs::rename(&temporary.0, path).await?;
+        if let Err(error) = tokio::fs::rename(&temporary.0, path).await {
+            // Start the source again with the settings that are still saved.
+            if let (Some(worker), Some(saved)) = (entry.worker(), saved) {
+                worker.restart_with(saved).await;
+            }
+            return Err(error.into());
+        }
 
         Ok(())
     }

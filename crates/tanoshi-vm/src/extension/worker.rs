@@ -610,6 +610,24 @@ impl WorkerClient {
         self.stopped.store(false, Ordering::Release);
     }
 
+    /// The preferences a new process is given.
+    pub(crate) fn preferences(&self) -> Option<Vec<Input>> {
+        self.startup_preferences
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// Replaces the process with one that is given only `preferences`.
+    pub(crate) async fn restart_with(&self, preferences: Option<Vec<Input>>) {
+        *self
+            .startup_preferences
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = preferences;
+        self.pause().await;
+        self.resume();
+    }
+
     pub(crate) async fn shutdown(&self) {
         self.pause().await;
         self.cleanup_path();
