@@ -96,6 +96,7 @@ jobs:
   # Runs the browser tests against the bundle that the packages are built with.
   test-web:
     runs-on: ubuntu-26.04
+    timeout-minutes: 15
     needs:
       - build-web
     container:
@@ -112,12 +113,14 @@ jobs:
           path: crates/tanoshi-web/dist
 
       - name: Run the browser tests
-        # Chromium needs --no-sandbox to run as root in a container.
+        # Chromium needs --no-sandbox to run as root in a container. The files
+        # run one at a time: browsers running side by side on the runner's few
+        # cores miss the tests' timing, and some calls never return.
         run: |
           set -- /ms-playwright/chromium-*/chrome-linux*/chrome
           printf '#!/bin/sh\nexec %s --no-sandbox "$@"\n' "$1" > "$RUNNER_TEMP/chromium"
           chmod +x "$RUNNER_TEMP/chromium"
-          CHROMIUM="$RUNNER_TEMP/chromium" node --test crates/tanoshi-web/scripts/*.test.cjs
+          CHROMIUM="$RUNNER_TEMP/chromium" node --test --test-concurrency=1 --test-timeout=120000 crates/tanoshi-web/scripts/*.test.cjs
 
   build-cli:
     runs-on: ubuntu-26.04
