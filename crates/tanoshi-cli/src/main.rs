@@ -1,6 +1,7 @@
 extern crate log;
 
 use std::{
+    collections::BTreeMap,
     ffi::OsString,
     path::{Path, PathBuf},
 };
@@ -9,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 use tanoshi_lib::prelude::SourceInfo;
-use tanoshi_vm::{PLUGIN_EXTENSION, prelude::ExtensionManager};
+use tanoshi_vm::{PLUGIN_EXTENSION, extension::plugin_file_name, prelude::ExtensionManager};
 
 const TARGET: &str = env!("TARGET");
 
@@ -112,6 +113,10 @@ async fn run() -> Result<()> {
                     #[cfg(target_os = "linux")]
                     let name = name.strip_prefix("lib").unwrap_or(&name).to_owned();
 
+                    ensure!(
+                        !plugin_names.contains(&name),
+                        "two extensions would be published as {name}; source index was not written"
+                    );
                     tokio::fs::copy(entry.path(), validation_path.join(&name)).await?;
                     plugin_names.push(name);
                 }
@@ -126,22 +131,39 @@ async fn run() -> Result<()> {
             let extension_manager = ExtensionManager::new(&validation_path);
             // Server startup tolerates failed plugins; publishing an index must not.
             // Only load this run's inputs, excluding stale output from earlier runs.
+            let mut indexes = BTreeMap::new();
             for name in &plugin_names {
                 extension_manager.load(name).await.with_context(|| {
                     format!("failed to load {name}; source index was not written")
                 })?;
-            }
-            let source_list = extension_manager.list().await?;
-
-            let mut indexes = vec![];
-            for source in source_list {
+                // Loading a source with an ID that is taken replaces the other.
+                let source = extension_manager
+                    .list()
+                    .await?
+                    .into_iter()
+                    .find(|source| !indexes.contains_key(&source.id))
+                    .with_context(|| {
+                        format!(
+                            "{name} has the source ID of another extension; source index was not written"
+                        )
+                    })?;
+                let expected = plugin_file_name(&source.name);
+                ensure!(
+                    *name == expected,
+                    "{name} is named {:?}, so servers download it as {expected}; source index was not written",
+                    source.name
+                );
                 let (rustc_version, lib_version) = extension_manager.get_version(source.id)?;
-                indexes.push(SourceIndex {
-                    source,
-                    rustc_version,
-                    lib_version,
-                });
+                indexes.insert(
+                    source.id,
+                    SourceIndex {
+                        source,
+                        rustc_version,
+                        lib_version,
+                    },
+                );
             }
+            let indexes: Vec<_> = indexes.into_values().collect();
 
             let json = serde_json::to_string(&indexes)?;
             for name in plugin_names {

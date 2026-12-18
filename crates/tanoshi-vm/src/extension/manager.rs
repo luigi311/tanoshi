@@ -109,6 +109,11 @@ fn normalize_plugin_name(name: &str) -> String {
     name.strip_suffix(&extension).unwrap_or(name).to_lowercase()
 }
 
+/// The file a source repository has for a source of this name.
+pub fn plugin_file_name(source_name: &str) -> String {
+    format!("{}.{PLUGIN_EXTENSION}", normalize_plugin_name(source_name))
+}
+
 fn entry_plugin_name(entry: &SourceEntry) -> String {
     entry
         .plugin_path()
@@ -952,13 +957,7 @@ impl ExtensionManager {
         source_id: i64,
         installed: Option<Arc<SourceEntry>>,
     ) -> Result<()> {
-        let source_file_url = format!(
-            "{}/{}/{}.{}",
-            repo_url,
-            env!("TARGET"),
-            normalize_plugin_name(name),
-            PLUGIN_EXTENSION
-        );
+        let source_file_url = format!("{repo_url}/{}/{}", env!("TARGET"), plugin_file_name(name));
         // An update keeps the installed file's name even if the source was
         // renamed, so the old version can't be loaded next to the new one.
         let plugin_name = installed
