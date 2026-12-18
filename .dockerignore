@@ -1,13 +1,17 @@
-.DS_Store
-target/
-.vscode/
-.env
-.idea/
-mangas/
-config.yml
-*.db
-*.db-shm
-*.db-wal
-tanoshi-web/node_modules/
-.github/
-crates/tanoshi-web/dist/
+# Send the builder only what the images are built from. Everything else in a
+# checkout stays out: Git metadata, build output, local data such as
+# .tanoshi/, benchmarks, plugins, downloads and test files.
+*
+!Cargo.toml
+!Cargo.lock
+!rust-toolchain.toml
+!crates/
+
+# Output and dependencies that a local build leaves inside the crates. The
+# Dockerfile bundles the web app itself, so an older dist/ must not be copied.
+crates/*/dist/
+crates/*/target/
+**/node_modules/
+
+# Dockerfile.CI packages the server binaries that CI downloads here.
+!linux/*/tanoshi
