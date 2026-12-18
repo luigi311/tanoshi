@@ -10,15 +10,13 @@ use std::{
 use anyhow::{Result, anyhow};
 use libloading::Library;
 use once_cell::sync::OnceCell;
-use tanoshi_lib::prelude::{Extension, SourceInfo};
+use serde::{Deserialize, Serialize};
+use tanoshi_lib::prelude::{Extension, Lang, SourceInfo};
 use tokio::sync::{Notify, Semaphore};
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use super::{
-    queue::RequestQueue,
-    worker::{WorkerClient, WorkerSourceInfo},
-};
+use super::{queue::RequestQueue, worker::WorkerClient};
 
 pub(crate) const SOURCE_HEALTH_FAILURE_THRESHOLD: u32 = 3;
 pub(crate) const SOURCE_MAX_ABANDONED_CALLS: usize = 3;
@@ -203,10 +201,38 @@ impl Drop for LoadedLibrary {
     }
 }
 
+/// What the host keeps about a source. Plugins describe themselves with
+/// [`SourceInfo`], whose version and icon are static strings, so this owned
+/// copy is what the host stores and hands out; it is freed with the source.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SourceMetadata {
+    pub id: i64,
+    pub name: String,
+    pub url: String,
+    pub version: String,
+    pub icon: String,
+    pub languages: Lang,
+    pub nsfw: bool,
+}
+
+impl From<&SourceInfo> for SourceMetadata {
+    fn from(source_info: &SourceInfo) -> Self {
+        Self {
+            id: source_info.id,
+            name: source_info.name.clone(),
+            url: source_info.url.clone(),
+            version: source_info.version.to_string(),
+            icon: source_info.icon.to_string(),
+            languages: source_info.languages.clone(),
+            nsfw: source_info.nsfw,
+        }
+    }
+}
+
 /// A loaded source that can outlive its entry in the manager's source map.
 pub struct SourceEntry {
     pub(crate) source_id: i64,
-    pub(crate) source_info: SourceInfo,
+    pub(crate) source_info: SourceMetadata,
     // Keep the in-process extension before the library. Struct fields are
     // dropped in declaration order, so the extension is destroyed before its
     // library.
@@ -265,14 +291,13 @@ impl SourceEntry {
     }
 
     pub(crate) fn from_worker(
-        source_info: WorkerSourceInfo,
+        source_info: SourceMetadata,
         worker: Arc<WorkerClient>,
         max_concurrent_calls: usize,
         plugin_path: PathBuf,
         rustc_version: String,
         lib_version: String,
     ) -> Self {
-        let source_info = source_info.into_source_info();
         let health = worker.health.clone();
         Self {
             source_id: source_info.id,
@@ -331,7 +356,7 @@ impl Source {
             .get()
             .ok_or_else(|| anyhow!("extension not initiated"))?;
         let source_info = match catch_unwind(AssertUnwindSafe(|| extension.get_source_info())) {
-            Ok(source_info) => source_info,
+            Ok(source_info) => SourceMetadata::from(&source_info),
             Err(payload) => {
                 let message = panic_payload_message(&*payload);
                 log::error!(
@@ -376,5 +401,28 @@ impl tanoshi_lib::extensions::PluginRegistrar for Source {
             .set(extension)
             .map_err(|_| "extension already initiated")
             .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metadata_is_written_like_the_plugin_info() {
+        let source_info = SourceInfo {
+            id: 7,
+            name: "Example".into(),
+            url: "https://example.com".into(),
+            version: "1.2.3",
+            icon: "https://example.com/icon.png",
+            languages: Lang::Multi(vec!["en".into(), "ja".into()]),
+            nsfw: true,
+        };
+
+        assert_eq!(
+            serde_json::to_value(SourceMetadata::from(&source_info)).unwrap(),
+            serde_json::to_value(&source_info).unwrap()
+        );
     }
 }

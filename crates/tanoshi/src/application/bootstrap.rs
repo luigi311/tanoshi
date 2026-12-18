@@ -3,7 +3,7 @@
 //! Wires repositories, services and background workers from a [`Config`] and
 //! returns an [`App`] that is ready to [`run`](App::run) on a listener.
 
-use anyhow::{Context, Error, Result, anyhow};
+use anyhow::{Context, Error, Result, anyhow, ensure};
 use axum_server::Handle;
 use futures::future::BoxFuture;
 use futures::FutureExt;
@@ -124,6 +124,19 @@ fn stopped(task: &str, result: Result<Result<()>, JoinError>) -> Error {
     reason.context(format!("the {task} stopped unexpectedly"))
 }
 
+/// The address a tracker sends users back to after they sign in. The value
+/// isn't shown in errors, as it can hold a password.
+fn tracker_base_url<'a>(base_url: Option<&'a str>, tracker: &str) -> Result<&'a str> {
+    let base_url = base_url
+        .with_context(|| format!("Invalid config: {tracker} tracker needs base_url to login"))?;
+    let url = reqwest::Url::parse(base_url);
+    ensure!(
+        url.is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host()),
+        "Invalid config: {tracker} tracker needs base_url to be a full http or https address, such as https://tanoshi.example.com"
+    );
+    Ok(base_url)
+}
+
 /// Wire up the application from `config`.
 ///
 /// The returned future is boxed inside this crate, and this function is kept
@@ -171,29 +184,19 @@ async fn bootstrap_inner(config: Config) -> Result<App> {
     let history_repo = HistoryRepositoryImpl::new(pool.clone());
     let history_svc = HistoryService::new(chapter_repo.clone(), history_repo.clone());
 
-    match &config.local_path {
-        config::LocalFolders::Single(local_path) => {
-            extension_manager
-                .insert(Source::from(Box::new(local::Local::new(
-                    10000,
-                    "Local".to_string(),
-                    local_path,
-                ))))
-                .await?;
-        }
-        config::LocalFolders::Multiple(local_paths) => {
-            for (index, local_path) in local_paths.iter().enumerate() {
-                // source id starts from 10000
-                let index = index + 10000;
-                extension_manager
-                    .insert(Source::from(Box::new(local::Local::new(
-                        index as i64,
-                        local_path.name.clone(),
-                        &local_path.path,
-                    ))))
-                    .await?;
-            }
-        }
+    let folders = match &config.local_path {
+        config::LocalFolders::Single(path) => vec![("Local".to_string(), path.as_str())],
+        config::LocalFolders::Multiple(folders) => folders
+            .iter()
+            .map(|folder| (folder.name.clone(), folder.path.as_str()))
+            .collect(),
+    };
+    let paths: Vec<_> = folders.iter().map(|&(_, path)| path).collect();
+    let ids = local::source_ids(&pool, &paths).await?;
+    for ((name, path), id) in folders.into_iter().zip(ids) {
+        extension_manager
+            .insert(Source::from(Box::new(local::Local::new(id, name, path))))
+            .await?;
     }
 
     let mut notifier = Notification::new(user_repo.clone(), config.base_url.clone());
@@ -217,35 +220,29 @@ async fn bootstrap_inner(config: Config) -> Result<App> {
     // validate tracker configuration before spawning workers so a config
     // error cannot leave detached workers running against the pool
     let mal_client = if let Some(mal_cfg) = config.myanimelist.as_ref() {
-        if let Some(base_url) = config.base_url.as_ref() {
-            MyAnimeList::new(
-                base_url,
-                mal_cfg.client_id.clone(),
-                mal_cfg.client_secret.clone(),
-            )
-            .ok()
-        } else {
-            return Err(anyhow::anyhow!(
-                "Invalid config: MyAnimeList tracker needs base_url to login"
-            ));
-        }
+        let base_url = tracker_base_url(config.base_url.as_deref(), "MyAnimeList")?;
+        let client = MyAnimeList::new(
+            base_url,
+            mal_cfg.client_id.clone(),
+            mal_cfg.client_secret.clone(),
+        )
+        .context("Invalid config: MyAnimeList tracker can't use base_url")?;
+        info!("MyAnimeList tracker enabled");
+        Some(client)
     } else {
         None
     };
 
     let al_client = if let Some(al_cfg) = config.anilist.as_ref() {
-        if let Some(base_url) = config.base_url.as_ref() {
-            AniList::new(
-                base_url,
-                al_cfg.client_id.clone(),
-                al_cfg.client_secret.clone(),
-            )
-            .ok()
-        } else {
-            return Err(anyhow::anyhow!(
-                "Invalid config: AniList tracker needs base_url to login"
-            ));
-        }
+        let base_url = tracker_base_url(config.base_url.as_deref(), "AniList")?;
+        let client = AniList::new(
+            base_url,
+            al_cfg.client_id.clone(),
+            al_cfg.client_secret.clone(),
+        )
+        .context("Invalid config: AniList tracker can't use base_url")?;
+        info!("AniList tracker enabled");
+        Some(client)
     } else {
         None
     };

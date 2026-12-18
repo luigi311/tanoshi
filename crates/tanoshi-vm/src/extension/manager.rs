@@ -18,7 +18,7 @@ use tokio::{io::AsyncWriteExt, sync::Mutex as AsyncMutex};
 
 use crate::{
     PLUGIN_EXTENSION,
-    prelude::{Source, SourceEntry},
+    prelude::{Source, SourceEntry, SourceMetadata},
 };
 
 use super::queue::{RequestPermit, RequestPriority};
@@ -107,6 +107,11 @@ fn normalize_plugin_name(name: &str) -> String {
         .unwrap_or(name);
     let extension = format!(".{PLUGIN_EXTENSION}");
     name.strip_suffix(&extension).unwrap_or(name).to_lowercase()
+}
+
+/// The file a source repository has for a source of this name.
+pub fn plugin_file_name(source_name: &str) -> String {
+    format!("{}.{PLUGIN_EXTENSION}", normalize_plugin_name(source_name))
 }
 
 fn entry_plugin_name(entry: &SourceEntry) -> String {
@@ -924,7 +929,7 @@ impl ExtensionManager {
         Ok(self.read()?.get(&source_id).is_some())
     }
 
-    pub async fn list(&self) -> Result<Vec<SourceInfo>> {
+    pub async fn list(&self) -> Result<Vec<SourceMetadata>> {
         let entries = self.read()?.values().cloned().collect::<Vec<_>>();
         Ok(entries
             .into_iter()
@@ -952,13 +957,7 @@ impl ExtensionManager {
         source_id: i64,
         installed: Option<Arc<SourceEntry>>,
     ) -> Result<()> {
-        let source_file_url = format!(
-            "{}/{}/{}.{}",
-            repo_url,
-            env!("TARGET"),
-            normalize_plugin_name(name),
-            PLUGIN_EXTENSION
-        );
+        let source_file_url = format!("{repo_url}/{}/{}", env!("TARGET"), plugin_file_name(name));
         // An update keeps the installed file's name even if the source was
         // renamed, so the old version can't be loaded next to the new one.
         let plugin_name = installed
@@ -1051,7 +1050,7 @@ impl ExtensionManager {
             entry.source_id
         );
         if let Some(installed) = installed {
-            let (new, old) = (entry.source_info.version, installed.source_info.version);
+            let (new, old) = (&entry.source_info.version, &installed.source_info.version);
             ensure!(
                 Version::from_str(new)? > Version::from_str(old)?,
                 "the downloaded version {new} is not newer than the installed version {old}"
@@ -1398,13 +1397,13 @@ impl ExtensionManager {
         Ok((rustc_version, lib_version))
     }
 
-    pub fn get_source_info(&self, source_id: i64) -> Result<SourceInfo> {
+    pub fn get_source_info(&self, source_id: i64) -> Result<SourceMetadata> {
         let entry = self.read()?.get(&source_id).cloned();
         if let Some(entry) = entry {
             Ok(entry.source_info.clone())
         } else {
             println!("Returning dummy source info");
-            Ok(dummy_source_info(source_id))
+            Ok(SourceMetadata::from(&dummy_source_info(source_id)))
         }
     }
 
@@ -1480,10 +1479,20 @@ impl ExtensionManager {
         }
         file.write_all(&serde_json::to_vec_pretty(&preferences)?)
             .await?;
+        // tokio reports a failed write on flush, not on sync_all.
         file.flush().await?;
+        // Otherwise a power cut after the rename can leave an empty file.
+        file.sync_all().await?;
         drop(file);
+        let saved = entry.worker().map(|worker| worker.preferences());
         self.apply_preferences(&entry, preferences).await?;
-        tokio::fs::rename(&temporary.0, path).await?;
+        if let Err(error) = tokio::fs::rename(&temporary.0, path).await {
+            // Start the source again with the settings that are still saved.
+            if let (Some(worker), Some(saved)) = (entry.worker(), saved) {
+                worker.restart_with(saved).await;
+            }
+            return Err(error.into());
+        }
 
         Ok(())
     }

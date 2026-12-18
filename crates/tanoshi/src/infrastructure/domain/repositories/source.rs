@@ -133,7 +133,7 @@ impl SourceRepository for SourceRepositoryImpl {
             .find(|index| index.id == id)
             .ok_or(SourceRepositoryError::NotFound)?;
 
-        if Version::from_str(&source.version)? <= Version::from_str(installed_source.version)? {
+        if Version::from_str(&source.version)? <= Version::from_str(&installed_source.version)? {
             return Err(SourceRepositoryError::Other("No new version".to_string()));
         }
 

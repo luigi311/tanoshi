@@ -9,16 +9,16 @@ pub struct Source {
     pub has_update: bool,
 }
 
-impl From<tanoshi_lib::models::SourceInfo> for Source {
-    fn from(s: tanoshi_lib::models::SourceInfo) -> Self {
+impl From<tanoshi_vm::prelude::SourceMetadata> for Source {
+    fn from(s: tanoshi_vm::prelude::SourceMetadata) -> Self {
         Self {
             id: s.id,
-            name: s.name.to_string(),
-            url: s.url.to_string(),
-            version: s.version.to_string(),
+            name: s.name,
+            url: s.url,
+            version: s.version,
             rustc_version: String::new(),
             lib_version: String::new(),
-            icon: s.icon.to_string(),
+            icon: s.icon,
             has_update: false,
         }
     }

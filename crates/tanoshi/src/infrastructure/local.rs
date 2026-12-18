@@ -13,7 +13,7 @@ use mime_guess::mime;
 use serde::{Deserialize, Serialize};
 use tanoshi_lib::prelude::{ChapterInfo, Extension, Input, Lang, MangaInfo, SourceInfo};
 
-use crate::infrastructure::archive::ArchiveReader;
+use crate::infrastructure::{archive::ArchiveReader, database::Pool};
 
 // list of supported files, other archive may works but no tested
 pub static SUPPORTED_FILES: phf::Set<&'static str> = phf::phf_set! {
@@ -24,6 +24,67 @@ pub static SUPPORTED_FILES: phf::Set<&'static str> = phf::phf_set! {
 
 /// The number of chapters that have none in their name. It puts them last.
 pub const UNNUMBERED: f64 = 10000.0;
+
+/// The ID of the first local source. Extensions have lower ones.
+const FIRST_ID: i64 = 10000;
+
+/// The source ID of each folder, which it keeps when the list changes and
+/// while it isn't listed. The first time, the folders get the IDs of their
+/// places in the list, which is how they were numbered before.
+pub async fn source_ids(pool: &Pool, folders: &[&str]) -> Result<Vec<i64>> {
+    // The same folder with or without a leading ./ or a trailing slash.
+    let paths: Vec<String> = folders
+        .iter()
+        .map(|folder| {
+            let path: PathBuf = Path::new(folder)
+                .components()
+                .filter(|part| *part != Component::CurDir)
+                .collect();
+            let path = if path.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                &path
+            };
+            path.to_string_lossy().into_owned()
+        })
+        .collect();
+    for (index, path) in paths.iter().enumerate() {
+        ensure!(
+            !paths[..index].contains(path),
+            "local_path lists {path} more than once"
+        );
+    }
+
+    let mut tx = pool.write().begin().await?;
+    let mut ids = Vec::with_capacity(paths.len());
+    for path in &paths {
+        let known: Option<i64> = sqlx::query_scalar("SELECT id FROM local_source WHERE path = ?")
+            .bind(path)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let id = match known {
+            Some(id) => id,
+            None => {
+                // The first time, this numbers the folders in list order.
+                let id: i64 =
+                    sqlx::query_scalar("SELECT COALESCE(MAX(id) + 1, ?) FROM local_source")
+                        .bind(FIRST_ID)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                sqlx::query("INSERT INTO local_source (id, path) VALUES (?, ?)")
+                    .bind(id)
+                    .bind(path)
+                    .execute(&mut *tx)
+                    .await?;
+                id
+            }
+        };
+        ids.push(id);
+    }
+    tx.commit().await?;
+
+    Ok(ids)
+}
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LocalMangaInfo {
@@ -420,6 +481,37 @@ mod test {
     use std::{collections::HashSet, iter::FromIterator};
 
     use super::*;
+
+    #[tokio::test]
+    async fn folders_keep_their_ids_when_the_list_changes() {
+        let dir =
+            std::env::temp_dir().join(format!("tanoshi-local-{:016x}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let database = dir.join("tanoshi.db");
+        let pool =
+            crate::infrastructure::database::establish_connection(database.to_str().unwrap(), true)
+                .await
+                .unwrap();
+        let ids = async |folders: &[&str]| source_ids(&pool, folders).await;
+
+        // As they were numbered before.
+        assert_eq!(ids(&["/a", "/b/"]).await.unwrap(), [10000, 10001]);
+        // Moved, and one added before them.
+        assert_eq!(
+            ids(&["/c", "/b", "/a"]).await.unwrap(),
+            [10002, 10001, 10000]
+        );
+        // Left out for a while.
+        assert_eq!(ids(&["/a", "/c"]).await.unwrap(), [10000, 10002]);
+        assert_eq!(ids(&["/d", "/b"]).await.unwrap(), [10003, 10001]);
+        let error = ids(&["a", "./a/"]).await.unwrap_err();
+        assert_eq!(error.to_string(), "local_path lists a more than once");
+        let error = ids(&[".", "./"]).await.unwrap_err();
+        assert_eq!(error.to_string(), "local_path lists . more than once");
+
+        pool.close().await;
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn only_paths_in_the_folder_are_read() {

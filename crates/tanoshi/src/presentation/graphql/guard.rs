@@ -2,12 +2,14 @@
 //! a field can set its own instead. `tests/access.rs` checks the result.
 
 use async_graphql::{Context, Guard, Result};
+use async_trait::async_trait;
 
 use crate::infrastructure::auth::Claims;
 
 /// Anyone, without signing in.
 pub struct PublicGuard;
 
+#[async_trait]
 impl Guard for PublicGuard {
     async fn check(&self, _: &Context<'_>) -> Result<()> {
         Ok(())
@@ -17,6 +19,7 @@ impl Guard for PublicGuard {
 /// Any signed in user.
 pub struct UserGuard;
 
+#[async_trait]
 impl Guard for UserGuard {
     async fn check(&self, ctx: &Context<'_>) -> Result<()> {
         claims(ctx).map(|_| ())
@@ -26,6 +29,7 @@ impl Guard for UserGuard {
 /// Admins, who manage what all users share: accounts, sources and downloads.
 pub struct AdminGuard;
 
+#[async_trait]
 impl Guard for AdminGuard {
     async fn check(&self, ctx: &Context<'_>) -> Result<()> {
         if claims(ctx)?.is_admin {

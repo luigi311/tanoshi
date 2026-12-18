@@ -530,3 +530,71 @@ async fn another_filename_can_claim_the_same_display_preferences() {
     restarted.load("renamed").await.unwrap();
     assert!(display.is_file());
 }
+
+fn token(value: &str) -> Vec<Input> {
+    vec![Input::Text {
+        name: "token".into(),
+        state: Some(value.into()),
+    }]
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_that_cant_be_written_changes_nothing() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new().await;
+    let folder = fixture.dir.join("plugins/preferences");
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).unwrap();
+    if fs::write(folder.join("probe"), "").is_ok() {
+        eprintln!("skipped: the folder can be written anyway, as root");
+        return;
+    }
+    let saved = fixture.manager.set_preferences(ID, token("unsaved")).await;
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+
+    assert!(saved.is_err());
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+    fixture.assert_running("1.10.0").await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_that_cant_replace_the_saved_file_changes_nothing() {
+    let fixture = Fixture::new().await;
+    // Nothing can be renamed over a folder that has files.
+    fs::remove_file(fixture.preferences()).unwrap();
+    fs::create_dir(fixture.preferences()).unwrap();
+    fs::write(fixture.preferences().join("file"), "").unwrap();
+
+    let saved = fixture.manager.set_preferences(ID, token("unsaved")).await;
+
+    assert!(saved.is_err());
+    assert_eq!(pages(&fixture.manager).await, ["1.10.0", "saved"]);
+    let folder = fixture.dir.join("plugins/preferences");
+    assert_eq!(fs::read_dir(folder).unwrap().count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_save_that_the_source_refuses_changes_nothing() {
+    let fixture = Fixture::new().await;
+    let plugins = fixture.dir.join("plugins");
+    let file = plugins.join(format!("refusing.{PLUGIN_EXTENSION}"));
+    fs::write(file, plugin(8, "1.0.0", "reject", "Refusing")).unwrap();
+    fixture.manager.load("refusing").await.unwrap();
+
+    let error = fixture
+        .manager
+        .set_preferences(8, token("refused"))
+        .await
+        .unwrap_err();
+    assert!(
+        format!("{error:#}").contains("unknown preference"),
+        "{error:#}"
+    );
+    assert!(!plugins.join("preferences/8.json").exists());
+    let restarted = ExtensionManager::new(&plugins);
+    restarted.load_all().await.unwrap();
+    for manager in [&fixture.manager, &restarted] {
+        let pages = manager.get_pages(8, String::new()).await.unwrap();
+        assert_eq!(pages, ["1.0.0", ""]);
+    }
+}

@@ -1,6 +1,7 @@
 use std::{
+    env::consts::DLL_PREFIX,
     fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::{
         Mutex,
@@ -8,7 +9,9 @@ use std::{
     },
 };
 
-use tanoshi_vm::PLUGIN_EXTENSION;
+use tanoshi_vm::{PLUGIN_EXTENSION, extension::plugin_file_name};
+
+const SETTINGS: &[u8] = b"TANOSHI-TEST-SOURCE-SETTINGS....................................";
 
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 // A fork can inherit another test's writable copy handle until exec closes it.
@@ -56,6 +59,38 @@ impl Workspace {
             .join("output")
             .join(env!("TARGET"))
             .join("index.json")
+    }
+
+    /// The test plugin of the server's tests, as a source with this ID and name.
+    fn plugin(&self, file: &str, id: i64, name: &str) {
+        let path = Path::new(env!("CARGO_BIN_EXE_tanoshi-cli"))
+            .with_file_name("examples")
+            .join(format!("{DLL_PREFIX}test_source.{PLUGIN_EXTENSION}"));
+        let mut plugin = fs::read(&path).unwrap_or_else(|error| {
+            panic!(
+                "{}: {error}; build it with `cargo build -p tanoshi --example test_source`",
+                path.display()
+            )
+        });
+        let start = plugin
+            .windows(SETTINGS.len())
+            .position(|bytes| bytes == SETTINGS)
+            .unwrap();
+        let settings = format!("{:64}", format!("{id} 1.0.0 accept {name}"));
+        plugin[start..start + SETTINGS.len()].copy_from_slice(settings.as_bytes());
+        let file = format!("{file}.{PLUGIN_EXTENSION}");
+        fs::write(self.0.join("plugins").join(file), plugin).unwrap();
+    }
+
+    /// Generates a repository, which must fail without replacing the last one.
+    fn refused(&self) -> String {
+        let index = self.index_path();
+        fs::create_dir_all(index.parent().unwrap()).unwrap();
+        fs::write(&index, "previous").unwrap();
+        let stderr = failure_stderr(command_output(&mut self.command()));
+        assert_eq!(fs::read_to_string(&index).unwrap(), "previous");
+        assert_eq!(fs::read_dir(index.parent().unwrap()).unwrap().count(), 1);
+        stderr
     }
 
     fn broken_plugin(&self) {
@@ -153,4 +188,69 @@ fn explicit_worker_override_is_respected_and_failure_is_fatal() {
     assert!(stderr.contains("source index was not written"), "{stderr}");
     assert!(!workspace.index_path().exists());
     assert_eq!(fs::read_dir(workspace.0.join("output")).unwrap().count(), 0);
+}
+
+#[test]
+fn every_source_is_published_under_the_name_servers_download() {
+    let workspace = Workspace::new();
+    workspace.plugin(&format!("{DLL_PREFIX}nhentai"), 6, "nhentai");
+    workspace.plugin(&format!("{DLL_PREFIX}guya"), 7, "Guya");
+    workspace.plugin(&format!("{DLL_PREFIX}mangadex"), 2, "Mangadex");
+
+    let output = command_output(&mut workspace.command());
+    assert!(output.status.success(), "{output:?}");
+    let index: Vec<serde_json::Value> =
+        serde_json::from_str(&fs::read_to_string(workspace.index_path()).unwrap()).unwrap();
+    let sources: Vec<_> = index
+        .iter()
+        .map(|source| {
+            (
+                source["id"].as_i64().unwrap(),
+                source["name"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(sources, [(2, "Mangadex"), (6, "nhentai"), (7, "Guya")]);
+    let repository = workspace.index_path().with_file_name("");
+    for (_, name) in sources {
+        assert!(repository.join(plugin_file_name(name)).is_file(), "{name}");
+    }
+    assert_eq!(fs::read_dir(repository).unwrap().count(), 4);
+}
+
+#[test]
+fn two_sources_with_one_id_are_refused() {
+    let workspace = Workspace::new();
+    workspace.plugin("guya", 7, "Guya");
+    workspace.plugin("nhentai", 7, "nhentai");
+    let stderr = workspace.refused();
+    assert!(
+        stderr.contains("has the source ID of another extension"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_source_whose_name_isnt_its_file_name_is_refused() {
+    let workspace = Workspace::new();
+    workspace.plugin("guya", 7, "Guya Scans");
+    let stderr = workspace.refused();
+    let expected = plugin_file_name("Guya Scans");
+    assert!(
+        stderr.contains(&format!("servers download it as {expected}")),
+        "{stderr}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn two_files_published_under_one_name_are_refused() {
+    let workspace = Workspace::new();
+    workspace.plugin("libguya", 7, "Guya");
+    workspace.plugin("guya", 8, "Guya");
+    let stderr = workspace.refused();
+    assert!(
+        stderr.contains("two extensions would be published as guya.so"),
+        "{stderr}"
+    );
 }

@@ -10,7 +10,6 @@ readme = "README.md"
 exclude = [".github/*"]
 
 [dependencies]
-tanoshi-lib = { path = "../tanoshi-lib" }
 tanoshi-vm = { path = "../tanoshi-vm" }
 tokio = { version = "1", features = ["full"] }
 clap = { version = "4", features = ["derive"] }

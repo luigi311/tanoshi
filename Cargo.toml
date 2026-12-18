@@ -8,7 +8,6 @@ default-members = [
     "crates/tanoshi-notifier",
     "crates/tanoshi-schema",
     "crates/tanoshi-tracker",
-    "crates/tanoshi-util",
     "crates/tanoshi-vm",
 ]
 
