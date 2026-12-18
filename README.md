@@ -21,7 +21,7 @@ Selfhosted web manga reader.
 Download from [release page](https://github.com/luigi311/tanoshi/releases) or [docker](https://hub.docker.com/r/luigi311/tanoshi).
 
 ### Desktop
-If you don't plan to host Tanoshi and use from single device you can download desktop version. Download `.msi` for windows, `.deb` or `.AppImage` for linux, `.dmg` for mac.
+If you don't plan to host Tanoshi and use from single device you can download desktop version. Download the `.msi` for Windows, or `tanoshi-app-windows-amd64.exe` to run it without installing. For Linux, download the `.deb`, `.AppImage` or `.flatpak` for your architecture (x86-64 or ARM64), or the bare `tanoshi-app-linux-amd64` or `tanoshi-app-linux-aarch64` binary, which needs WebKitGTK installed. There is no macOS build.
 
 ## Documentation
 See [Configuration](CONFIGURATION.md) for extension concurrency and timeout settings, and [Development](DEVELOPMENT.md) for building and running Tanoshi from source.
